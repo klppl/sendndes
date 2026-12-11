@@ -36,6 +36,27 @@ public final class AppModel {
     public private(set) var pullSummary: String?
     public private(set) var pullMessage: String?
 
+    // Inbox watcher: brings in new files by itself while the vault is unlocked (see watchInbox).
+    /// The key predates the watcher: it was "check the inbox when the vault unlocks", which the watcher's
+    /// first check now does, so a Mac that had it off keeps everything automatic off.
+    public static let autoPullKey = "pullOnUnlock"
+    public var autoPull: Bool {
+        didSet {
+            guard autoPull != oldValue else { return }
+            defaults.set(autoPull, forKey: Self.autoPullKey)
+            restartInboxWatcher()
+        }
+    }
+    /// The watcher is running (for a note in the UI).
+    public private(set) var inboxWatching = false
+    /// Seconds between `GET /inbox` checks on a server without the long poll. Injectable for tests.
+    var watchPollInterval: TimeInterval = 30
+    /// Pause after a failed check or pull, doubling up to the maximum. Injectable for tests.
+    var watchBackoff: (first: TimeInterval, max: TimeInterval) = (30, 120)
+    private var watcherTask: Task<Void, Never>?
+    private var watcherGeneration = 0
+    private var autoPullRunning = false   // the running pull was started by the watcher
+
     // Vault creation
     public private(set) var creating = false
     public private(set) var recoveryKey: String?   // shown once, until the user confirms it is stored
@@ -134,6 +155,7 @@ public final class AppModel {
         secrets.select(vault: vault, adoptLegacy: adopt)
         let stored = defaults.integer(forKey: Self.autoLockKey)
         autoLockMinutes = stored == 0 ? 10 : min(max(stored, Self.autoLockRange.lowerBound), Self.autoLockRange.upperBound)
+        autoPull = defaults.object(forKey: Self.autoPullKey) as? Bool ?? true
         serverURLText = url
         vaultPath = vault
         tokenIsSet = false
@@ -220,6 +242,7 @@ public final class AppModel {
         if newVault != vaultPath {
             switchVault(to: newVault)
         }
+        restartInboxWatcher() // the address or token may have changed
     }
 
     private func storeURL(_ url: String, for vault: String) {
@@ -799,6 +822,7 @@ public final class AppModel {
         case .success(let res) where res.endSeen && res.errorCode == nil:
             apply(res)
             lockState = .unlocked
+            restartInboxWatcher()
             Task { await self.updateServerKeysFromVault() }
         case .success(let res):
             box.set(nil)
@@ -814,8 +838,10 @@ public final class AppModel {
     /// User input in the app resets the inactivity timer.
     public func noteActivity() { lastActivity = Date() }
 
-    /// True while something that uses the passphrase or the network is running.
-    public var workRunning: Bool { pullRunning || busy || adding || exporting || creating || verifying || changingPassphrase || pairingBusy || !sendQueue.isIdle }
+    /// True while something that uses the passphrase or the network is running. A pull the watcher started
+    /// does not count: background work never keeps the vault unlocked (the lock cuts it off; the files that
+    /// were not brought in stay on the server and come in after the next unlock).
+    public var workRunning: Bool { (pullRunning && !autoPullRunning) || busy || adding || exporting || creating || verifying || changingPassphrase || pairingBusy || !sendQueue.isIdle }
 
     /// Called every few seconds. Locks after `autoLockMinutes` without input, but not while work is running
     /// (the lock then comes on the first tick after it finishes). Sleep, screen lock and session resign
@@ -834,7 +860,9 @@ public final class AppModel {
 
     public func lock() {
         let wasActive = lockState == .unlocked || lockState == .unlocking
-        let hadPull = pullRunning
+        let hadPull = pullRunning && !autoPullRunning
+        stopInboxWatcher()
+        autoPullRunning = false
         let hadVaultJob = adding || exporting
         if wasActive { sendQueue.interrupt("Interrupted: the app was locked. Resume to continue sending.") }
         lastActivity = Date()
@@ -956,25 +984,39 @@ public final class AppModel {
 
     // MARK: Pull
 
-    public func pull() async {
-        guard lockState == .unlocked, !pullRunning else { return }
+    public func pull() async { await runPull(automatic: false) }
+
+    /// Pull, then refresh the list so the arrivals show up by name.
+    public func pullAndRefresh() async {
+        await pull()
+        if listingStale { await rebuildListing() }
+    }
+
+    /// Runs `ndes pull`. Returns true when the helper finished (whatever happened to each file). An automatic
+    /// pull (the watcher's) shows no error, and leaves the last result on screen unless a file was added or
+    /// failed: one that only finds files already in the vault makes no noise.
+    @discardableResult
+    func runPull(automatic: Bool) async -> Bool {
+        guard lockState == .unlocked, !pullRunning else { return false }
+        func fail(_ m: @autoclosure () -> String) { if !automatic { pullMessage = m() } }
         guard let (server, token) = credentials() else {
-            pullMessage = credentialsProblem()
-            return
+            fail(credentialsProblem())
+            return false
         }
         guard routeGuard.allows(server) else {
-            pullMessage = RouteGuard.routeMessage
-            return
+            fail(RouteGuard.routeMessage)
+            return false
         }
         let gen = generation
         pullRunning = true
-        pullItems = []; pullSummary = nil; pullMessage = nil
-        defer { if gen == generation { pullRunning = false } }
+        autoPullRunning = automatic
+        if !automatic { pullItems = []; pullSummary = nil; pullMessage = nil }
+        defer { if gen == generation { pullRunning = false; autoPullRunning = false } }
 
         let tf: TokenFile
         do { tf = try TokenFile.create(token: token, base: tempBase) } catch {
-            pullMessage = "Could not create the temporary token file."
-            return
+            fail("Could not create the temporary token file.")
+            return false
         }
         defer { tf.remove() }
         let acc = PullAccumulator(onStarted: { tf.remove() })
@@ -987,20 +1029,26 @@ public final class AppModel {
                 passphrase: { [box] in box.get() },
                 onLine: { acc.feed($0) })
         } catch {
-            if gen == generation { pullMessage = Self.message(for: error) }
-            return
+            if gen == generation { fail(Self.message(for: error)) }
+            return false
         }
-        guard gen == generation else { return }
+        guard gen == generation else { return false }
         let r = acc.result
-        pullItems = r.items
-        if outcome.outputViolation { pullMessage = "The helper produced unexpected output."; return }
+        if !automatic { pullItems = r.items }
+        if outcome.outputViolation { fail("The helper produced unexpected output."); return false }
         if let code = r.errorCode {
-            pullMessage = Self.message(forPullError: code)
-            return
+            fail(Self.message(forPullError: code))
+            return false
         }
         guard r.endSeen else {
-            pullMessage = "The pull did not finish (the helper failed, exit \(outcome.exitStatus))."
-            return
+            fail("The pull did not finish (the helper failed, exit \(outcome.exitStatus)).")
+            return false
+        }
+        if r.ingested > 0 || r.already > 0 { listingStale = true }
+        if automatic {
+            guard r.ingested > 0 || r.failed > 0 || r.deleteFailed > 0 else { return true }
+            pullItems = r.items
+            pullMessage = nil
         }
         var parts = ["\(r.ingested) added", "\(r.already) already in the vault"]
         let na = r.items.filter { $0.kind == .notAuthentic }.count
@@ -1009,7 +1057,97 @@ public final class AppModel {
         if other > 0 { parts.append("\(other) failed") }
         if r.deleteFailed > 0 { parts.append("\(r.deleteFailed) could not be deleted from the server (the next pull will absorb them)") }
         pullSummary = parts.joined(separator: ", ") + "."
-        listingStale = r.ingested > 0 || r.already > 0
+        if !automatic { listingStale = r.ingested > 0 || r.already > 0 }
+        return true
+    }
+
+    // MARK: Inbox watcher
+
+    /// (Re)starts the watcher when the vault is unlocked, automatic pulls are on and the server is set up;
+    /// otherwise just stops it. Called on unlock, settings changes and the autoPull toggle.
+    func restartInboxWatcher() {
+        stopInboxWatcher()
+        guard autoPull, lockState == .unlocked, credentials() != nil else { return }
+        let wgen = watcherGeneration, gen = generation
+        inboxWatching = true
+        watcherTask = Task { [weak self] in
+            await self?.watchInbox(watcher: wgen, generation: gen)
+        }
+    }
+
+    private func stopInboxWatcher() {
+        watcherTask?.cancel()
+        watcherTask = nil
+        watcherGeneration += 1
+        inboxWatching = false
+    }
+
+    /// Checks the inbox at once, then long-polls it (GET /v1/inbox/wait; GET /inbox every
+    /// `watchPollInterval` on a server without it) and pulls when an id shows up that was not there after
+    /// the last pull. Ids that a pull left behind (not authentic, say) are not pulled again until something
+    /// new arrives. Never starts a pull while one runs. Errors only pause it (no message): the manual
+    /// Check Inbox still reports them. Ends on lock, on a new generation of settings, and when cancelled.
+    private func watchInbox(watcher wgen: Int, generation gen: Int) async {
+        let client = ServerClient(route: routeGuard)
+        var known = Set<String>()   // ids seen after the last pull: not pulled again by themselves
+        var waitOffered = true
+        var listNow = true           // list at once instead of waiting
+        var failures = 0
+        func alive() -> Bool { !Task.isCancelled && gen == generation && wgen == watcherGeneration && lockState == .unlocked }
+        func nap(_ s: TimeInterval) async { try? await Task.sleep(nanoseconds: UInt64(max(s, 0) * 1_000_000_000)) }
+        func backoff() async {
+            failures += 1
+            await nap(min(watchBackoff.first * pow(2, Double(min(failures - 1, 10))), watchBackoff.max))
+            listNow = true
+        }
+        defer { if wgen == watcherGeneration { inboxWatching = false } }
+        while alive() {
+            // A pull is running (Check Inbox): it takes what is there; look again once it is done.
+            if pullRunning { await nap(0.25); listNow = true; continue }
+            guard let (server, token) = credentials() else { return }
+            var ids: Set<String>
+            if listNow || !waitOffered {
+                if !listNow {
+                    await nap(watchPollInterval)
+                    guard alive() else { return }
+                    if pullRunning { continue }
+                }
+                switch await client.listInbox(server: server, token: token) {
+                case .success(let l): ids = Set(l)
+                case .failure: guard alive() else { return }; await backoff(); continue
+                }
+            } else {
+                let asked = Date()
+                switch await client.waitInbox(server: server, token: token) {
+                case .success(let w) where !w.supported:
+                    waitOffered = false
+                    continue
+                case .success(let w):
+                    ids = Set(w.ids)
+                    // A reply that comes back at once with nothing new is not a working long poll (a proxy
+                    // in between, say): do not spin on it.
+                    if !w.arrived, Date().timeIntervalSince(asked) < 1 { await nap(5) }
+                case .failure: guard alive() else { return }; await backoff(); continue
+                }
+            }
+            guard alive() else { return }
+            listNow = false
+            failures = 0
+            if ids.isSubset(of: known) { known = ids; continue }
+            if pullRunning { listNow = true; continue }
+            let ok = await runPull(automatic: true)
+            guard alive() else { return }
+            if listingStale { await rebuildListing() }
+            guard alive() else { return }
+            if ok {
+                // What is still there now and was in `ids` could not be brought in; anything else arrived
+                // during the pull, and the immediate list below pulls it.
+                known = ids
+                listNow = true
+            } else {
+                await backoff()
+            }
+        }
     }
 
     static func message(forPullError code: String) -> String {

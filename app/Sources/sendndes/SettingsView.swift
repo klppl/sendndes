@@ -21,7 +21,6 @@ struct SettingsView: View {
 
 private struct GeneralTab: View {
     @Bindable var model: AppModel
-    @AppStorage(Prefs.pullOnUnlock) private var pullOnUnlock = true
     @AppStorage(Prefs.skipOpenWarning) private var skipOpenWarning = false
 
     private static let lockChoices = [1, 5, 10, 15, 30, 60, 120]
@@ -50,7 +49,7 @@ private struct GeneralTab: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
-                Toggle("Check the inbox when the vault unlocks", isOn: $pullOnUnlock)
+                Toggle("Bring in new files from the inbox while the vault is unlocked", isOn: $model.autoPull)
                 Toggle("Ask before opening a decrypted copy", isOn: Binding(get: { !skipOpenWarning }, set: { skipOpenWarning = !$0 }))
             }
         }
