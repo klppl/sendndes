@@ -213,6 +213,74 @@ public struct ServerClient {
         return r.id
     }
 
+    // MARK: Inbox listing and long poll (the background watcher)
+
+    /// What `GET /v1/inbox/wait` answered. `supported` is false for a server without the endpoint (404).
+    public struct InboxWait: Equatable, Sendable {
+        public let ids: [String]
+        public let arrived: Bool
+        public let supported: Bool
+    }
+
+    /// Largest listing accepted: ndesd keeps at most 10 000 files, about 360 KB of ids.
+    static let listCap = 1 << 20
+    /// How long the long poll may take: the server answers after 50 s at the latest.
+    static let waitTimeout: TimeInterval = 75
+
+    /// `GET /inbox`: the ids waiting on the server.
+    public func listInbox(server: ServerURL, token: String) async -> Result<[String], UploadFailure> {
+        switch await inboxRequest(path: "/inbox", server: server, token: token, timeout: 30) {
+        case .failure(let f): return .failure(f)
+        case .success(let r):
+            switch r.status {
+            case 200: return Self.parseIDs(r.data).map { .success($0) } ?? .failure(.unexpectedResponse)
+            default: return .failure(Self.inboxFailure(r.status))
+            }
+        }
+    }
+
+    /// `GET /v1/inbox/wait`: returns once a file arrives, or after about 50 s with the current list.
+    public func waitInbox(server: ServerURL, token: String) async -> Result<InboxWait, UploadFailure> {
+        switch await inboxRequest(path: "/v1/inbox/wait", server: server, token: token, timeout: Self.waitTimeout) {
+        case .failure(let f): return .failure(f)
+        case .success(let r):
+            switch r.status {
+            case 200:
+                guard let ids = Self.parseIDs(r.data) else { return .failure(.unexpectedResponse) }
+                return .success(InboxWait(ids: ids, arrived: r.headers["x-ndes-arrived"] == "1", supported: true))
+            case 404: return .success(InboxWait(ids: [], arrived: false, supported: false))
+            default: return .failure(Self.inboxFailure(r.status))
+            }
+        }
+    }
+
+    private func inboxRequest(path: String, server: ServerURL, token: String, timeout: TimeInterval) async -> Result<Transfer.Reply, UploadFailure> {
+        // H1: the route is checked before every request, as for uploads.
+        guard route.allows(server) else { return .failure(.notTailscaleRoute) }
+        guard let url = URL(string: server.canonical + path) else { return .failure(.unexpectedResponse) }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        return await Transfer.exchange(request: req, body: nil, bodyCap: Self.listCap, timeout: timeout)
+    }
+
+    static func inboxFailure(_ status: Int) -> UploadFailure {
+        switch status {
+        case 401, 403: return .tokenRejected
+        case 429: return .rateLimited
+        case 408, 500...599: return .serverError
+        default: return .unexpectedResponse
+        }
+    }
+
+    /// `{"ids":[...]}` with every id 32 lowercase hex; anything else is nil.
+    static func parseIDs(_ body: Data) -> [String]? {
+        struct R: Decodable { let ids: [String]? }
+        guard let r = try? JSONDecoder().decode(R.self, from: body) else { return nil }
+        let ids = r.ids ?? []
+        return ids.allSatisfy(isValidID) ? ids : nil
+    }
+
     func deleteOwn(id: String, server: ServerURL, token: String) async -> Bool {
         var req = URLRequest(url: URL(string: server.canonical + "/inbox/" + id)!)
         req.httpMethod = "DELETE"
@@ -225,18 +293,31 @@ public struct ServerClient {
 /// A single request on its own session, with the redirect/challenge/size rules.
 final class Transfer: NSObject, URLSessionDataDelegate {
     static let bodyCap = 4096
-    private var cont: CheckedContinuation<Result<(Int, Data), UploadFailure>, Never>?
+    /// A finished exchange: status, body (at most the cap) and the response headers, names lowercased.
+    struct Reply: Sendable {
+        let status: Int
+        let data: Data
+        let headers: [String: String]
+    }
+    private var cont: CheckedContinuation<Result<Reply, UploadFailure>, Never>?
     private var data = Data()
     private var status = 0
+    private var headers: [String: String] = [:]
+    private var cap = Transfer.bodyCap
     private var overflow = false
     private var cancelledByUs = false
     private var session: URLSession?
     private var body: FDBody?
 
     static func run(request: URLRequest, body: FDBody?) async -> Result<(Int, Data), UploadFailure> {
+        await exchange(request: request, body: body).map { ($0.status, $0.data) }
+    }
+
+    static func exchange(request: URLRequest, body: FDBody?, bodyCap: Int = Transfer.bodyCap, timeout: TimeInterval = 60) async -> Result<Reply, UploadFailure> {
         let t = Transfer()
+        t.cap = bodyCap
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { (c: CheckedContinuation<Result<(Int, Data), UploadFailure>, Never>) in
+            await withCheckedContinuation { (c: CheckedContinuation<Result<Reply, UploadFailure>, Never>) in
                 t.cont = c
                 if Task.isCancelled { c.resume(returning: .failure(.unreachable)); t.cont = nil; return }
                 let cfg = URLSessionConfiguration.ephemeral
@@ -247,7 +328,7 @@ final class Transfer: NSObject, URLSessionDataDelegate {
                 cfg.urlCache = nil
                 cfg.urlCredentialStorage = nil
                 cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-                cfg.timeoutIntervalForRequest = 60
+                cfg.timeoutIntervalForRequest = timeout
                 cfg.timeoutIntervalForResource = 24 * 3600
                 cfg.connectionProxyDictionary = [:] // no system proxy: the token goes straight to the server
                 let s = URLSession(configuration: cfg, delegate: t, delegateQueue: nil)
@@ -261,7 +342,7 @@ final class Transfer: NSObject, URLSessionDataDelegate {
         }
     }
 
-    private func finish(_ r: Result<(Int, Data), UploadFailure>) {
+    private func finish(_ r: Result<Reply, UploadFailure>) {
         guard let c = cont else { return }
         cont = nil
         session?.finishTasksAndInvalidate()
@@ -293,13 +374,17 @@ final class Transfer: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let http = response as? HTTPURLResponse
+        status = http?.statusCode ?? 0
+        for (k, v) in http?.allHeaderFields ?? [:] {
+            if let k = k as? String, let v = v as? String { headers[k.lowercased()] = v }
+        }
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive d: Data) {
         data.append(d)
-        if data.count > Transfer.bodyCap {
+        if data.count > cap {
             overflow = true
             dataTask.cancel()
         }
@@ -321,7 +406,7 @@ final class Transfer: NSObject, URLSessionDataDelegate {
             finish(.failure(.unexpectedResponse))
             return
         }
-        finish(.success((status, data)))
+        finish(.success(Reply(status: status, data: data, headers: headers)))
     }
 }
 

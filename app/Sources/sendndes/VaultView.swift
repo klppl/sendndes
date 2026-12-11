@@ -128,7 +128,9 @@ struct VaultBrowser: View {
             }
         }
         .buttonStyle(.chunky).disabled(model.pullRunning)
-        .help("Bring in files waiting on your server (⇧⌘I)")
+        .help(model.inboxWatching
+              ? "New files come in by themselves while the vault is unlocked. Check now (⇧⌘I)"
+              : "Bring in files waiting on your server (⇧⌘I)")
     }
 
     /// One summary for the last pull, with the details a click away.

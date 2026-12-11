@@ -35,7 +35,6 @@ enum Pane: String, CaseIterable, Identifiable {
 
 /// Preference keys owned by the views (AppCore keeps its own).
 enum Prefs {
-    static let pullOnUnlock = "pullOnUnlock"
     static let skipOpenWarning = "skipOpenWarning"
     static let recentVaults = "recentVaults"
     static let hideConnectHint = "hideConnectHint"
@@ -64,12 +63,6 @@ enum RecentVaults {
 
 extension AppModel {
     var serverConfigured: Bool { tokenIsSet && !tokenNeedsReentry && !serverURLText.isEmpty }
-
-    /// Pull, then refresh the list so the arrivals show up by name.
-    func pullAndRefresh() async {
-        await pull()
-        if listingStale { await rebuildListing() }
-    }
 
     /// Ids added by the last pull; cleared on lock.
     var arrivedIDs: Set<String> { Set(pullItems.filter { $0.kind == .ingested }.map(\.id)) }
@@ -110,7 +103,6 @@ struct ContentView: View {
     @Bindable var model: AppModel
     @State private var pane: Pane = .vault
     @State private var showCreate = false
-    @AppStorage(Prefs.pullOnUnlock) private var pullOnUnlock = true
 
     var body: some View {
         NavigationSplitView {
@@ -145,10 +137,6 @@ struct ContentView: View {
         .sheet(isPresented: $showCreate) { CreateVaultView(model: model, close: { showCreate = false }) }
         .onAppear { RecentVaults.note(model.vaultPath) }
         .onChange(of: model.vaultPath) { _, new in RecentVaults.note(new) }
-        .onChange(of: model.lockState) { _, new in
-            guard new == .unlocked, pullOnUnlock, model.serverConfigured else { return }
-            Task { await model.pullAndRefresh() }
-        }
     }
 }
 

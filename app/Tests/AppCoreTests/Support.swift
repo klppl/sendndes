@@ -129,6 +129,8 @@ final class Env {
         let suite = UserDefaults(suiteName: defaultsName)!
         suite.set("http://127.0.0.1:\(port)", forKey: AppModel.urlKey)
         suite.set(vault, forKey: AppModel.vaultKey)
+        // The inbox watcher is off in tests unless a test turns it on: it would pull behind their backs.
+        suite.set(false, forKey: AppModel.autoPullKey)
         secrets.value = goodToken
         secrets.server = "http://127.0.0.1:\(port)"
         model = AppModel(defaults: suite, secrets: secrets, runner: runner, biometric: biometric, tempBase: tokenBase)
