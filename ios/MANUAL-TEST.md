@@ -1,19 +1,20 @@
 # iPhone app: manual test on a real device
 
-Do this once with your own signing team. Nothing here was run yet. Use a throwaway vault and a test hostname if you can.
+Do this once with your own signing team. Use a throwaway vault and a test hostname if you can. What was already checked on a real iPhone, and what not, is listed in [README.md](README.md) (Status, Not tested).
 
 ## 0. Before you start
 
 - `scripts/build-ios.sh` passes on the Mac.
-- `brew install xcodegen`, `cp ios/Local.xcconfig.example ios/Local.xcconfig`, set `DEVELOPMENT_TEAM`, `cd ios && xcodegen`, open `SendndesIOS.xcodeproj`, select the Sendndes scheme and your iPhone, Run. If signing fails for the App Group or the keychain group, change the identifiers in `ios/project.yml` (and the same strings in `ios/App/SendndesApp.swift` and `ios/ShareExtension/ShareViewController.swift`), then ask to have them reviewed: they decide where the keys live.
-- Server: sealed-only `ndesd` with a tokens file and the Cloudflare tunnel from [CLOUDFLARE.md](../cmd/ndesd/CLOUDFLARE.md). `curl -i https://inbox.example.com/v1/ping` should answer 401 (no token), then 204 with a valid one.
+- iPhone plugged in, unlocked, trusting the Mac, Developer Mode on; then `scripts/build-ios.sh install` builds, signs and installs the app. If signing fails for the App Group or the keychain group (the ids belong to someone else), set another `APP_ID_PREFIX` in `ios/Local.xcconfig` and run it again; every identifier follows from it, no source file changes.
+- Server: sealed-only `ndesd` with pairing on, at an https address with a DNS name the phone can reach (for example `tailscale serve`, or the Cloudflare tunnel from [CLOUDFLARE.md](../cmd/ndesd/CLOUDFLARE.md)). `curl -i https://inbox.example.com/v1/ping` should answer 401 (no token).
 
 ## 1. Pair
 
-1. Mac app > Settings > Devices: device name `iphone-1`, your https address > Show QR code. Note the check value.
-2. Add the token line to the server's tokens file, `sudo systemctl reload ndesd`, `journalctl -u ndesd -n 3` shows "tokens reloaded".
-3. iPhone: Scan the QR code. Allow the camera. The Confirm screen shows the host, the name and the same check value. Pair.
+1. Mac app > Settings > Devices: device name `iphone-1` > Show QR code. Note the check value.
+2. iPhone: Scan the QR code. Allow the camera. The Confirm screen shows the host, the name and the same check value. Pair.
+3. The phone shows a code; the Mac's QR window shows the same code. Approve on the Mac. The phone says it is paired.
 4. Test connection: "Connected". Then repeat with a wrong QR (an old one after revoking, a random QR code): the app says it is not a send n*des code, nothing is saved.
+5. Remove configuration, pair again with "Paste pairing code instead" (paste the `ndes-sender2:…` text) instead of the camera: same Confirm screen and approval. Try once with Deny on the Mac: the phone must not end up paired.
 
 ## 2. Send
 

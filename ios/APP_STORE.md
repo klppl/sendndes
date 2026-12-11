@@ -50,8 +50,8 @@ send n*des is a send-only client for a self-hosted encrypted inbox. It cannot do
 
 Demo server: https://REPLACE-WITH-LIVE-DEMO-ADDRESS
 To pair (no Mac needed):
-1. Open the app. On the scan screen, tap "Use pasted code" and paste this pairing code: REPLACE-WITH-PAIRING-CODE-TEXT (the same text the Mac app encodes in its QR code).
-2. Tap "Pair". The app shows a six-digit code. [REPLACE: I approve it on the server page within minutes, contact REPLACE-WITH-EMAIL / OR: the demo server auto-approves.]
+1. Open the app and start pairing. On the scan screen, tap "Paste pairing code instead" (below the camera), paste this pairing code: REPLACE-WITH-PAIRING-CODE-TEXT (the same text the Mac app encodes in its QR code), and tap "Use pasted code".
+2. Check the server name on the confirm screen and tap "Pair". The app shows a six-digit code. [REPLACE: I approve it on the server page within minutes, contact REPLACE-WITH-EMAIL / OR: the demo server auto-approves.]
 3. Once paired, open Photos or Files, tap Share, choose "send n*des". The item is encrypted and queued, then shows as sent on the app's home screen.
 
 Notes for review:

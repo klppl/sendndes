@@ -4,7 +4,9 @@ import SwiftUI
 import AVFoundation
 import UIKit
 
-/// Scan-only pairing: the camera is the only way in (no paste, no photo library), except in debug builds (see `DebugPasteField`).
+/// Pairing: scan the QR code from the Mac. If the camera cannot read the screen (or there is no camera, as in the
+/// Simulator), the same text can be pasted (`PasteCodeField`); it takes the same `scanned` path as a camera read, so
+/// the owner still compares the check value before anything is saved.
 struct ScannerScreen: View {
     @Bindable var model: SenderModel
     @State private var denied = false
@@ -19,45 +21,53 @@ struct ScannerScreen: View {
             }
             .padding(.horizontal, 20).padding(.top, 16)
             if denied {
-                EmptyState(mood: .oops, title: "No camera access", text: "send n*des needs the camera only to read the pairing code. Allow it in Settings > send n*des.",
+                EmptyState(mood: .oops, title: "No camera access", text: "send n*des needs the camera only to read the pairing code. Allow it in Settings > send n*des, or paste the code below.",
                            button: "Open Settings", action: { if let u = URL(string: UIApplication.openSettingsURLString) { openURL(u) } })
             } else {
                 QRScannerView(onCode: { model.scanned($0) }, onDenied: { denied = true })
                     .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.ink, lineWidth: 3))
-                    .padding(20)
-                Note(text: "Point the camera at the QR code on your Mac.").padding(.horizontal, 20).padding(.bottom, 20)
+                    .padding(.horizontal, 20).padding(.top, 20)
+                Note(text: "Point the camera at the QR code on your Mac.").padding(.horizontal, 20)
             }
-            #if DEBUG
-            DebugPasteField(model: model)
-            #endif
+            PasteCodeField(model: model, startOpen: denied)
         }
     }
 }
 
-#if DEBUG
-/// Debug builds only (the Simulator has no camera): paste the `payload:` line of `ndes sender-config --pair`.
-/// It goes through the same `scanned` path as a camera read, so the owner still compares the check value.
-private struct DebugPasteField: View {
+/// "Paste pairing code": the text the Mac encodes in its QR code (`ndes-sender2:…`). Collapsed until tapped.
+private struct PasteCodeField: View {
     @Bindable var model: SenderModel
+    var startOpen = false
+    @State private var open = false
     @State private var text = ""
 
+    private var code: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Debug: paste the pairing code").font(.footnote).foregroundStyle(Theme.ink)
-            TextField("ndes-sender2:…", text: $text)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                .submitLabel(.go).onSubmit { if !text.isEmpty { model.scanned(text.trimmingCharacters(in: .whitespacesAndNewlines)) } }
-                .font(.footnote.monospaced())
-                .padding(10)
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.ink, lineWidth: 2))
-            Button("Use pasted code") { model.scanned(text.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                .buttonStyle(.chunkySmall).disabled(text.isEmpty)
+        Group {
+            if open || startOpen {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Paste the pairing code").font(.footnote).foregroundStyle(Theme.ink)
+                    HStack(spacing: 8) {
+                        TextField("ndes-sender2:…", text: $text)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .submitLabel(.go).onSubmit { if !code.isEmpty { model.scanned(code) } }
+                            .font(.footnote.monospaced())
+                            .padding(10)
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.ink, lineWidth: 2))
+                        Button("Use pasted code") { model.scanned(code) }
+                            .buttonStyle(.chunkySmall).disabled(code.isEmpty)
+                    }
+                }
+            } else {
+                Button("Paste pairing code instead") { open = true }.buttonStyle(.plain)
+                    .font(.footnote).foregroundStyle(Theme.ink).underline()
+            }
         }
         .padding(.horizontal, 20).padding(.bottom, 20)
     }
 }
-#endif
 
 struct QRScannerView: UIViewControllerRepresentable {
     let onCode: (String) -> Void

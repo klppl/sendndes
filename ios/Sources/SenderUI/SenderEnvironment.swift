@@ -1,8 +1,9 @@
 import Foundation
 import SenderCore
 
-/// Where the app and its share extension keep things. The identifiers are placeholders the owner confirms
-/// (project.yml): App Group `group.se.klippel.sendndes`, keychain group `$(AppIdentifierPrefix)se.klippel.sendndes.shared`.
+/// Where the app and its share extension keep things. The identifiers come from the Info.plist (project.yml), which
+/// derives them from `APP_ID_PREFIX` (Base.xcconfig / Local.xcconfig): App Group `group.<prefix>`, keychain group
+/// `$(AppIdentifierPrefix)<prefix>.shared`, background session `<prefix>.ios.upload`.
 public struct SenderEnvironment: Sendable {
     public let appGroup: String
     public let keychainGroup: String?
@@ -14,6 +15,18 @@ public struct SenderEnvironment: Sendable {
         self.keychainGroup = keychainGroup
         self.uploadSessionIdentifier = uploadSessionIdentifier
         self.container = container
+    }
+
+    /// The real one, with the identifiers read from the bundle's Info.plist (keys `AppGroup`, `KeychainAccessGroup`,
+    /// `UploadSessionIdentifier`). Without those keys (SwiftPM builds of the entry points) it uses the owner's defaults.
+    public static func live(bundle: Bundle = .main) -> SenderEnvironment {
+        func value(_ key: String) -> String? {
+            guard let s = bundle.object(forInfoDictionaryKey: key) as? String, !s.isEmpty, !s.contains("$(") else { return nil }
+            return s
+        }
+        return live(appGroup: value("AppGroup") ?? "group.se.klippel.sendndes",
+                    keychainGroup: value("KeychainAccessGroup"),
+                    sessionIdentifier: value("UploadSessionIdentifier") ?? "se.klippel.sendndes.ios.upload")
     }
 
     /// The real one: the App Group container, falling back to Application Support (previews, tests).
