@@ -40,15 +40,22 @@ public enum URLPolicy {
 
     /// Tidies what a person typed or pasted before `parse`, which stays strict (its cases are shared with the Go
     /// helper): surrounding whitespace and trailing slashes go, a missing scheme means https://, and
-    /// http://localhost means http://127.0.0.1.
+    /// http://localhost means http://127.0.0.1. The server's admin page lives on the same address under
+    /// /admin, so a pasted admin page address (…/admin, …/admin/?code=…) means the server itself.
     public static func normalize(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        while s.hasSuffix("/") { s.removeLast() }
         guard !s.isEmpty else { return s }
         if s.range(of: "://") == nil {
             let l = s.lowercased()
             s = (l == "localhost" || l.hasPrefix("localhost:") ? "http://" : "https://") + s
         }
+        if let scheme = s.range(of: "://"), let slash = s[scheme.upperBound...].firstIndex(of: "/") {
+            let path = s[slash...].lowercased()
+            if path == "/admin" || ["/admin/", "/admin?", "/admin#"].contains(where: path.hasPrefix) {
+                s = String(s[..<slash])
+            }
+        }
+        while s.hasSuffix("/") { s.removeLast() }
         let l = s.lowercased()
         if l == "http://localhost" || l.hasPrefix("http://localhost:") { s = "http://127.0.0.1" + s.dropFirst("http://localhost".count) }
         return s
