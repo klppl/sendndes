@@ -151,14 +151,14 @@
 <span class="pr">$</span> docker compose logs ndesd</code></pre>
         </div>
         <ul class="plain">
-          <li>The compose file runs the prebuilt image <code>ghcr.io/klppl/sendndes:latest</code> (amd64 and arm64). Both ports stay on this machine: the admin page on <code>127.0.0.1:8080</code>, the sync port on <code>127.0.0.1:8485</code>.</li>
+          <li>The compose file runs the prebuilt image <code>ghcr.io/klppl/sendndes:latest</code> (amd64 and arm64). It uses one port, kept on this machine: <code>127.0.0.1:8485</code>. Devices connect to it and the admin page is at <code>/admin</code> on the same address.</li>
           <li><code>tailscale serve</code> publishes the sync port as <code>https://&lt;host&gt;.&lt;tailnet&gt;.ts.net</code>, with a certificate, to your tailnet only. That is the address your Mac and iPhone use. If Tailscale says HTTPS certificates are off, turn them on in its admin console under DNS. If it says access denied, run it with <code>sudo</code>.</li>
-          <li>The log shows a framed box with a one-time setup code and a link, <code>http://127.0.0.1:8080/?code=…</code>, with the code already filled in.</li>
+          <li>The log shows a framed box with a one-time setup code and a link, <code>http://127.0.0.1:8485/admin/?code=…</code>, with the code already filled in.</li>
         </ul>
         <div class="callout tip">
           <span class="lab">Server on another machine?</span>
-          <p>The admin page only listens on the server itself. Open an SSH tunnel from your Mac first, then open the link from the log in your Mac's browser:</p>
-          <p><code>ssh -L 8080:127.0.0.1:8080 your-server</code></p>
+          <p>On your tailnet, open <code>https://&lt;host&gt;.&lt;tailnet&gt;.ts.net/admin</code> and type the setup code from the log. Without Tailscale, open an SSH tunnel from your Mac first, then open the link from the log in your Mac's browser:</p>
+          <p><code>ssh -L 8485:127.0.0.1:8485 your-server</code></p>
         </div>
       </section>
 
@@ -172,7 +172,7 @@
           </li>
           <li>
             <span class="st">Enter the address your devices use</span>
-            <p>Keep the recommended choice (in Docker, <b>Docker port mapping</b>) and enter the <code>https://&lt;host&gt;.&lt;tailnet&gt;.ts.net</code> address from <code>tailscale serve</code>. The page checks that both the Mac and the iPhone will accept it.</p>
+            <p>Enter the <code>https://&lt;host&gt;.&lt;tailnet&gt;.ts.net</code> address from <code>tailscale serve</code>. The page checks that both the Mac and the iPhone will accept it.</p>
             <figure class="shot"><img src="../screenshots/web-setup-reachability.webp" width="1600" height="1251" loading="lazy" alt="Setup step: the address your devices use, checked as working for the Mac and the iPhone"><figcaption>How your devices reach the server.</figcaption></figure>
           </li>
           <li>
@@ -320,7 +320,7 @@
           <table class="doc-table">
             <thead><tr><th>You want</th><th>Where</th></tr></thead>
             <tbody>
-              <tr><td>A Cloudflare Tunnel instead of Tailscale</td><td><a href="https://github.com/klppl/sendndes/blob/main/cmd/ndesd/CLOUDFLARE.md">Cloudflare notes</a>. Bot protection can block the apps, so you need a WAF skip rule. The admin page needs its own Access policy and <code>NDESD_ADMIN_BEHIND_PROXY=1</code>.</td></tr>
+              <tr><td>A Cloudflare Tunnel instead of Tailscale</td><td><a href="https://github.com/klppl/sendndes/blob/main/cmd/ndesd/CLOUDFLARE.md">Cloudflare notes</a>. Bot protection can block the apps, so you need a WAF skip rule. The admin page (<code>/admin</code>) is refused through a public tunnel unless you add an Access policy for that path and set <code>NDESD_ADMIN_BEHIND_PROXY=1</code>.</td></tr>
               <tr><td>Caddy or another HTTPS reverse proxy</td><td>Point it at the sync port (<code>127.0.0.1:8485</code>) and enter its <code>https://</code> address on the setup page. See the <a href="https://github.com/klppl/sendndes/blob/main/cmd/ndesd/DEPLOY.md">server reference</a> for the rate-limit and client-IP caveats.</td></tr>
               <tr><td>The Linux binary with systemd, no Docker</td><td><code>scripts/build-linux.sh</code>, then the hardened unit in the <a href="https://github.com/klppl/sendndes/blob/main/cmd/ndesd/DEPLOY.md">server reference</a>.</td></tr>
               <tr><td>Classic mode: flags and a tokens file, no web page</td><td>The <a href="https://github.com/klppl/sendndes/blob/main/cmd/ndesd/DEPLOY.md">server reference</a>.</td></tr>

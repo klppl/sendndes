@@ -170,7 +170,7 @@
           <li><b>Guided setup</b>: claim it, pick how devices reach it, then connect your Mac and phone by approving a code.</li><li><b>Devices</b>: approve a new device during a ten-minute window, and remove one to cut its access at once.</li>
           <li><b>Made for Tailscale</b>, and happy behind tailscale serve, Caddy or a Cloudflare Tunnel. Set the public address devices should use, like <code>https://vault.example.com</code>.</li>
           <li><b>Can't read your vault.</b> It holds a public key and hashed device tokens, never your passphrase.</li>
-          <li><b>One Docker image</b>: <code>ghcr.io/klppl/sendndes</code>. The admin page only answers your own network.</li>
+          <li><b>One Docker image, one port</b>: <code>ghcr.io/klppl/sendndes</code>. The admin page, at <code>/admin</code>, only answers your own network and tailnet.</li>
           <li><b>The admin page works on a phone</b> too, in light or dark.</li>
         </ul>
       </div>
@@ -223,7 +223,7 @@
   <section class="selfhost" id="selfhost">
     <div class="selfhost-copy">
       <h2>Up in four commands.</h2>
-      <p>Run the inbox on any always-on Linux box with Docker and Tailscale. The log prints a link to the setup page; open it on that machine (or over an SSH tunnel) and it walks you through the rest.</p>
+      <p>Run the inbox on any always-on Linux box with Docker and Tailscale. The log prints a link to the setup page; open it on that machine or at <code>/admin</code> on your tailnet address, and it walks you through the rest.</p>
       <p class="small">The Mac app is a <a href="https://github.com/klppl/sendndes/releases/latest">download</a>. Every step, including the iPhone app and what to do when something goes wrong, is in the <a href="guide/">guide</a>.</p>
     </div>
     <div class="terminal">
