@@ -48,9 +48,13 @@ final class URLPolicyTests: XCTestCase {
             ("HTTP://LOCALHOST", "http://127.0.0.1"),
             ("localhost:8485", "http://127.0.0.1:8485"),
             ("http://100.101.102.103:8485/", "http://100.101.102.103:8485"),
+            ("https://inbox.example.com/admin", "https://inbox.example.com"),
+            ("https://inbox.example.com/Admin/?code=AB12C-DE34F", "https://inbox.example.com"),
+            ("inbox.example.com/admin/#devices", "https://inbox.example.com"),
+            ("http://127.0.0.1:8485/admin/", "http://127.0.0.1:8485"),
         ]
         for (raw, want) in cases { XCTAssertEqual(try URLPolicy.parseTyped(raw).canonical, want, raw.debugDescription) }
-        for bad in ["", "   ", "http://localhost.evil.com", "http://example.com", "https://example.com/path", "ftp://x.example"] {
+        for bad in ["", "   ", "http://localhost.evil.com", "http://example.com", "https://example.com/path", "https://example.com/administrator", "ftp://x.example"] {
             XCTAssertThrowsError(try URLPolicy.parseTyped(bad), bad)
         }
         XCTAssertEqual(URLPolicy.normalize("http://localhostx"), "http://localhostx")
