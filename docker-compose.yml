@@ -1,21 +1,22 @@
-# ndes sync server. Start with:  docker compose up -d
-# Setup code for the web GUI:     docker compose logs ndesd
+# send n*des inbox server.
+#   docker compose up -d && docker compose logs ndesd   (the log shows the setup code and link)
+#
+# Both ports are bound to this machine only. Devices need HTTPS; with Tailscale on this machine:
+#   tailscale serve --bg --https=443 http://127.0.0.1:8485
+# and they connect to https://<this-machine>.<your-tailnet>.ts.net
 services:
   ndesd:
-    build: .
+    image: ghcr.io/klppl/sendndes:latest
     restart: unless-stopped
-    # Only if the GUI is behind a Cloudflare Tunnel / reverse proxy. Protect the
-    # hostname with a Cloudflare Access policy too (see cmd/ndesd/DEPLOY.md).
-    # environment:
-    #   NDESD_ADMIN_BEHIND_PROXY: "1"
     volumes:
       - ndesd-data:/data
     ports:
-      # Admin web GUI: bound to this machine only. Reach it from elsewhere over
-      # an SSH tunnel or Tailscale (use "<tailscale-ip>:8080:8080").
+      # Admin web GUI. From another computer: ssh -L 8080:127.0.0.1:8080 <this-machine>
       - "127.0.0.1:8080:8080"
-      # Sync port your devices connect to. Plain HTTP: put it on Tailscale/VPN
-      # ("<tailscale-ip>:8485:8485") or behind an HTTPS reverse proxy.
-      - "8485:8485"
+      # Sync port. tailscale serve (or another HTTPS proxy) forwards to it.
+      - "127.0.0.1:8485:8485"
+    # Only if the GUI is behind a Cloudflare Tunnel or reverse proxy (protect it with Cloudflare Access too):
+    # environment:
+    #   NDESD_ADMIN_BEHIND_PROXY: "1"
 volumes:
   ndesd-data:

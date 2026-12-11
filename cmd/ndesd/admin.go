@@ -486,6 +486,7 @@ func (a *adminServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"file_count": count,
 		"file_bytes": total,
 		"free_bytes": a.m.freeBytes(),
+		"container":  inContainer(),
 	})
 }
 
