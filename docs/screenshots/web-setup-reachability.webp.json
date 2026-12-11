@@ -1,4 +1,4 @@
 {
-  "prompt": "Origin: Headless Chrome capture of the real ndesd admin page (cmd/ndesd/web) running against a throwaway demo data directory (example address, sample files); not generated.",
-  "createdAt": "2026-10-20T20:25:25.748Z"
+  "prompt": "Origin: capture of the real ndesd admin page (ghcr.io/klppl/sendndes:latest in Docker, throwaway data) in Orca's browser at 1100x1150 CSS px, 2x, cropped; example address; not generated.",
+  "createdAt": "2026-12-11T19:22:00.000Z"
 }
