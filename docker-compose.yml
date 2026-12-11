@@ -14,9 +14,11 @@ services:
       - ndesd-data:/data
     ports:
       - "127.0.0.1:8485:8485"
-    # Only if a public tunnel (Cloudflare Tunnel) or proxy should reach /admin too; protect <host>/admin with
-    # Cloudflare Access (or another access policy) first:
     # environment:
+    #   # Optional: the admin password (10+ characters). Skips the setup code; the page can't change it.
+    #   NDESD_ADMIN_PASSWORD: "choose a long password"
+    #   # Only if a public tunnel (Cloudflare Tunnel) or proxy should reach /admin too; protect <host>/admin
+    #   # with Cloudflare Access (or another access policy) first:
     #   NDESD_ADMIN_BEHIND_PROXY: "1"
 volumes:
   ndesd-data:

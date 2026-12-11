@@ -152,7 +152,13 @@ type manager struct {
 	// and closing the inbox then only swaps the handler; the saved listen address and TLS files are unused.
 	// Empty: the inbox gets a listener of its own, opened and closed from the GUI (with a separate admin port).
 	sharedAddr string
+
+	// envPass is set when NDESD_ADMIN_PASSWORD gives the admin password: a salted hash, never the password
+	// itself. It overrides a password saved in admin.json, and the page cannot change it.
+	envPass *envPassword
 }
+
+type envPassword struct{ salt, hash []byte }
 
 // inboxGate hands the running inbox handler to requests and lets the manager wait for those in flight
 // before it wipes a handler it took away.
@@ -787,18 +793,54 @@ func (m *manager) status() syncStatus {
 
 // ---- admin password ----
 
-func (m *manager) hasPassword() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.state.PassHash != ""
-}
+// adminPasswordEnv names the environment variable that, when set, is the admin password.
+const adminPasswordEnv = "NDESD_ADMIN_PASSWORD"
 
-func (m *manager) setPassword(pw string) error {
+var errPasswordFromEnv = errors.New("the admin password is set by " + adminPasswordEnv + " on the server: change it there and restart")
+
+func checkPasswordRules(pw string) error {
 	if len([]rune(pw)) < 10 {
 		return errors.New("password must be at least 10 characters")
 	}
 	if len(pw) > 256 {
 		return errors.New("password is too long")
+	}
+	return nil
+}
+
+// usePasswordFromEnv makes pw the admin password for as long as the process runs. Only a salted hash is kept.
+func (m *manager) usePasswordFromEnv(pw string) error {
+	if err := checkPasswordRules(pw); err != nil {
+		return fmt.Errorf("%s: %w", adminPasswordEnv, err)
+	}
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.envPass = &envPassword{salt: salt, hash: hashPassword(pw, salt)}
+	return nil
+}
+
+func (m *manager) passwordFromEnv() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.envPass != nil
+}
+
+func (m *manager) hasPassword() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.envPass != nil || m.state.PassHash != ""
+}
+
+func (m *manager) setPassword(pw string) error {
+	if m.passwordFromEnv() {
+		return errPasswordFromEnv
+	}
+	if err := checkPasswordRules(pw); err != nil {
+		return err
 	}
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
@@ -813,8 +855,12 @@ func (m *manager) setPassword(pw string) error {
 
 func (m *manager) checkPassword(pw string) bool {
 	m.mu.Lock()
+	env := m.envPass
 	saltS, hashS := m.state.PassSalt, m.state.PassHash
 	m.mu.Unlock()
+	if env != nil {
+		return len(pw) <= 256 && constantTimeEqual(hashPassword(pw, env.salt), env.hash)
+	}
 	salt, err1 := base64.RawStdEncoding.DecodeString(saltS)
 	want, err2 := base64.RawStdEncoding.DecodeString(hashS)
 	if err1 != nil || err2 != nil || len(want) == 0 || len(pw) > 256 {
