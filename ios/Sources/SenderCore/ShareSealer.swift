@@ -117,22 +117,24 @@ public struct ShareSealer: Sendable {
             let item = try sealOpened(fd: originalFD, candidate: original, url: url, suggestedName: suggestedName, mime: mime)
             return ShareResult(item: item, metadata: .unsupported)
         }
-        let (outputFD, output) = try Self.inspect(scrubbed)
+        let (outputFD, output) = try Self.inspect(scrubbed.url)
+        // A camera file's filesystem timestamp can also expose its capture time.
+        let sentAt = Int64(now().timeIntervalSince1970 * 1_000_000_000)
         let item = try sealOpened(fd: outputFD, candidate: output, url: url, suggestedName: suggestedName,
-                                  mime: mime, originalMtime: original.mtimeNanos)
-        return ShareResult(item: item, metadata: .removed)
+                                  mime: mime, metadataMtime: sentAt)
+        return ShareResult(item: item, metadata: scrubbed.photoEffectsRemoved ? .removedWithPhotoEffects : .removed)
     }
 
     /// The second half of `seal`, after the file is open and checked. Split out so tests can change the file in between.
     package func sealOpened(fd: Int32, candidate cand: Candidate, url: URL, suggestedName: String?, mime: String?,
-                            originalMtime: Int64? = nil) throws -> SealedItem {
+                            metadataMtime: Int64? = nil) throws -> SealedItem {
         guard let dir = FileNames.validateFolder(folder) else { close(fd); throw SealError.badFolder }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
 
         let ext = url.pathExtension.isEmpty ? (suggestedName.map { ($0 as NSString).pathExtension } ?? "") : url.pathExtension
         let name = FileNames.sanitize(suggestedName, fallback: FileNames.fallbackName(now: now(), ext: ext))
         let type = mime ?? (ext.isEmpty ? nil : UTType(filenameExtension: ext)?.preferredMIMEType) ?? ""
-        let mtime = originalMtime ?? cand.mtimeNanos ?? Int64(now().timeIntervalSince1970 * 1_000_000_000)
+        let mtime = metadataMtime ?? cand.mtimeNanos ?? Int64(now().timeIntervalSince1970 * 1_000_000_000)
 
         let meta: Metadata
         do { meta = try Metadata(name: name, dir: dir, mtime: mtime, mime: type, rev: 1, size: cand.size) }

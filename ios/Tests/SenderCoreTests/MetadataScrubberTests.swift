@@ -7,6 +7,83 @@ import UniformTypeIdentifiers
 @testable import SenderCore
 
 struct MetadataScrubberTests {
+    private let captureDate = "2025:03:04 05:06:07"
+    private let xmpCreator = "Private-XMP-Creator-7550"
+    private let auxCreator = "Private-Aux-Creator-7591"
+
+    private func customMetadata(_ creator: String) throws -> CGMutableImageMetadata {
+        let metadata = CGImageMetadataCreateMutable()
+        try #require(CGImageMetadataRegisterNamespaceForPrefix(metadata, "https://fixture.invalid/ns/" as CFString,
+                                                               "fixture" as CFString, nil))
+        try #require(CGImageMetadataSetValueWithPath(metadata, nil, "fixture:creator" as CFString, creator as CFString))
+        return metadata
+    }
+
+    private func verifyRemovedBytes(_ strings: [String], from input: URL, to output: URL) throws {
+        let original = try Data(contentsOf: input)
+        let scrubbed = try Data(contentsOf: output)
+        for marker in strings {
+            let bytes = Data(marker.utf8)
+            try #require(original.range(of: bytes) != nil, "Fixture must contain \(marker)")
+            #expect(scrubbed.range(of: bytes) == nil, "Leaks \(marker) in serialized output")
+        }
+    }
+
+    @Test(arguments: [5712, 8064])
+    func fullResolutionHEIC(width: Int) async throws {
+        let height = width * 3 / 4
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let input = directory.appendingPathComponent("iphone.heic")
+        try writeFullResolutionHEIC(input, width: width, height: height)
+        let source = try #require(CGImageSourceCreateWithURL(input as CFURL, nil))
+        try #require(CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeDisparity) != nil)
+        let result = try await MetadataScrubber.scrub(input, type: .heic, into: directory)
+        #expect(result?.photoEffectsRemoved == true)
+        let output = try #require(result).url
+        try verifyRemovedBytes([xmpCreator, auxCreator, captureDate, "Private-Software-6852"],
+                               from: input, to: output)
+        let scrubbed = try #require(CGImageSourceCreateWithURL(output as CFURL, nil))
+        let properties = try #require(CGImageSourceCopyPropertiesAtIndex(scrubbed, 0, nil) as? [CFString: Any])
+        #expect(properties[kCGImagePropertyPixelWidth] as? Int == width)
+        #expect(properties[kCGImagePropertyPixelHeight] as? Int == height)
+        #expect(properties[kCGImagePropertyOrientation] as? Int == 6)
+        #expect(properties[kCGImagePropertyProfileName] as? String == "Display P3")
+        #expect(CGImageSourceCopyAuxiliaryDataInfoAtIndex(scrubbed, 0, kCGImageAuxiliaryDataTypeDisparity) == nil)
+    }
+
+    private func writeFullResolutionHEIC(_ url: URL, width: Int, height: Int) throws {
+        let space = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+        let context = try #require(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                             bytesPerRow: 0, space: space,
+                                             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(red: 0.2, green: 0.4, blue: 0.7, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let destination = try #require(CGImageDestinationCreateWithURL(url as CFURL, UTType.heic.identifier as CFString, 1, nil))
+        let metadata = CGImageMetadataCreateMutable()
+        try #require(CGImageMetadataRegisterNamespaceForPrefix(metadata, "https://fixture.invalid/ns/" as CFString,
+                                                               "fixture" as CFString, nil))
+        try #require(CGImageMetadataSetValueWithPath(metadata, nil, "fixture:creator" as CFString, xmpCreator as CFString))
+        try #require(CGImageMetadataSetValueMatchingImageProperty(metadata, kCGImagePropertyTIFFDictionary,
+                                                                 kCGImagePropertyTIFFSoftware, "Private-Software-6852" as CFString))
+        try #require(CGImageMetadataSetValueMatchingImageProperty(metadata, kCGImagePropertyTIFFDictionary,
+                                                                 kCGImagePropertyTIFFOrientation, 6 as NSNumber))
+        try #require(CGImageMetadataSetValueMatchingImageProperty(metadata, kCGImagePropertyTIFFDictionary,
+                                                                 kCGImagePropertyTIFFDateTime, captureDate as CFString))
+        try #require(CGImageMetadataSetValueMatchingImageProperty(metadata, kCGImagePropertyExifDictionary,
+                                                                 kCGImagePropertyExifDateTimeOriginal, captureDate as CFString))
+        CGImageDestinationAddImageAndMetadata(destination, try #require(context.makeImage()), metadata,
+                                              [kCGImagePropertyOrientation: 6] as CFDictionary)
+        let disparity: [CFString: Any] = [
+            kCGImageAuxiliaryDataInfoData: Data(repeating: 0x3c, count: 24 * 24 * 2),
+            kCGImageAuxiliaryDataInfoDataDescription: [kCGImagePropertyWidth: 24, kCGImagePropertyHeight: 24,
+                                                       kCGImagePropertyBytesPerRow: 48, kCGImagePropertyPixelFormat: kCVPixelFormatType_DisparityFloat16],
+            kCGImageAuxiliaryDataInfoMetadata: try customMetadata(auxCreator),
+        ]
+        CGImageDestinationAddAuxiliaryDataInfo(destination, kCGImageAuxiliaryDataTypeDisparity, disparity as CFDictionary)
+        try #require(CGImageDestinationFinalize(destination))
+    }
+
     @Test(arguments: [UTType.jpeg, .heic, .tiff])
     func photo(type: UTType) async throws {
         let directory = try makeDirectory()
@@ -40,7 +117,8 @@ struct MetadataScrubberTests {
         try #require(originalTIFF[kCGImagePropertyTIFFModel] as? String == "Fixture Model")
         try #require(original.properties[kCGImagePropertyOrientation] as? Int == 6)
         let result = try await MetadataScrubber.scrub(input, type: type, into: directory)
-        let output = try readImage(#require(result))
+        let outputURL = try #require(result).url
+        let output = try readImage(outputURL)
         #expect(output.properties[kCGImagePropertyGPSDictionary] == nil)
         let tiff = output.properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
         #expect(tiff?[kCGImagePropertyTIFFMake] == nil)
@@ -53,8 +131,66 @@ struct MetadataScrubberTests {
         #expect(output.properties[kCGImagePropertyProfileName] as? String == original.properties[kCGImagePropertyProfileName] as? String)
         #expect(output.properties[kCGImagePropertyPixelWidth] as? Int == 96)
         #expect(output.properties[kCGImagePropertyPixelHeight] as? Int == 64)
+        try verifyRemovedBytes(["Fixture Make", "Fixture Model", "Fixture Comment", "Fixture Lens"], from: input, to: outputURL)
         if type == .jpeg || type == .heic {
             #expect(output.pixels == original.pixels)
+        }
+    }
+
+    @Test func jpegEmbeddedThumbnail() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let input = directory.appendingPathComponent("original.jpg")
+        let marker = "Private-Thumbnail-9210"
+        let space = CGColorSpaceCreateDeviceRGB()
+        let context = try #require(CGContext(data: nil, width: 96, height: 64, bitsPerComponent: 8,
+                                             bytesPerRow: 0, space: space,
+                                             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        let image = try #require(context.makeImage())
+        let preview = try #require(image.cropping(to: CGRect(x: 0, y: 0, width: 16, height: 16)))
+        let mainJPEG = try jpegData(image)
+        var previewJPEG = try jpegData(preview)
+        previewJPEG.insert(contentsOf: [0xff, 0xfe, 0, UInt8(marker.utf8.count + 2)] + Array(marker.utf8), at: 2)
+        // Little-endian TIFF with an empty IFD0 and a preview in IFD1. The offset
+        // and length tags describe the embedded JPEG relative to the TIFF header.
+        var exif = Array("Exif\0\0".utf8)
+        exif += [0x49, 0x49, 0x2a, 0, 8, 0, 0, 0, 0, 0, 14, 0, 0, 0]
+        exif += [3, 0, 3, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0]
+        exif += [1, 2, 4, 0, 1, 0, 0, 0, 56, 0, 0, 0]
+        exif += [2, 2, 4, 0, 1, 0, 0, 0, UInt8(truncatingIfNeeded: previewJPEG.count),
+                 UInt8(truncatingIfNeeded: previewJPEG.count >> 8), 0, 0, 0, 0, 0, 0]
+        exif += previewJPEG
+        let segmentLength = exif.count + 2
+        var fixture = mainJPEG
+        fixture.insert(contentsOf: [0xff, 0xe1, UInt8(segmentLength >> 8), UInt8(truncatingIfNeeded: segmentLength)] + exif, at: 2)
+        try fixture.write(to: input)
+
+        let original = try readImage(input)
+        try #require(original.properties[kCGImagePropertyPixelWidth] as? Int == 96)
+        let result = try await MetadataScrubber.scrub(input, type: .jpeg, into: directory)
+        let output = try #require(result).url
+        try verifyRemovedBytes([marker], from: input, to: output)
+        let outputBytes = try Data(contentsOf: output)
+        #expect(outputBytes.range(of: previewJPEG) == nil)
+        #expect(try readImage(output).properties[kCGImagePropertyPixelWidth] as? Int == 96)
+    }
+
+    private func jpegData(_ image: CGImage) throws -> Data {
+        let bytes = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(bytes, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        try #require(CGImageDestinationFinalize(destination))
+        return bytes as Data
+    }
+
+    @Test(arguments: [UTType.rawImage, .webP, .avi])
+    func unsupportedMediaFailsClosed(_ type: UTType) async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let input = directory.appendingPathComponent("original.data")
+        try Data("Private-Unsupported-Media-4488".utf8).write(to: input)
+        await #expect(throws: MetadataScrubber.Failure.cannotScrub) {
+            try await MetadataScrubber.scrub(input, type: type, into: directory)
         }
     }
 
@@ -82,14 +218,21 @@ struct MetadataScrubberTests {
         let destination = try #require(CGImageDestinationCreateWithURL(input as CFURL, UTType.png.identifier as CFString, 1, nil))
         let tags = [kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGAuthor: "Fixture Author",
                                                    kCGImagePropertyPNGSoftware: "Fixture Software"]]
-        CGImageDestinationAddImage(destination, try #require(context.makeImage()), tags as CFDictionary)
+        let metadata = try customMetadata(xmpCreator)
+        try #require(CGImageMetadataSetValueWithPath(metadata, nil, "fixture:aaaPadding" as CFString,
+                                                     String(repeating: "p", count: 4096) as CFString))
+        try #require(CGImageMetadataSetValueWithPath(metadata, nil, "fixture:userComment" as CFString,
+                                                     "Private-PNG-Comment-7834" as CFString))
+        CGImageDestinationAddImageAndMetadata(destination, try #require(context.makeImage()), metadata, tags as CFDictionary)
         try #require(CGImageDestinationFinalize(destination))
 
         let original = try readImage(input)
         let originalPNG = try #require(original.properties[kCGImagePropertyPNGDictionary] as? [CFString: Any])
         try #require(originalPNG[kCGImagePropertyPNGAuthor] as? String == "Fixture Author")
         let result = try await MetadataScrubber.scrub(input, type: .png, into: directory)
-        let output = try readImage(#require(result))
+        let outputURL = try #require(result).url
+        let output = try readImage(outputURL)
+        try verifyRemovedBytes([xmpCreator, "Fixture Author", "Fixture Software", "Private-PNG-Comment-7834"], from: input, to: outputURL)
         let png = output.properties[kCGImagePropertyPNGDictionary] as? [CFString: Any]
         #expect(png?[kCGImagePropertyPNGAuthor] == nil)
         #expect(png?[kCGImagePropertyPNGSoftware] == nil)
@@ -121,9 +264,11 @@ struct MetadataScrubberTests {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let ext = try #require(UTType(type.rawValue)?.preferredFilenameExtension)
-        let input = directory.appendingPathComponent("original").appendingPathExtension(ext)
-        try await writeMovie(input, type: type)
-        let original = AVURLAsset(url: input)
+        let fixture = directory.appendingPathComponent("fixture").appendingPathExtension(ext)
+        try await writeMovie(fixture, type: type)
+        let input = directory.appendingPathComponent("extensionless")
+        try FileManager.default.copyItem(at: fixture, to: input)
+        let original = AVURLAsset(url: fixture)
         let originalMetadata = try await original.load(.metadata)
         try #require(originalMetadata.contains { $0.commonKey == .commonKeyLocation })
         if type == .mov {
@@ -132,8 +277,19 @@ struct MetadataScrubberTests {
             try #require(originalMetadata.contains { $0.identifier == .quickTimeMetadataModel })
             try #require(originalMetadata.contains { $0.identifier == .quickTimeMetadataSoftware })
         }
-        let result = try await MetadataScrubber.scrub(input, type: nil, into: directory)
-        let output = AVURLAsset(url: try #require(result))
+        let result = try await MetadataScrubber.scrub(input, type: UTType(type.rawValue), into: directory)
+        let outputURL = try #require(result).url
+        #expect(outputURL.pathExtension == ext)
+        let output = AVURLAsset(url: outputURL)
+        switch type {
+        case .mov:
+            try verifyRemovedBytes(["+59.3000+018.1000/", "Fixture Make", "Fixture Model", "Fixture Software"],
+                                   from: input, to: outputURL)
+        default:
+            // ISO media stores the location in a binary loci atom.
+            try verifyRemovedBytes(["loci"], from: input, to: outputURL)
+            if type == .m4v { try verifyRemovedBytes(["Fixture Make"], from: input, to: outputURL) }
+        }
         let metadata = try await output.load(.metadata)
         #expect(!metadata.contains { $0.commonKey == .commonKeyLocation })
         #expect(!metadata.contains { $0.identifier == .quickTimeMetadataMake })
