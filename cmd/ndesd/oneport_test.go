@@ -87,7 +87,7 @@ func TestOnePortRouting(t *testing.T) {
 		t.Fatal("a public browser was sent to the GUI")
 	}
 	// Closed inbox: devices get 503, not the GUI or a 404.
-	for _, p := range []string{"/", "/v1/ping", "/inbox"} {
+	for _, p := range []string{"/", "/v1/ping", "/inbox", "/v1/inbox/wait"} {
 		if w := e.do("GET", p, local, nil, ""); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "inbox is closed") {
 			t.Errorf("closed GET %s: %d %s", p, w.Code, w.Body.String())
 		}
@@ -101,6 +101,9 @@ func TestOnePortRouting(t *testing.T) {
 	}
 	if w := e.do("GET", "/v1/ping", local, nil, ""); w.Code != http.StatusUnauthorized {
 		t.Fatalf("open, no token: %d", w.Code)
+	}
+	if w := e.do("GET", "/v1/inbox/wait", local, nil, ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("open, no token, long poll: %d", w.Code)
 	}
 	// Pairing reaches the inbox handler (window closed: 403), not the GUI.
 	if w := e.do("POST", "/v1/pair/request", local, nil, `{"label":"mac","role":"both","secret_hash":"`+secretHash("s")+`"}`); w.Code != http.StatusForbidden {
