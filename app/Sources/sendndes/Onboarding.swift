@@ -135,6 +135,7 @@ struct LockScreen: View {
     let openCreate: () -> Void
     @State private var passphrase = ""
     @State private var shakes: CGFloat = 0
+    @State private var confirmForget = false
     @FocusState private var fieldFocused: Bool
 
     private var unlocking: Bool { model.lockState == .unlocking }
@@ -227,6 +228,8 @@ struct LockScreen: View {
                 Button("Create a New Vault…", action: openCreate)
                 Divider()
                 Button("Show in Finder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: model.vaultPath) }
+                Divider()
+                Button("Forget This Vault…") { confirmForget = true }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "folder.fill").foregroundStyle(Theme.sun)
@@ -240,6 +243,13 @@ struct LockScreen: View {
             }
             .menuStyle(.button).buttonStyle(.plain).fixedSize()
             .help(model.vaultPath)
+            .confirmationDialog("Forget “\((model.vaultPath as NSString).lastPathComponent)”?", isPresented: $confirmForget, titleVisibility: .visible) {
+                Button("Forget") { forget(trash: false) }
+                Button("Forget and Move to Trash", role: .destructive) { forget(trash: true) }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This Mac stops listing the vault and deletes its saved Touch ID passphrase and server connection. The vault folder stays where it is, so you can open it again later with your passphrase. Move to Trash also puts the folder in the Trash; once the Trash is emptied, the files are gone.")
+            }
             HelpTip(title: "Vaults in Drive or Dropbox",
                     text: "Unlocking reads every file in the vault. In Google Drive “stream” mode or Dropbox online-only folders that can make the sync app download them, so the first unlock may take a while.")
         }
@@ -250,6 +260,24 @@ struct LockScreen: View {
         let p = passphrase
         passphrase = ""
         Task { await model.unlock(passphrase: p) }
+    }
+
+    /// Forgets the vault, switching to the most recent other one if there is one.
+    private func forget(trash: Bool) {
+        let path = model.vaultPath
+        RecentVaults.remove(path)
+        model.forgetVault(switchingTo: RecentVaults.list().first ?? "")
+        if trash {
+            do { try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil) }
+            catch {
+                // The lock screen may be gone (no vault left), so say it in an alert.
+                let a = NSAlert()
+                a.messageText = "The vault was forgotten, but its folder could not be moved to the Trash."
+                a.informativeText = "Remove it in Finder: \(path)"
+                a.runModal()
+            }
+        }
+        passphrase = ""
     }
 
     private func switchTo(_ path: String) {

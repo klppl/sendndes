@@ -291,6 +291,22 @@ public final class AppModel {
         switchVault(to: path)
     }
 
+    /// Forgets the current vault on this Mac: it is locked, and its Touch ID passphrase, server address,
+    /// token and server keys are deleted. The vault folder itself is left alone. Then switches to `next`
+    /// (another vault) or, when `next` is empty, to no vault.
+    public func forgetVault(switchingTo next: String = "") {
+        let path = vaultPath
+        guard !path.isEmpty, next != path else { return }
+        lock()
+        biometric?.remove(vault: path)
+        secrets.select(vault: path, adoptLegacy: false)
+        secrets.deleteToken()
+        var urls = defaults.dictionary(forKey: Self.urlsKey) as? [String: String] ?? [:]
+        urls[path] = nil
+        defaults.set(urls, forKey: Self.urlsKey)
+        switchVault(to: next)
+    }
+
     // MARK: Touch ID
 
     private func refreshTouchID() {
