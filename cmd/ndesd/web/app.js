@@ -89,9 +89,31 @@ function ago(sec) {
   return new Date(sec * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
+// The Clipboard API only works over HTTPS or on localhost; the page is often opened over plain http on a LAN
+// or Tailscale address, so fall back to copying from a hidden, selected text field.
 async function copy(text, label) {
-  try { await navigator.clipboard.writeText(text); toast(label + " copied"); }
-  catch (_) { toast("Couldn't copy. Select the text and copy it by hand."); }
+  try {
+    if (!window.isSecureContext || !navigator.clipboard) throw new Error("no clipboard API");
+    await navigator.clipboard.writeText(text);
+  } catch (_) {
+    if (!copyBySelection(text)) { toast("Couldn't copy. Select the text and copy it by hand."); return; }
+  }
+  toast(label + " copied");
+}
+
+function copyBySelection(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed"; ta.style.top = "0"; ta.style.left = "0"; ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  const prev = document.activeElement;
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+  ta.remove();
+  if (prev && prev.focus) prev.focus();
+  return ok;
 }
 
 // ---------------- Aster (same geometry as app/Sources/sendndes/Mascot.swift) ----------------
