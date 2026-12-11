@@ -47,6 +47,7 @@ Environment variables (mainly for containers):
 | `NDESD_ADMIN_BEHIND_PROXY` | `--admin-behind-proxy` | `1` lets public clients reach the admin page through a proxy on this machine or network. Protect `/admin` with an access policy first. |
 | `NDESD_ADMIN_LISTEN` | `--admin-listen` | Advanced: a separate admin port (for example `0.0.0.0:8080`, then publish `127.0.0.1:8080:8080`). Unset by default. |
 | `NDESD_CLIENT_IP_HEADER` | `--client-ip-header` (classic) | Header naming the client behind a proxy, for example `CF-Connecting-IP`. Honoured only when the TCP peer is loopback, so it does nothing through Docker port mapping or from another container. |
+| `NDESD_ADMIN_PASSWORD` | none | The admin password, 10 to 256 characters. There is no setup code then, it replaces a password saved earlier, and the page cannot change it: change the variable and restart. ndesd keeps only a salted hash in memory and removes the variable from its own environment at startup. Anyone who can run `docker inspect` on the host can read it. |
 | `NDESD_RUN_AS` | none | `uid:gid`. When ndesd starts as root it makes the data folder belong to that user, then switches to it before serving. The image sets `65532:65532`. |
 
 ---

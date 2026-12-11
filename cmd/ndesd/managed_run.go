@@ -35,6 +35,16 @@ func runManaged(dataDir, adminListen string, allowPublic, behindProxy bool, sync
 		fmt.Fprintf(stderr, "ndesd: --sync-listen: %v\n", err)
 		return 1
 	}
+	// The admin password may come from the environment. Read it once and drop it from this process's
+	// environment, so nothing started later inherits it.
+	envPass, havePass := os.LookupEnv(adminPasswordEnv)
+	os.Unsetenv(adminPasswordEnv)
+	if havePass {
+		if err := checkPasswordRules(envPass); err != nil {
+			fmt.Fprintf(stderr, "ndesd: %s: %v\n", adminPasswordEnv, err)
+			return 1
+		}
+	}
 	if err := dropPrivileges(dataDir); err != nil {
 		fmt.Fprintf(stderr, "ndesd: %v\n", err)
 		return 1
@@ -67,6 +77,15 @@ func runManaged(dataDir, adminListen string, allowPublic, behindProxy bool, sync
 	stopReload := installReload(stderr, m.reloadTokens)
 	defer stopReload()
 
+	if havePass {
+		if err := m.usePasswordFromEnv(envPass); err != nil {
+			fmt.Fprintf(stderr, "ndesd: %v\n", err)
+			return 1
+		}
+		envPass = ""
+		m.clearSetupCode()
+		fmt.Fprintf(stderr, "ndesd: admin password: set by %s (it cannot be changed in the web GUI)\n", adminPasswordEnv)
+	}
 	if tried, err := m.startAtBoot(); tried && err != nil {
 		fmt.Fprintf(stderr, "ndesd: sync server did not start: %v (fix it in the web GUI)\n", err)
 	}

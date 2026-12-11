@@ -474,3 +474,43 @@ func TestAdminStartOverRemovesWhatWasPicked(t *testing.T) {
 		t.Fatal("the admin password was reset")
 	}
 }
+
+// NDESD_ADMIN_PASSWORD is the admin password: no claiming step, it wins over a saved password, and the page
+// cannot change it.
+func TestAdminPasswordFromEnv(t *testing.T) {
+	e := newAdminEnv(t)
+	if err := e.m.setPassword("the old saved password"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.m.usePasswordFromEnv("short"); err == nil {
+		t.Fatal("a short password from the environment must be refused")
+	}
+	if err := e.m.usePasswordFromEnv("password from the env"); err != nil {
+		t.Fatal(err)
+	}
+	if w := e.do("GET", "/api/state", "127.0.0.1:1", nil, nil); !strings.Contains(w.Body.String(), `"setup_needed":false`) {
+		t.Fatalf("no claiming step with an env password: %s", w.Body.String())
+	}
+	if w := e.do("POST", "/api/setup", "127.0.0.1:1", map[string]string{"code": "X", "password": "another long password"}, nil); w.Code != 409 {
+		t.Fatalf("setup must be refused: %d", w.Code)
+	}
+	if w := e.do("POST", "/api/login", "127.0.0.1:1", map[string]string{"password": "the old saved password"}, nil); w.Code != 401 {
+		t.Fatalf("the saved password must no longer work: %d", w.Code)
+	}
+	e.ok("POST", "/api/login", map[string]string{"password": "password from the env"})
+	if w := e.ok("GET", "/api/status", nil); !strings.Contains(w.Body.String(), `"password_from_env":true`) {
+		t.Fatalf("status must say the password is from the environment: %s", w.Body.String())
+	}
+	if w := e.do("POST", "/api/password", "127.0.0.1:1", map[string]string{"current": "password from the env", "new": "a brand new password"}, nil); w.Code != 409 {
+		t.Fatalf("changing an env password must be refused: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestRunManagedRefusesShortEnvPassword(t *testing.T) {
+	t.Setenv(adminPasswordEnv, "short")
+	var out, errb bytes.Buffer
+	code := run([]string{"--data", t.TempDir()}, &out, &errb)
+	if code == 0 || !strings.Contains(errb.String(), adminPasswordEnv) || !strings.Contains(errb.String(), "10 characters") {
+		t.Fatalf("expected refusal, got %d %q", code, errb.String())
+	}
+}

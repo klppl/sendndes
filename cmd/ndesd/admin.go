@@ -513,6 +513,10 @@ func (a *adminServer) handlePassword(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusTooManyRequests, "too many attempts, wait a minute")
 		return
 	}
+	if a.m.passwordFromEnv() {
+		apiErr(w, http.StatusConflict, errPasswordFromEnv.Error())
+		return
+	}
 	if !a.m.checkPassword(req.Current) {
 		apiErr(w, http.StatusForbidden, "current password is wrong")
 		return
@@ -585,13 +589,14 @@ func (a *adminServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		files = files[:maxListedFiles]
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"sync":       a.m.status(),
-		"pairing":    a.m.pairingView(),
-		"files":      files,
-		"file_count": count,
-		"file_bytes": total,
-		"free_bytes": a.m.freeBytes(),
-		"container":  inContainer(),
+		"sync":              a.m.status(),
+		"pairing":           a.m.pairingView(),
+		"files":             files,
+		"file_count":        count,
+		"file_bytes":        total,
+		"free_bytes":        a.m.freeBytes(),
+		"container":         inContainer(),
+		"password_from_env": a.m.passwordFromEnv(),
 	})
 }
 

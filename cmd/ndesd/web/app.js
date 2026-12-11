@@ -661,7 +661,9 @@ function dashboard() {
         h("div", { class: "actions" }, btn("Show token", "small", (e) => act(e.currentTarget, async () => { copy((await api("GET", "/api/token")).token, "Token"); }))),
         regenOut, h("div", { class: "actions" }, regen))),
       panel("Start over", "Remove devices, keys or settings and set up again", startOver()),
-      panel("Admin password", "For this page", h("div", {},
+      S.password_from_env ? panel("Admin password", "Set on the server",
+        h("p", { class: "soft small" }, "The password comes from NDESD_ADMIN_PASSWORD on the server. To change it, change that and restart the server."))
+      : panel("Admin password", "For this page", h("div", {},
         h("div", { class: "row" },
           h("label", { class: "field", for: "curpw" }, h("span", { class: "field-label" }, "Current password"), cur),
           h("label", { class: "field", for: "newpw" }, h("span", { class: "field-label" }, "New password (10+ characters)"), nw)),
