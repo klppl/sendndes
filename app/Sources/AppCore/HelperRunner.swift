@@ -21,8 +21,15 @@ private final class Running: @unchecked Sendable {
     let lock = NSLock()
     var process: Process?
     var killed = false
-    func terminate() {
+    /// Bumped by `terminate(cancelPending: true)` (the synchronous stop `lock()` calls). A job notes it before it
+    /// starts and is not spawned if it changed meanwhile, so a lock that comes while the helper is being checked
+    /// or started still stops it. The later async `terminateAll()` does not bump it: it would cancel jobs
+    /// started after the lock.
+    var epoch = 0
+    func currentEpoch() -> Int { lock.lock(); defer { lock.unlock() }; return epoch }
+    func terminate(cancelPending: Bool = false) {
         lock.lock(); defer { lock.unlock() }
+        if cancelPending { epoch += 1 }
         guard let p = process, p.isRunning else { return }
         killed = true
         let pid = p.processIdentifier
@@ -52,6 +59,8 @@ public actor HelperRunner {
 
     /// Test hook: called with the child's pid after spawn and before stdin is written.
     public nonisolated(unsafe) var afterSpawn: (@Sendable (pid_t) -> Void)?
+    /// Test hook: called after the helper check, right before the process is started.
+    public nonisolated(unsafe) var beforeSpawn: (@Sendable () -> Void)?
 
     public init(helperPath: String, expectedSHA256: String?) {
         self.helperPath = helperPath
@@ -74,7 +83,8 @@ public actor HelperRunner {
     }
 
     /// Synchronous stop of the running helper (quit and signal handlers cannot await).
-    public nonisolated func terminateNow() { running.terminate() }
+    /// Also cancels a job that is past the queue but not yet spawned.
+    public nonisolated func terminateNow() { running.terminate(cancelPending: true) }
 
     /// Lock, sleep, quit: drop queued jobs and stop the running one (SIGTERM, then SIGKILL after 5 s).
     public func terminateAll() {
@@ -105,14 +115,18 @@ public actor HelperRunner {
     private func spawn(args: [String], passphrase: @escaping @Sendable () -> String?, output: Output) async throws -> HelperOutcome {
         try await acquire()
         defer { release() }
+        let running = self.running
+        let epoch = running.currentEpoch()
         guard let pass = passphrase() else { throw HelperError.locked }
         try verifyHelper()
         let path = helperPath
         let hook = afterSpawn
-        let running = self.running
+        let pre = beforeSpawn
         return try await withCheckedThrowingContinuation { (c: CheckedContinuation<HelperOutcome, Error>) in
             DispatchQueue.global().async {
-                do { c.resume(returning: try HelperRunner.spawnAndCollect(path: path, args: args, passphrase: pass, running: running, afterSpawn: hook, output: output)) }
+                pre?()
+                do { c.resume(returning: try HelperRunner.spawnAndCollect(path: path, args: args, passphrase: pass, epoch: epoch,
+                                                                          stillWanted: passphrase, running: running, afterSpawn: hook, output: output)) }
                 catch { c.resume(throwing: error) }
             }
         }
@@ -158,7 +172,10 @@ public actor HelperRunner {
 
     // MARK: spawn (blocking; runs on a global queue)
 
-    private static func spawnAndCollect(path: String, args: [String], passphrase: String, running: Running,
+    /// Not started (`HelperError.cancelled`) when `terminate()` ran since `epoch` was taken or `stillWanted`
+    /// now returns nil (the app locked); both are checked under the same lock `terminate()` takes.
+    private static func spawnAndCollect(path: String, args: [String], passphrase: String, epoch: Int,
+                                        stillWanted: @Sendable () -> String?, running: Running,
                                         afterSpawn: (@Sendable (pid_t) -> Void)?,
                                         output: Output) throws -> HelperOutcome {
         let p = Process()
@@ -169,6 +186,7 @@ public actor HelperRunner {
         let inP = Pipe(), outP = Pipe(), errP = Pipe()
         p.standardInput = inP; p.standardOutput = outP; p.standardError = errP
         running.lock.lock()
+        guard running.epoch == epoch, stillWanted() != nil else { running.lock.unlock(); throw HelperError.cancelled }
         running.killed = false
         do { try p.run() } catch { running.lock.unlock(); throw HelperError.spawnFailed }
         running.process = p
