@@ -12,19 +12,27 @@ import (
 	"sync"
 )
 
-// runManaged runs ndesd with the owner-only web GUI. The sync server is
-// started from the saved settings and is controlled from the GUI.
+// runManaged runs ndesd with the owner-only web GUI. By default devices and the GUI share one listener on
+// syncListen, with the GUI under /admin; opening and closing the inbox from the GUI only switches whether
+// device requests are served. An explicit adminListen gives the GUI a listener of its own (the older layout)
+// and the inbox then gets its own listener on the saved sync address.
 func runManaged(dataDir, adminListen string, allowPublic, behindProxy bool, syncListen string, stderr io.Writer) int {
-	host, _, err := net.SplitHostPort(adminListen)
-	if err != nil {
-		fmt.Fprintf(stderr, "ndesd: --admin-listen: %v\n", err)
-		return 1
-	}
-	// Binding the GUI to a specific public address is refused. 0.0.0.0 is
-	// allowed because every request is still checked against its source
-	// address (needed for containers).
-	if ip, perr := netip.ParseAddr(host); perr == nil && !ip.IsUnspecified() && !privateAddr(ip) && !allowPublic {
-		fmt.Fprintf(stderr, "ndesd: refusing to serve the web GUI on public address %s (the GUI is for the owner only; use 127.0.0.1, a LAN or Tailscale address, or --admin-allow-public)\n", host)
+	onePort := adminListen == ""
+	if !onePort {
+		host, _, err := net.SplitHostPort(adminListen)
+		if err != nil {
+			fmt.Fprintf(stderr, "ndesd: --admin-listen: %v\n", err)
+			return 1
+		}
+		// Binding the GUI to a specific public address is refused. 0.0.0.0 is
+		// allowed because every request is still checked against its source
+		// address (needed for containers).
+		if ip, perr := netip.ParseAddr(host); perr == nil && !ip.IsUnspecified() && !privateAddr(ip) && !allowPublic {
+			fmt.Fprintf(stderr, "ndesd: refusing to serve the web GUI on public address %s (the GUI is for the owner only; use 127.0.0.1, a LAN or Tailscale address, or --admin-allow-public)\n", host)
+			return 1
+		}
+	} else if _, _, err := net.SplitHostPort(syncListen); err != nil {
+		fmt.Fprintf(stderr, "ndesd: --sync-listen: %v\n", err)
 		return 1
 	}
 	if err := dropPrivileges(dataDir); err != nil {
@@ -39,12 +47,19 @@ func runManaged(dataDir, adminListen string, allowPublic, behindProxy bool, sync
 	defer m.dir.Close()
 	defer m.shutdown()
 
-	ln, err := net.Listen("tcp", adminListen)
+	listen, what := adminListen, "admin listen"
+	if onePort {
+		listen, what = syncListen, "listen"
+	}
+	ln, err := net.Listen("tcp", listen)
 	if err != nil {
-		fmt.Fprintf(stderr, "ndesd: admin listen: %v\n", err)
+		fmt.Fprintf(stderr, "ndesd: %s: %v\n", what, err)
 		return 1
 	}
 	defer ln.Close()
+	if onePort {
+		m.useSharedListener(ln.Addr().String())
+	}
 
 	m.reg.addHook(m.shutdown)
 	stopSig := installSignalCleanup(m.reg, os.Exit, true)
@@ -56,6 +71,10 @@ func runManaged(dataDir, adminListen string, allowPublic, behindProxy bool, sync
 		fmt.Fprintf(stderr, "ndesd: sync server did not start: %v (fix it in the web GUI)\n", err)
 	}
 	open, sshHint := adminOpenURL(ln.Addr())
+	page := open + "/"
+	if onePort {
+		page = open + adminPrefix + "/"
+	}
 	if !m.hasPassword() {
 		code, err := m.ensureSetupCode()
 		if err != nil {
@@ -66,21 +85,87 @@ func runManaged(dataDir, adminListen string, allowPublic, behindProxy bool, sync
 		if inContainer() {
 			codePath += " (inside the container)"
 		}
-		fmt.Fprint(stderr, setupBanner(code, open, sshHint, codePath))
+		fmt.Fprint(stderr, setupBanner(code, page, sshHint, codePath))
 	}
-	fmt.Fprintf(stderr, "ndesd: web GUI: open %s%s\n", open, guiWhere(sshHint))
+	fmt.Fprintf(stderr, "ndesd: web GUI: open %s%s\n", page, guiWhere(sshHint))
+	if onePort {
+		fmt.Fprintf(stderr, "ndesd: devices connect to %s (or the https address of a proxy in front of it); the web GUI is at /admin on the same address\n", open)
+		if !isLoopbackListen(ln.Addr().String()) && !inContainer() {
+			fmt.Fprintln(stderr, "ndesd: this port speaks plain HTTP: put an HTTPS proxy (tailscale serve, Caddy, a tunnel) in front for your devices")
+		}
+	}
 
 	adm := newAdminServer(m, allowPublic)
 	adm.behindProxy = behindProxy
+	adm.onePort = onePort
 	if behindProxy {
 		fmt.Fprintln(stderr, "ndesd: web GUI is set to run behind a reverse proxy or tunnel. Keep it reachable only through that (for example Cloudflare Access) and the proxy's own login in front.")
 	}
-	srv := newHTTPServer(adm)
+	var h http.Handler = adm
+	if onePort {
+		adm.cookiePath = adminPrefix + "/"
+		h = &frontHandler{m: m, admin: adm}
+	}
+	srv := newHTTPServer(h)
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintf(stderr, "ndesd: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// adminPrefix is where the web GUI lives on the shared port.
+const adminPrefix = "/admin"
+
+// frontHandler serves the sync port. With admin set (one port) it routes /admin/ to the web GUI and sends a
+// browser that opens / there; without it /admin is not found. Everything else goes to the inbox while it
+// is open; while it is closed devices get 503.
+type frontHandler struct {
+	m     *manager
+	admin *adminServer
+}
+
+func (f *frontHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+	if p == adminPrefix || strings.HasPrefix(p, adminPrefix+"/") {
+		if f.admin == nil {
+			httpError(w, http.StatusNotFound, "not found")
+			return
+		}
+		if p == adminPrefix {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				httpError(w, http.StatusNotFound, "not found")
+				return
+			}
+			redirectKeepQuery(w, r, adminPrefix+"/")
+			return
+		}
+		http.StripPrefix(adminPrefix, f.admin).ServeHTTP(w, r)
+		return
+	}
+	// Devices never ask for / as a web page; a browser that does (someone typed the address) gets the GUI,
+	// if it may see it.
+	if p == "/" && f.admin != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		strings.Contains(r.Header.Get("Accept"), "text/html") && f.admin.allowed(r) {
+		redirectKeepQuery(w, r, adminPrefix+"/")
+		return
+	}
+	h := f.m.gate.acquire()
+	if h == nil {
+		w.Header().Set("Cache-Control", "no-store")
+		httpError(w, http.StatusServiceUnavailable, "the inbox is closed")
+		return
+	}
+	defer f.m.gate.release()
+	h.ServeHTTP(w, r)
+}
+
+func redirectKeepQuery(w http.ResponseWriter, r *http.Request, to string) {
+	if r.URL.RawQuery != "" {
+		to += "?" + r.URL.RawQuery
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, to, http.StatusFound)
 }
 
 // adminOpenURL is the address the owner opens the web GUI at. A GUI listening on every interface (as in a
@@ -114,10 +199,11 @@ func guiWhere(sshHint string) string {
 	return where + " (from another computer: " + sshHint + ", then open the same address there)"
 }
 
-// setupBanner is the first-run notice: the setup code and a link that fills it in.
+// setupBanner is the first-run notice: the setup code and a link that fills it in. page is the GUI's address
+// with its trailing slash.
 func setupBanner(code, open, sshHint, codePath string) string {
 	const rule = "======================================================================\n"
-	link := open + "/?code=" + code
+	link := open + "?code=" + code
 	var b strings.Builder
 	b.WriteString("\n" + rule)
 	b.WriteString("  ndesd: first run. Claim this server in the web GUI.\n\n")

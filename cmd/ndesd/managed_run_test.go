@@ -96,13 +96,13 @@ func TestAdminOpenURLAndBanner(t *testing.T) {
 			t.Errorf("%s: got %q %q, want %q %q", c.listen, open, ssh, c.open, c.ssh)
 		}
 	}
-	b := setupBanner("ABCDE-FGHJK", "http://127.0.0.1:8080", "ssh -L 8080:127.0.0.1:8080 <user>@<this-machine>", "/data/setup-code")
-	for _, want := range []string{"ABCDE-FGHJK", "http://127.0.0.1:8080/?code=ABCDE-FGHJK", "ssh -L 8080:127.0.0.1:8080", "/data/setup-code"} {
+	b := setupBanner("ABCDE-FGHJK", "http://127.0.0.1:8485/admin/", "ssh -L 8485:127.0.0.1:8485 <user>@<this-machine>", "/data/setup-code")
+	for _, want := range []string{"ABCDE-FGHJK", "http://127.0.0.1:8485/admin/?code=ABCDE-FGHJK", "ssh -L 8485:127.0.0.1:8485", "/data/setup-code"} {
 		if !strings.Contains(b, want) {
 			t.Errorf("banner lacks %q:\n%s", want, b)
 		}
 	}
-	if b2 := setupBanner("ABCDE-FGHJK", "http://100.101.102.103:8080", "", "/d/setup-code"); strings.Contains(b2, "ssh") {
+	if b2 := setupBanner("ABCDE-FGHJK", "http://100.101.102.103:8080/", "", "/d/setup-code"); strings.Contains(b2, "ssh") {
 		t.Errorf("no ssh hint for a GUI on a specific address:\n%s", b2)
 	}
 }

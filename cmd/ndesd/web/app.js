@@ -1,10 +1,11 @@
 "use strict";
 // send n*des server: admin page. Same look and words as the Mac app.
 // First visit: claim (setup code + password). Then a guided setup (link vault, reachability, connect),
-// then a dashboard. Everything goes through /api/*; the server keeps all state.
+// then a dashboard. Everything goes through api/* relative to this page (served at /admin/ on the sync
+// port, or at / on a separate admin port); the server keeps all state.
 (() => {
 const app = document.getElementById("app");
-// The startup log links to /?code=XXXXX-XXXXX. Take the code and drop it from the address bar.
+// The startup log links to /admin/?code=XXXXX-XXXXX. Take the code and drop it from the address bar.
 const presetCode = new URLSearchParams(location.search).get("code");
 if (presetCode != null) history.replaceState(null, "", location.pathname);
 const MIB = 1024 * 1024;
@@ -49,7 +50,7 @@ async function api(method, path, body) {
     opt.headers["Content-Type"] = "application/json";
     opt.body = JSON.stringify(body);
   }
-  const res = await fetch(path, opt);
+  const res = await fetch(path.replace(/^\//, ""), opt);
   let data = {};
   try { data = await res.json(); } catch (_) { /* empty body */ }
   if (res.status === 401 && path !== "/api/login") { boot(); throw new Error("Please sign in again"); }
@@ -244,6 +245,12 @@ function connectURL() {
   return { url: (S.sync.settings.tls_cert ? "https" : "http") + "://" + name + ":" + port, guessed, loopback: isLoop(host) };
 }
 
+// On one port this page lives under /admin of the address devices use.
+function adminNote(c) {
+  return S.sync.one_port ? h("p", { class: "soft small" }, "This admin page is at ", h("span", { class: "url" }, c.url + "/admin"),
+    " (from this machine, your network or your tailnet).") : null;
+}
+
 function topBar(withSignOut) {
   return h("header", { class: "top" }, wordmark(),
     withSignOut ? btn("Sign out", "quiet small", (e) => act(e.currentTarget, async () => {
@@ -336,8 +343,12 @@ function suggestedAddress(st) {
 function reachForm(opts) {
   const st = S.sync.settings;
   const [curHost, curPort] = splitListen(st.listen);
+  // One port: devices and this page share the server's own address; there is nothing to pick here.
+  const onePort = !!S.sync.one_port;
   const choices = [];
-  if (S.container) {
+  if (onePort) {
+    choices.push({ host: curHost, ack: "none" });
+  } else if (S.container) {
     // Inside a container only the port mapping matters; 127.0.0.1 here would be the container's own.
     choices.push({ host: "0.0.0.0", badge: "px", glyph: "⇄", title: "Docker port mapping", rec: true, ack: "ask",
       desc: "The compose file publishes the sync port on 127.0.0.1:8485 of the host. tailscale serve (or another HTTPS proxy) on the host forwards to it." });
@@ -375,7 +386,7 @@ function reachForm(opts) {
   // What devices will use: the typed address, or this server's own Tailscale address when that was picked.
   function checked() {
     const typed = pubIn.value.trim();
-    if (!typed && /^100\./.test(pick.host)) return checkAddress("http://" + pick.host + ":" + port.value, port.value);
+    if (!typed && !onePort && /^100\./.test(pick.host)) return checkAddress("http://" + pick.host + ":" + port.value, port.value);
     return checkAddress(typed, port.value);
   }
   const list = h("div", { class: "choices", role: "radiogroup", "aria-label": "Reachability" });
@@ -400,7 +411,7 @@ function reachForm(opts) {
           h("code", {}, serveCmd(port.value)), " and use https://<machine>.<tailnet>.ts.net.")
       : banner(kind, c.msg));
     const addrBlocks = c.level === "bad" || (opts.requireAddress && c.level === "empty");
-    save.disabled = addrBlocks || (pick.ack === "ask" && !ack.checked && !st.tls_cert);
+    save.disabled = addrBlocks || (!onePort && pick.ack === "ask" && !ack.checked && !st.tls_cert);
   }
   ack.addEventListener("change", update);
   pubIn.addEventListener("input", update);
@@ -421,11 +432,13 @@ function reachForm(opts) {
     if (opts.onSaved) opts.onSaved(); else toast("Saved. The inbox is listening on " + connectURL().url);
   }, out));
   draw();
-  return h("div", {}, list,
+  return h("div", {}, onePort ? h("p", { class: "soft small" }, "This server listens on " + st.listen +
+      " for your devices and this page (at /admin). Put an HTTPS proxy in front, for example ",
+      h("code", {}, serveCmd(curPort)), ", and type its address below.") : list,
     h("label", { class: "field", for: "pub" }, h("span", { class: "field-label" }, "Address your devices use"), pubIn,
       h("span", { class: "soft small" }, "The https address of this inbox, as your devices type it. The iPhone only connects to https with a full name.")),
     verdict,
-    h("details", { class: "plain" }, h("summary", {}, "Port"),
+    onePort ? null : h("details", { class: "plain" }, h("summary", {}, "Port"),
       h("label", { class: "field", for: "port" }, h("span", { class: "field-label" }, "Sync port (not this page's port)"), port)),
     out, h("div", { class: "actions" }, opts.back || null, h("span", { class: "grow" }), save));
 }
@@ -528,6 +541,7 @@ function setupFlow(start) {
           h("span", { class: "btns" }, btn("Copy", "small primary", () => copy(c.url, "Address")))),
         c.guessed ? banner("info", "This server listens on every interface, so the address uses the name you opened this page with. Use whatever name your devices reach this machine by.") : null,
         c.loopback ? banner("info", "This address only works on this machine. With a proxy (tailscale serve, Caddy, a tunnel), give your devices the proxy's https address instead.") : null,
+        adminNote(c),
         h("p", { class: "soft" }, "The Mac shows a code. When the same code appears here, press Approve."),
         live.el,
         h("div", { class: "actions" }, btn("Back", "quiet", () => { step = 0; draw(); }), h("span", { class: "grow" }), done)));
@@ -551,7 +565,7 @@ function heroState() {
   if (!sync.running)
     return { mood: "asleep", pill: pill("off", "Closed"), title: "Your inbox is closed.", text: "Devices can't send files until you open it.", act: "start", actLabel: "Open the inbox" };
   if (c.loopback)
-    return { mood: "happy", pill: pill("ok", "Open"), title: "Open on this machine.", text: "Right if a proxy (tailscale serve, Caddy, a tunnel) forwards to it. Otherwise pick a network under Reachability.", url: c.url, act: "stop", actLabel: "Close" };
+    return { mood: "happy", pill: pill("ok", "Open"), title: "Open on this machine.", text: "Right if a proxy (tailscale serve, Caddy, a tunnel) forwards to it." + (sync.one_port ? "" : " Otherwise pick a network under Reachability."), url: c.url, act: "stop", actLabel: "Close" };
   return { mood: "happy", pill: pill("ok", "Open"), title: "Your inbox is open.", text: "Devices send to", url: c.url, act: "stop", actLabel: "Close" };
 }
 
@@ -612,7 +626,8 @@ function dashboard() {
     lastKey = c.url;
     fill(addr, h("span", { class: "field-label" }, "Server address"),
       h("div", { class: "copyrow" }, h("span", { class: "val" }, c.url), h("span", { class: "btns" }, btn("Copy", "small primary", () => copy(c.url, "Address")))),
-      c.loopback ? banner("info", "This address only works on this machine. With a proxy (tailscale serve, Caddy, a tunnel), give your devices the proxy's https address instead.") : null);
+      c.loopback ? banner("info", "This address only works on this machine. With a proxy (tailscale serve, Caddy, a tunnel), give your devices the proxy's https address instead.") : null,
+      adminNote(c));
   }
 
   function settings() {
@@ -637,7 +652,8 @@ function dashboard() {
     return h("div", {},
       h("div", { class: "section-title" }, h("h2", {}, "Settings")),
       panel("Reachability", "Where your devices connect", reachForm({ saveLabel: "Save and apply" })),
-      panel("Limits and HTTPS", "File size, queue length, certificate", limitsForm()),
+      S.sync.one_port ? panel("Limits", "File size, queue length", limitsForm())
+        : panel("Limits and HTTPS", "File size, queue length, certificate", limitsForm()),
       panel("Advanced: vault keys", S.sync.fingerprint ? "Linked · key check " + S.sync.fingerprint : "Not needed",
         h("div", {}, h("p", { class: "soft small" }, "Not needed for the Mac app or the phone: they encrypt files themselves and this server then holds no keys. Paste the vault's server keys only if a script should upload plain files for this server to encrypt (it then sees them)."), keys.el)),
       panel("Advanced: shared access token", "An older way to connect a device", h("div", {},
@@ -720,8 +736,8 @@ function limitsForm() {
   return h("div", {},
     h("div", { class: "row" }, lbl("maxup", "Largest file (MiB)", maxUp), lbl("maxfiles", "Files waiting at most", maxFiles), lbl("conc", "Uploads at once", conc)),
     budget,
-    h("div", { class: "row" }, lbl("cert", "HTTPS certificate file", cert), lbl("tlskey", "HTTPS key file", key)),
-    h("p", { class: "note" }, "With a certificate the inbox speaks HTTPS itself. Leave both empty when a proxy handles HTTPS."),
+    S.sync.one_port ? null : h("div", { class: "row" }, lbl("cert", "HTTPS certificate file", cert), lbl("tlskey", "HTTPS key file", key)),
+    S.sync.one_port ? null : h("p", { class: "note" }, "With a certificate the inbox speaks HTTPS itself. Leave both empty when a proxy handles HTTPS."),
     out, h("div", { class: "actions" }, h("span", { class: "grow" }), save));
 }
 

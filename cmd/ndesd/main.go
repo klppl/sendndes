@@ -30,11 +30,13 @@ const usage = `usage: ndesd [--data <dir>] [web GUI flags]
 
 With no --config/--inbox, ndesd runs with a web GUI for setup (managed mode):
   --data <dir>                     where everything is kept (default $NDESD_DATA or ./ndesd-data)
-  --admin-listen <addr>            web GUI address (default $NDESD_ADMIN_LISTEN or 127.0.0.1:8080)
-  --admin-behind-proxy             trust a reverse proxy/tunnel (Cloudflare Tunnel) on this host; proxy headers allowed
+  --sync-listen <addr>             the server's address (default $NDESD_SYNC_LISTEN or 127.0.0.1:8485): devices
+                                   connect here and the web GUI is at /admin on the same port
+  --admin-behind-proxy             let in public clients that come through a reverse proxy/tunnel on this host
+                                   ($NDESD_ADMIN_BEHIND_PROXY=1); put an access policy (Cloudflare Access) on /admin
   --admin-allow-public             let the web GUI answer public addresses (not recommended)
-  --sync-listen <addr>             first-run default for the sync server (default $NDESD_SYNC_LISTEN or 127.0.0.1:8485);
-                                   after setup, change it in the web GUI
+  --admin-listen <addr>            advanced: serve the web GUI only on this separate address ($NDESD_ADMIN_LISTEN);
+                                   the sync address is then set in the web GUI, --sync-listen is its first-run default
 
 Classic mode (no web GUI), flags:
   --tokens-file <file>             accepted tokens (mode 0600): one line per token, "<role> <label> <sha256-hex>" with the
@@ -133,10 +135,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.Int64Var(&minUploadRate, "min-upload-rate", defaultMinUploadRate, "minimum upload rate in bytes/s")
 
 	fs.StringVar(&dataDir, "data", os.Getenv("NDESD_DATA"), "data directory (managed mode)")
-	fs.StringVar(&adminListen, "admin-listen", envOr("NDESD_ADMIN_LISTEN", "127.0.0.1:8080"), "web GUI address")
+	fs.StringVar(&adminListen, "admin-listen", os.Getenv("NDESD_ADMIN_LISTEN"), "separate web GUI address (default: /admin on the sync port)")
 	fs.BoolVar(&adminPublic, "admin-allow-public", false, "let the web GUI answer public addresses")
 	fs.BoolVar(&adminProxy, "admin-behind-proxy", os.Getenv("NDESD_ADMIN_BEHIND_PROXY") == "1", "web GUI is behind a reverse proxy/tunnel")
-	fs.StringVar(&syncListen, "sync-listen", envOr("NDESD_SYNC_LISTEN", "127.0.0.1:8485"), "first-run sync address")
+	fs.StringVar(&syncListen, "sync-listen", envOr("NDESD_SYNC_LISTEN", "127.0.0.1:8485"), "server address (devices and /admin)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
