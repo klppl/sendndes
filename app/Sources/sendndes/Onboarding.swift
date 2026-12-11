@@ -380,56 +380,82 @@ struct CreateVaultView: View {
 
 // MARK: Recovery key
 
-/// Shown once after creation. It cannot be dismissed until three randomly chosen groups have been typed back.
+/// Shown once after creation, in two steps: the key, then a check with the key hidden, so the groups have to
+/// come from the copy the owner made. It cannot be dismissed until three randomly chosen groups are typed back.
 struct RecoveryKeyView: View {
     let model: AppModel
+    @State private var checking = false
     @State private var picks: [Int] = []
     @State private var typed: [String] = ["", "", ""]
+    @FocusState private var focused: Int?
 
     private static func norm(_ s: String) -> String { s.uppercased().filter { !$0.isWhitespace && $0 != "-" } }
 
     var body: some View {
-        let key = model.recoveryKey ?? ""
-        let groups = key.split(separator: "-").map(String.init)
+        let groups = (model.recoveryKey ?? "").split(separator: "-").map(String.init)
+        VStack(alignment: .leading, spacing: 16) {
+            if checking { check(groups) } else { show(groups) }
+        }
+        .padding(24).frame(width: 580)
+        .background(Theme.paper)
+        .animation(.snappy(duration: 0.2), value: checking)
+        .onAppear { if picks.isEmpty { pick(groups.count) } }
+    }
+
+    /// Step 1: the key itself.
+    @ViewBuilder private func show(_ groups: [String]) -> some View {
+        SheetHeader(mood: .wow, title: "Your recovery key", subtitle: "The vault is ready. One last, important step.")
+        Text("Write this down on paper or save it in a password manager. It is shown only once and this app does not keep it. Without it, a forgotten passphrase means the files are gone for good.")
+            .label(.body, weight: .medium).foregroundStyle(Theme.ink)
+            .fixedSize(horizontal: false, vertical: true)
+        ticket(groups)
+        HStack {
+            Text("Next, you type a few groups back from your copy.").label(.callout).foregroundStyle(Theme.inkSoft)
+            Spacer()
+            Button("I've written it down") { checking = true; focused = 0 }
+                .buttonStyle(.chunkyPrimary).keyboardShortcut(.defaultAction)
+        }
+    }
+
+    /// Step 2: the key is hidden; three groups are typed from the owner's copy.
+    @ViewBuilder private func check(_ groups: [String]) -> some View {
         let ok = picks.indices.map { i in
             picks[i] < groups.count && !typed[i].isEmpty && Self.norm(typed[i]) == Self.norm(groups[picks[i]])
         }
         let allOK = !ok.isEmpty && ok.allSatisfy { $0 }
-        VStack(alignment: .leading, spacing: 16) {
-            SheetHeader(mood: allOK ? .happy : .wow, title: "Your recovery key", subtitle: "The vault is ready. One last, important step.")
-            Text("Write this down on paper or save it in a password manager. It is shown only once and this app does not keep it. Without it, a forgotten passphrase means the files are gone for good.")
-                .label(.body, weight: .medium).foregroundStyle(Theme.ink)
-                .fixedSize(horizontal: false, vertical: true)
-            ticket(groups)
-            FieldLabel(title: "Check you've got it: type these groups") {
-                HStack(spacing: 10) {
-                    ForEach(picks.indices, id: \.self) { i in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Group \(picks[i] + 1)").label(.caption, weight: .semibold).foregroundStyle(Theme.inkSoft)
-                            TextField("", text: $typed[i], prompt: Text(verbatim: "····"))
-                                .textFieldStyle(StickerFieldStyle(icon: ok[i] ? "checkmark.circle.fill" : nil))
-                                .font(.system(.body, design: .monospaced)).autocorrectionDisabled()
-                                .accessibilityLabel("Group \(picks[i] + 1)")
-                        }
+        SheetHeader(mood: allOK ? .happy : .wow, title: "Check you've got it", subtitle: "The key is hidden now. Use the copy you just made.")
+        FieldLabel(title: "Type these groups from your copy") {
+            HStack(spacing: 10) {
+                ForEach(picks.indices, id: \.self) { i in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Group \(picks[i] + 1)").label(.caption, weight: .semibold).foregroundStyle(Theme.inkSoft)
+                        TextField("", text: $typed[i], prompt: Text(verbatim: "····"))
+                            .textFieldStyle(StickerFieldStyle(icon: ok[i] ? "checkmark.circle.fill" : nil))
+                            .font(.system(.body, design: .monospaced)).autocorrectionDisabled()
+                            .focused($focused, equals: i)
+                            .accessibilityLabel("Group \(picks[i] + 1)")
                     }
                 }
             }
-            HStack {
-                if allOK {
-                    Label("That's the one.", systemImage: "checkmark.circle.fill").label(.callout).foregroundStyle(Theme.mintText)
-                }
-                Spacer()
-                Button("I've stored it safely") { model.acknowledgeRecoveryKey() }
-                    .buttonStyle(.chunkyPrimary).keyboardShortcut(.defaultAction).disabled(!allOK)
+        }
+        HStack {
+            // Going back shows the key again and asks for different groups next time.
+            Button("Show the key again") { pick(groups.count); checking = false }
+                .buttonStyle(.chunky)
+            if allOK {
+                Label("That's the one.", systemImage: "checkmark.circle.fill").label(.callout).foregroundStyle(Theme.mintText)
             }
+            Spacer()
+            Button("I've stored it safely") { model.acknowledgeRecoveryKey() }
+                .buttonStyle(.chunkyPrimary).keyboardShortcut(.defaultAction).disabled(!allOK)
         }
-        .padding(24).frame(width: 580)
-        .background(Theme.paper)
         .animation(.snappy(duration: 0.2), value: allOK)
-        .onAppear {
-            guard picks.isEmpty, groups.count >= 3 else { return }
-            picks = Array(Array(0..<groups.count).shuffled().prefix(3)).sorted()
-        }
+    }
+
+    private func pick(_ count: Int) {
+        typed = ["", "", ""]
+        guard count >= 3 else { picks = []; return }
+        picks = Array(Array(0..<count).shuffled().prefix(3)).sorted()
     }
 
     /// Numbered groups, four per line, so the paper copy can be checked group by group.
