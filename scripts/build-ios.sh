@@ -122,9 +122,14 @@ find_teams() {
 		[ -n "$team" ] && printf '%s\t%s\n' "$team" "${cn:-certificate}"
 	done
 	rm -rf "$tmp"
-	defaults read com.apple.dt.Xcode IDEProvisioningTeams 2>/dev/null |
-		sed -n 's/.*teamID = "\{0,1\}\([A-Z0-9]\{10\}\)"\{0,1\};.*/\1/p' |
-		while read -r team; do printf '%s\tXcode account\n' "$team"; done
+	# Xcode's signed-in accounts: older Xcode keeps them in IDEProvisioningTeams, newer in
+	# IDEProvisioningTeamByIdentifier.
+	local key
+	for key in IDEProvisioningTeams IDEProvisioningTeamByIdentifier; do
+		defaults read com.apple.dt.Xcode "$key" 2>/dev/null |
+			sed -n 's/.*teamID = "\{0,1\}\([A-Z0-9]\{10\}\)"\{0,1\};.*/\1/p' |
+			while read -r team; do printf '%s\tXcode account\n' "$team"; done
+	done
 }
 
 pick_team() {
@@ -191,7 +196,8 @@ pick_device() {
 	while [ "$i" -lt "$count" ]; do
 		x() { plutil -extract "result.devices.$i.$1" raw -o - "$json" 2>/dev/null || true; }
 		plat=$(x hardwareProperties.platform)
-		if [ "$plat" = iOS ]; then
+		# Simulators are listed too (reality "simulated"); only a real phone can take the install.
+		if [ "$plat" = iOS ] && [ "$(x hardwareProperties.reality)" != simulated ]; then
 			udid=$(x hardwareProperties.udid)
 			name=$(x deviceProperties.name)
 			pair=$(x connectionProperties.pairingState)
