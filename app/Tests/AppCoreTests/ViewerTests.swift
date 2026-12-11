@@ -1,3 +1,5 @@
+import AVFoundation
+import PDFKit
 import XCTest
 @testable import AppCore
 
@@ -16,6 +18,7 @@ final class CaptureTests: XCTestCase {
           fail) printf 'partial plaintext'; exit 3 ;;
           big) head -c 200000 /dev/zero ;;
           slow) printf 'x'; exec sleep 30 ;;
+          mark) : > "$2" ;;
         esac
         """
         try Data(script.utf8).write(to: URL(fileURLWithPath: path))
@@ -70,6 +73,99 @@ final class CaptureTests: XCTestCase {
         let o = try await r.capture(args: ["slow"], passphrase: { "pw" }, into: b)
         XCTAssertTrue(o.killedByUs)
         XCTAssertNotEqual(o.exitStatus, 0)
+    }
+
+    /// A lock while the helper is checked or about to start (no process yet to kill) still stops it.
+    func testTerminateBeforeSpawnStopsTheJob() async throws {
+        let r = try fakeHelper()
+        let marker = realTemp() + "/ran"
+        r.beforeSpawn = { r.terminateNow() }
+        do {
+            _ = try await r.capture(args: ["mark", marker], passphrase: { "pw" }, into: SecureBuffer(expected: 0, limit: 1024))
+            XCTFail("the job ran")
+        } catch let e as HelperError { XCTAssertEqual(e, .cancelled) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker), "the helper was started")
+        // The next job runs normally.
+        r.beforeSpawn = nil
+        let o = try await r.run(args: ["mark", marker], passphrase: { "pw" }, onLine: { _ in true })
+        XCTAssertEqual(o.exitStatus, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
+    }
+
+    func testPassphraseGoneBeforeSpawnStopsTheJob() async throws {
+        let r = try fakeHelper()
+        let marker = realTemp() + "/ran"
+        final class Box: @unchecked Sendable { let l = NSLock(); var v: String? = "pw"
+            func get() -> String? { l.lock(); defer { l.unlock() }; return v }
+            func clear() { l.lock(); v = nil; l.unlock() } }
+        let box = Box()
+        r.beforeSpawn = { box.clear() }
+        do {
+            _ = try await r.run(args: ["mark", marker], passphrase: { box.get() }, onLine: { _ in true })
+            XCTFail("the job ran")
+        } catch let e as HelperError { XCTAssertEqual(e, .cancelled) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker))
+    }
+
+    func testLoaderRanges() {
+        typealias L = MemoryAssetLoader
+        XCTAssertEqual(L.range(offset: 0, length: 10, start: 0, toEnd: false, size: 100), 0..<10)
+        XCTAssertEqual(L.range(offset: 5, length: 10, start: 0, toEnd: false, size: 100), 5..<10, "resumes at currentOffset")
+        XCTAssertEqual(L.range(offset: 90, length: 0, start: 90, toEnd: true, size: 100), 90..<100)
+        XCTAssertEqual(L.range(offset: 100, length: 0, start: 100, toEnd: true, size: 100), 100..<100)
+        XCTAssertNil(L.range(offset: 95, length: 10, start: 95, toEnd: false, size: 100), "past the end")
+        XCTAssertNil(L.range(offset: 101, length: 0, start: 101, toEnd: true, size: 100))
+        XCTAssertNil(L.range(offset: -1, length: 1, start: -1, toEnd: false, size: 100))
+        XCTAssertNil(L.range(offset: 0, length: 1, start: 5, toEnd: false, size: 100), "offset before start")
+        XCTAssertNil(L.range(offset: Int64.max - 1, length: Int.max, start: Int64.max - 1, toEnd: false, size: 100), "overflow")
+    }
+
+    /// A QuickTime reference movie (moov/rmra/rmda/rdrf with a URL) must not make the app fetch that URL.
+    func testReferenceMovieFetchesNothing() async throws {
+        let listener = FakeServer { fd, srv in srv.write(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n") }
+        defer { listener.shutdown() }
+        func atom(_ t: String, _ body: [UInt8]) -> [UInt8] {
+            withUnsafeBytes(of: UInt32(8 + body.count).bigEndian, Array.init) + Array(t.utf8) + body
+        }
+        let url = Array("http://127.0.0.1:\(listener.port)/x.mov".utf8) + [0]
+        let rdrf = atom("rdrf", [0, 0, 0, 0] + Array("url ".utf8) + withUnsafeBytes(of: UInt32(url.count).bigEndian, Array.init) + url)
+        let movie = Data(atom("moov", atom("rmra", atom("rmda", rdrf))))
+        let loader = MemoryAssetLoader(data: movie, contentType: "com.apple.quicktime-movie")
+        let asset = loader.asset(fileExtension: "mov")
+        _ = try? await asset.load(.duration, .isPlayable)
+        _ = try? await asset.load(.tracks)
+        let item = AVPlayerItem(asset: asset)
+        let player = AVPlayer(playerItem: item)
+        player.play()
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        player.pause()
+        loader.cancel()
+        XCTAssertEqual(listener.requests, [], "the reference was followed")
+    }
+
+    func testPDFOutsideLinksStripped() throws {
+        let img = NSImage(size: NSSize(width: 200, height: 200))
+        img.lockFocus(); NSColor.white.setFill(); NSRect(x: 0, y: 0, width: 200, height: 200).fill(); img.unlockFocus()
+        let doc = PDFDocument()
+        doc.insert(try XCTUnwrap(PDFPage(image: img)), at: 0)
+        doc.insert(try XCTUnwrap(PDFPage(image: img)), at: 1)
+        let page = try XCTUnwrap(doc.page(at: 0))
+        let web = PDFAnnotation(bounds: NSRect(x: 0, y: 0, width: 50, height: 50), forType: .link, withProperties: nil)
+        web.url = URL(string: "https://example.invalid/track")
+        page.addAnnotation(web)
+        let remote = PDFAnnotation(bounds: NSRect(x: 60, y: 0, width: 50, height: 50), forType: .link, withProperties: nil)
+        remote.action = PDFActionRemoteGoTo(pageIndex: 0, at: .zero, fileURL: URL(fileURLWithPath: "/tmp/other.pdf"))
+        page.addAnnotation(remote)
+        let inside = PDFAnnotation(bounds: NSRect(x: 120, y: 0, width: 50, height: 50), forType: .link, withProperties: nil)
+        inside.action = PDFActionGoTo(destination: PDFDestination(page: try XCTUnwrap(doc.page(at: 1)), at: .zero))
+        page.addAnnotation(inside)
+        // Through bytes, as a received file would be.
+        let reread = try XCTUnwrap(PDFDocument(data: try XCTUnwrap(doc.dataRepresentation())))
+        XCTAssertEqual(reread.page(at: 0)?.annotations.count, 3)
+        PDFSanitizer.stripOutsideActions(reread)
+        let left = try XCTUnwrap(reread.page(at: 0)).annotations
+        XCTAssertEqual(left.count, 1)
+        XCTAssertTrue(left.first?.action is PDFActionGoTo)
     }
 
     func testViewerKinds() {
@@ -127,18 +223,64 @@ final class ViewerModelTests: XCTestCase {
         XCTAssertTrue(m.openFiles.isEmpty)
     }
 
-    func testCloseReleasesOne() async throws {
+    func testCloseReleasesOneAndOpenTwiceReuses() async throws {
         await env.unlock()
         let m = env.model
-        let e = try await add("n.txt", Data("note".utf8))
-        let oa = await m.openInApp(e)
-        let ob = await m.openInApp(e)
+        let e1 = try await add("n.txt", Data("note".utf8))
+        let e2 = try await add("m.txt", Data("other".utf8))
+        let oa = await m.openInApp(e1)
+        let again = await m.openInApp(e1)
+        let ob = await m.openInApp(e2)
         let a = try XCTUnwrap(oa), b = try XCTUnwrap(ob)
+        XCTAssertTrue(again === a, "an open file is reused, not decrypted again")
+        XCTAssertEqual(m.openFiles.count, 2)
         XCTAssertEqual(a.kind, .text)
         a.close()
         XCTAssertTrue(a.isWiped)
         XCTAssertEqual(m.openFiles.map(\.id), [b.id])
-        XCTAssertEqual(b.data, Data("note".utf8))
+        XCTAssertEqual(b.data, Data("other".utf8))
+        let reopened = await m.openInApp(e1)
+        XCTAssertFalse(reopened === a, "a closed file is decrypted afresh")
+        XCTAssertEqual(reopened?.data, Data("note".utf8))
+    }
+
+    func testTotalOpenBytesCapped() async throws {
+        await env.unlock()
+        let m = env.model
+        let e1 = try await add("a.txt", Data(repeating: 0x61, count: 3000))
+        let e2 = try await add("b.txt", Data(repeating: 0x62, count: 3000))
+        m.openLimit = 5000
+        let a = await m.openInApp(e1)
+        XCTAssertNotNil(a)
+        let b = await m.openInApp(e2)
+        XCTAssertNil(b)
+        XCTAssertEqual(m.exportOffer, e2)
+        XCTAssertTrue(m.openMessage?.contains("Close a viewer window") == true, m.openMessage ?? "")
+        a?.close()
+        let b2 = await m.openInApp(e2)
+        XCTAssertNotNil(b2, "room again after a window closed")
+    }
+
+    func testLockRunsOnLockHook() async throws {
+        await env.unlock()
+        var called = 0
+        env.model.onLock = { called += 1 }
+        env.model.lock()
+        XCTAssertEqual(called, 1)
+    }
+
+    /// A lock between the helper check and the start of the process: export writes nothing.
+    func testLockBeforeSpawnWritesNothing() async throws {
+        await env.unlock()
+        let m = env.model
+        let e = try await add("n.txt", Data("secret".utf8))
+        let out = env.tmp + "/out"
+        try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
+        env.runner.beforeSpawn = { DispatchQueue.main.sync { MainActor.assumeIsolated { m.lock() } } }
+        await m.export([e], toFolder: out)
+        env.runner.beforeSpawn = nil
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: out), [])
+        XCTAssertEqual(m.lockState, .locked)
     }
 
     func testRefusedTypeAndOversize() async throws {

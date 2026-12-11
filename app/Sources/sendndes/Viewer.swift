@@ -23,6 +23,7 @@ final class ViewerWindows: NSObject, NSWindowDelegate {
 
     func show(_ f: DecryptedFile) {
         guard !f.closed else { return }
+        if let e = open.values.first(where: { $0.file === f }) { e.window.makeKeyAndOrderFront(nil); return }
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 640),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = f.name
@@ -40,9 +41,9 @@ final class ViewerWindows: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ n: Notification) {
         guard let w = n.object as? NSWindow, let e = open.removeValue(forKey: ObjectIdentifier(w)) else { return }
-        // Views let go of the bytes before they are zeroed.
+        // Views let go of the bytes, and the media loader stops reading, before they are zeroed.
         e.teardown()
-        e.loader?.cancel()
+        e.loader?.cancel()   // detaches and waits for a read in progress
         e.loader = nil
         w.contentView = nil
         e.file.onClose = nil
@@ -57,6 +58,7 @@ final class ViewerWindows: NSObject, NSWindowDelegate {
         case .image:
             guard let img = NSImage(data: data) else { return failed() }
             let iv = NSImageView()
+            iv.menu = nil
             iv.image = img
             iv.imageScaling = .scaleProportionallyUpOrDown
             iv.isEditable = false
@@ -65,9 +67,11 @@ final class ViewerWindows: NSObject, NSWindowDelegate {
             return iv
         case .pdf:
             guard let doc = PDFDocument(data: data) else { return failed() }
-            let pv = PDFView()
+            PDFSanitizer.stripOutsideActions(doc)
+            let pv = SafePDFView()
             pv.autoScales = true
             pv.delegate = LinkBlocker.shared
+            if pv.responds(to: NSSelectorFromString("setEnableDataDetectors:")) { pv.setValue(false, forKey: "enableDataDetectors") }
             pv.document = doc
             e.teardown = { [weak pv] in pv?.document = nil }
             return pv
@@ -85,9 +89,13 @@ final class ViewerWindows: NSObject, NSWindowDelegate {
             let loader = MemoryAssetLoader(data: data, contentType: UTType(filenameExtension: ext)?.identifier ?? "public.data")
             e.loader = loader
             let player = AVPlayer(playerItem: AVPlayerItem(asset: loader.asset(fileExtension: ext)))
+            player.allowsExternalPlayback = false        // no AirPlay
             let pv = AVPlayerView()
-            pv.player = player
+            pv.updatesNowPlayingInfoCenter = false       // title stays out of Control Center
+            pv.allowsVideoFrameAnalysis = false          // no Live Text / Visual Look Up on frames
             pv.allowsPictureInPicturePlayback = false
+            pv.showsSharingServiceButton = false
+            pv.player = player
             e.teardown = { [weak pv] in
                 pv?.player?.pause()
                 pv?.player?.replaceCurrentItem(with: nil)
@@ -98,8 +106,16 @@ final class ViewerWindows: NSObject, NSWindowDelegate {
     }
 
     private func textView(_ s: NSAttributedString, _ e: Entry) -> NSView {
-        let sv = NSTextView.scrollableTextView()
-        guard let tv = sv.documentView as? NSTextView else { return failed() }
+        let sv = NSScrollView()
+        sv.hasVerticalScroller = true
+        sv.borderType = .noBorder
+        let tv = SafeTextView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        tv.minSize = NSSize(width: 0, height: 0)
+        tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tv.isVerticallyResizable = true
+        tv.autoresizingMask = [.width]
+        tv.textContainer?.widthTracksTextView = true
+        sv.documentView = tv
         tv.isEditable = false
         tv.isSelectable = true
         tv.isAutomaticLinkDetectionEnabled = false
@@ -126,68 +142,45 @@ private final class LinkBlocker: NSObject, PDFViewDelegate {
     func pdfViewWillClick(onLink sender: PDFView, with url: URL) {}
 }
 
-/// Serves an AVURLAsset from memory: the asset's URL uses a private scheme that AVFoundation can't load by
-/// itself, so every read comes through this delegate and is answered from `data` (no file, no copy).
-final class MemoryAssetLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
-    static let scheme = "sendndes-mem"
-    private let data: Data
-    private let contentType: String
-    private let queue = DispatchQueue(label: "sendndes.viewer.loader")
-    private let lock = NSLock()
-    private var cancelled = false
-    private var assetRef: AVURLAsset?
-
-    init(data: Data, contentType: String) {
-        self.data = data
-        self.contentType = contentType
+/// What the viewers put on the general pasteboard, so lock can take it off again.
+@MainActor
+enum ViewerPasteboard {
+    private static var written: Int?
+    static func noteCopy() { written = NSPasteboard.general.changeCount }
+    /// Clears the pasteboard if it still holds what a viewer copied (nothing else was copied since).
+    static func clearIfOurs() {
+        guard let w = written else { return }
+        written = nil
+        if NSPasteboard.general.changeCount == w { NSPasteboard.general.clearContents() }
     }
+}
 
-    func asset(fileExtension ext: String) -> AVURLAsset {
-        let url = URL(string: "\(Self.scheme)://file/\(UUID().uuidString)" + (ext.isEmpty ? "" : "." + ext))!
-        let a = AVURLAsset(url: url)
-        a.resourceLoader.setDelegate(self, queue: queue)
-        lock.lock(); assetRef = a; lock.unlock()
-        return a
+/// Right-click menus with Copy and little else: no Share, Look Up, Translate, Search with Google, Services
+/// or Open Link, which would hand decrypted text to other apps or the network.
+@MainActor
+private func viewerMenu(_ extra: [(String, Selector)] = []) -> NSMenu {
+    let m = NSMenu()
+    m.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "")
+    m.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "")
+    for (t, a) in extra { m.addItem(withTitle: t, action: a, keyEquivalent: "") }
+    return m
+}
+
+final class SafeTextView: NSTextView {
+    override func menu(for event: NSEvent) -> NSMenu? { viewerMenu() }
+    override func copy(_ sender: Any?) { super.copy(sender); ViewerPasteboard.noteCopy() }
+    /// No dragging the selection out (a drop on Finder would write a .textClipping).
+    override func dragSelection(with event: NSEvent, offset mouseOffset: NSSize, slideBack: Bool) -> Bool { false }
+    override func validRequestor(forSendType sendType: NSPasteboard.PasteboardType?, returnType: NSPasteboard.PasteboardType?) -> Any? { nil }
+    override func quickLook(with event: NSEvent) {}            // force click / Look Up
+    override func showDefinition(for attrString: NSAttributedString?, at textBaselineOrigin: NSPoint) {}
+}
+
+final class SafePDFView: PDFView {
+    override func menu(for event: NSEvent) -> NSMenu? {
+        viewerMenu([("Zoom In", #selector(PDFView.zoomIn(_:))), ("Zoom Out", #selector(PDFView.zoomOut(_:)))])
     }
-
-    /// Stops answering; reads after this fail.
-    func cancel() {
-        lock.lock(); cancelled = true; let a = assetRef; assetRef = nil; lock.unlock()
-        a?.cancelLoading()
-    }
-
-    private var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
-
-    func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
-                        shouldWaitForLoadingOfRequestedResource req: AVAssetResourceLoadingRequest) -> Bool {
-        guard !isCancelled, req.request.url?.scheme == Self.scheme else { return false }
-        if let info = req.contentInformationRequest {
-            info.contentType = contentType
-            info.contentLength = Int64(data.count)
-            info.isByteRangeAccessSupported = true
-        }
-        if let d = req.dataRequest {
-            let start = Int(d.requestedOffset)
-            let end = d.requestsAllDataToEndOfResource ? data.count : min(data.count, start + d.requestedLength)
-            var off = start
-            let chunk = 1 << 20
-            while off < end {
-                if isCancelled || req.isCancelled { req.finishLoading(with: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)); return true }
-                let n = min(chunk, end - off)
-                d.respond(with: slice(off, n))
-                off += n
-            }
-        }
-        req.finishLoading()
-        return true
-    }
-
-    /// A view into `data` without copying; the slice keeps `data` alive.
-    private func slice(_ off: Int, _ n: Int) -> Data {
-        let parent = data
-        return parent.withUnsafeBytes { raw -> Data in
-            let p = UnsafeMutableRawPointer(mutating: raw.baseAddress! + off)
-            return Data(bytesNoCopy: p, count: n, deallocator: .custom { _, _ in withExtendedLifetime(parent) {} })
-        }
-    }
+    override func copy(_ sender: Any?) { super.copy(sender); ViewerPasteboard.noteCopy() }
+    override func validRequestor(forSendType sendType: NSPasteboard.PasteboardType?, returnType: NSPasteboard.PasteboardType?) -> Any? { nil }
+    override func quickLook(with event: NSEvent) {}
 }

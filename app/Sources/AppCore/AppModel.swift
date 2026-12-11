@@ -81,6 +81,11 @@ public final class AppModel {
     public static let maxViewBytes: Int64 = 512 << 20
     /// The cap in force (tests lower it).
     var viewLimit: Int64 = AppModel.maxViewBytes
+    /// Most bytes held by all viewer windows together.
+    public static let maxOpenBytes: Int64 = 1 << 30
+    var openLimit: Int64 = AppModel.maxOpenBytes
+    /// Called at the end of `lock()` (the UI clears what it put on the pasteboard).
+    public var onLock: (() -> Void)?
     /// Files decrypted into memory and shown in viewer windows. All are closed and zeroed on lock.
     public private(set) var openFiles: [DecryptedFile] = []
 
@@ -801,6 +806,8 @@ public final class AppModel {
         guard lockState == .unlocked, !decrypting else { return nil }
         openMessage = nil
         exportOffer = nil
+        // Already open: the same window comes forward, nothing is decrypted again.
+        if let f = openFiles.first(where: { $0.entry.id == e.id && !$0.closed }) { return f }
         let name = Self.exportFileName(for: e, taken: [], folder: "/nonexistent")
         guard let kind = ViewerKind.of(fileName: name) else {
             openMessage = "This file type isn't shown in the app (it could run code). Use Export instead."
@@ -808,6 +815,12 @@ public final class AppModel {
         }
         guard e.size <= viewLimit else {
             openMessage = "This file is too large to view in the app (over \(ByteCountFormatter.string(fromByteCount: viewLimit, countStyle: .memory))). Export it instead."
+            exportOffer = e
+            return nil
+        }
+        let held = openFiles.reduce(Int64(0)) { $0 + Int64($1.byteCount) }
+        guard held + e.size <= openLimit else {
+            openMessage = "Too much is open in the app (\(ByteCountFormatter.string(fromByteCount: openLimit, countStyle: .memory)) at most). Close a viewer window first, or export the file."
             exportOffer = e
             return nil
         }
@@ -967,6 +980,7 @@ public final class AppModel {
         // Say what was cut off; the messages show after the next unlock.
         if hadPull { pullMessage = "Interrupted: the app was locked during the pull. Files already ingested stay in the vault; the rest are still on the server." }
         if hadVaultJob { vaultMessage = "Interrupted: the app was locked while files were being added or exported." }
+        onLock?()
     }
 
     public func rebuildListing() async {
