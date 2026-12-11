@@ -55,6 +55,11 @@ enum RecentVaults {
         let rest = (UserDefaults.standard.stringArray(forKey: Prefs.recentVaults) ?? []).filter { $0 != path }
         UserDefaults.standard.set(Array(([path] + rest).prefix(limit)), forKey: Prefs.recentVaults)
     }
+
+    static func remove(_ path: String) {
+        let rest = (UserDefaults.standard.stringArray(forKey: Prefs.recentVaults) ?? []).filter { $0 != path }
+        UserDefaults.standard.set(rest, forKey: Prefs.recentVaults)
+    }
 }
 
 extension AppModel {

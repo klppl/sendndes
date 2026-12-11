@@ -30,6 +30,25 @@ final class AutoLockTests: XCTestCase {
         try env.model.saveSettings(serverURL: "http://127.0.0.1:\(s.port)", token: goodToken, vaultPath: env.vault)
     }
 
+    /// Forgetting a vault deletes what this Mac kept for it and leaves the folder alone.
+    func testForgetVaultDeletesItsSecretsAndKeepsTheFolder() throws {
+        try env.model.saveSettings(serverURL: "https://inbox.example.com", token: goodToken, vaultPath: env.vault)
+        try env.biometric.save(passphrase: passphrase, vault: env.vault)
+        XCTAssertNotNil(env.secrets.credential())
+        env.model.forgetVault()
+        XCTAssertEqual(env.model.vaultPath, "")
+        XCTAssertEqual(env.model.lockState, .noFolder)
+        XCTAssertNil(env.secrets.credential())
+        XCTAssertFalse(env.biometric.hasPassphrase(vault: env.vault))
+        let urls = UserDefaults(suiteName: env.defaultsName)!.dictionary(forKey: AppModel.urlsKey) as? [String: String] ?? [:]
+        XCTAssertNil(urls[env.vault])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: env.vault + "/vault.json"))
+        // Opening it again works, with no leftover connection.
+        env.model.setVaultPath(env.vault)
+        XCTAssertEqual(env.model.serverURLText, "")
+        XCTAssertFalse(env.model.touchIDEnabled)
+    }
+
     func testDefaultsPersistenceAndClamping() {
         XCTAssertEqual(env.model.autoLockMinutes, 10)
         env.model.autoLockMinutes = 25
