@@ -21,7 +21,7 @@ struct SettingsView: View {
 
 private struct GeneralTab: View {
     @Bindable var model: AppModel
-    @AppStorage(Prefs.skipOpenWarning) private var skipOpenWarning = false
+    @AppStorage(Prefs.skipExternalOpenWarning) private var skipOpenWarning = false
 
     private static let lockChoices = [1, 5, 10, 15, 30, 60, 120]
 

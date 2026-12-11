@@ -35,7 +35,9 @@ enum Pane: String, CaseIterable, Identifiable {
 
 /// Preference keys owned by the views (AppCore keeps its own).
 enum Prefs {
-    static let skipOpenWarning = "skipOpenWarning"
+    /// Skip the warning before "Open in Default App" (a temporary decrypted copy). A new key: turning off the
+    /// old warning, which was about every Open, does not turn off this one.
+    static let skipExternalOpenWarning = "skipOpenInDefaultAppWarning"
     static let recentVaults = "recentVaults"
     static let hideConnectHint = "hideConnectHint"
 }

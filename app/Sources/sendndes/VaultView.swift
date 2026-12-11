@@ -27,7 +27,7 @@ struct VaultBrowser: View {
     @State private var confirmOpen: FileEntry?
     /// The folder being browsed ("" = the top of the vault). A search shows matches from every folder.
     @State private var folder = ""
-    @AppStorage(Prefs.skipOpenWarning) private var skipOpenWarning = false
+    @AppStorage(Prefs.skipExternalOpenWarning) private var skipOpenWarning = false
     @AppStorage(Prefs.hideConnectHint) private var hideConnectHint = false
 
     private var visible: [FileEntry] {
