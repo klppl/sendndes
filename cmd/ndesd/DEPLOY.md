@@ -1,27 +1,58 @@
-# Easiest setup: connect by approval (no tokens, no keys to copy)
+# ndesd server reference
 
-Run the Docker image (managed mode) or `ndesd --pairing --tokens-file <writable file> --inbox <dir> ...` and then:
+For a normal setup (Docker and `tailscale serve`), follow the [guide](https://klppl.github.io/sendndes/guide/#server). This file is the reference for everything else: flags, environment variables, the plain Linux binary with systemd, the tokens file, server-side sealing and the limits.
 
-1. Open the server's web page, finish the guided setup (it only asks where devices reach it), and under **Devices** press **Add a device**. That opens a 10 minute window.
-2. Mac app: Settings > Server, type the server's address, press **Connect**. The Mac shows a code like `742 913`.
-3. The web page shows the same code next to the Mac's name. Compare, press **Approve**. The Mac now has its own access in its Keychain. Done.
-4. Phone: Mac app > Settings > Devices > Show QR code, scan it with the iPhone app. The phone shows a code; your Mac's QR window lists the same code. Press **Approve** there. Done.
+`ndesd` runs in one of two modes:
 
-To begin again: web page > Settings > Start over. Tick what to remove (devices, settings, vault keys, waiting files); the guided setup returns and your admin password stays.
+- **Managed mode** (no `--config`/`--inbox`): the web page does the setup, and devices connect by approval. This is what the Docker image runs.
+- **Classic mode** (`--tokens-file` and `--inbox`): flags only, no web page. You manage the tokens file yourself, or add `--pairing` to approve devices.
 
-Remove a device on the web page (Devices > Remove) or in the Mac app (Settings > Devices). It stops working at once. Nothing can connect while the window is closed; it closes by itself.
+In both modes devices seal each file themselves (`PUT /inbox/{id}`) and the server holds no key that can open anything. Server-side sealing is a separate, opt-in feature (see the end of the next section).
 
-In managed mode the server holds no vault keys unless you paste them under Advanced (not needed). For a classic (flags) server the tokens file's folder must be writable by `ndesd` (for example `/var/lib/ndesd/tokens`, not `/etc`).
-
-The sections below describe the older manual way (tokens file, reload, shared token), which still works.
+(Not to be confused with "mode A" in SPEC section 8, where a server writes into the vault's inbox on cloud storage. `ndesd` is mode B.)
 
 ---
 
-# Read this first: sealed uploads, token roles, and what changed (2026-10-22)
+## Managed mode (web page)
 
-`ndesd` now has two ways to run, and the phone app needs the sealed-only one. (Not to be confused with "mode A" in SPEC section 8, where a server writes into the vault's inbox on cloud storage.)
+```bash
+ndesd --data /var/lib/ndesd
+```
 
-**Sealed-only mode (recommended; holds no keys).** The phone and the Mac app seal each file on the device and upload the finished `.inb` with `PUT /inbox/{id}`. The server needs no key material. It needs a tokens file, one line per device:
+- **Admin page** on `127.0.0.1:8080` (`--admin-listen`). It is for the owner only: it answers only loopback, private-network and Tailscale addresses (public sources get 403), and it needs a password. Reach it from another machine with an SSH tunnel (`ssh -L 8080:127.0.0.1:8080 server`) or over Tailscale (`--admin-listen <tailscale-ip>:8080`). `--admin-allow-public` lifts the address check (not recommended).
+- **Sync port** `127.0.0.1:8485` on first run (`--sync-listen`). After setup, address, port, limits and HTTPS are set on the admin page.
+- **First run:** the log prints a one-time setup code (also saved as `<data>/setup-code`). Enter it with a new password to claim the page. The setup then asks for the address devices use and opens the pairing window.
+- **Connecting devices:** under **Devices**, **Add a device** opens a 10 minute window. The Mac app (Settings > Server > Connect) shows a six-digit code, the page shows the same code, you press **Approve**. A phone pairs from the Mac app (Settings > Devices > Show QR code) and is approved in the same way. Nothing can connect while the window is closed.
+- **Removing a device:** Devices > Remove on the page, or Settings > Devices in the Mac app. It stops working at once.
+- **Start over:** Settings > Start over removes what you tick (devices, settings, pasted keys, waiting files) and runs the setup again. The admin password stays.
+- **Behind Cloudflare Tunnel / Zero Trust:** run `cloudflared` on the same host pointing at `http://127.0.0.1:8080`, start ndesd with `--admin-behind-proxy` (or `NDESD_ADMIN_BEHIND_PROXY=1`), and protect the hostname with a Cloudflare Access policy. ndesd then accepts proxy headers, uses `Cf-Connecting-Ip` for its rate limit and marks the cookie Secure. Access plus the admin password are your two locks, so do not skip the Access policy. Do **not** route the sync port through the same hostname. See [CLOUDFLARE.md](CLOUDFLARE.md).
+
+Everything lives in `--data`:
+
+| File | What it holds |
+|---|---|
+| `admin.json` | Admin password hash and sync settings (mode 0600). |
+| `tokens` | One `<role> <label> <sha256-hex>` line per approved device (mode 0600). You may add lines by hand; reloaded on SIGHUP. |
+| `server.conf` | Optional. The vault's `inbox_pub` and `k_auth`, only if you pasted them under Advanced on the admin page. Without them the server holds no keys and server-side sealing is off. |
+| `setup-code` | The one-time setup code, until the server is claimed. |
+| `inbox/` | The sealed `.inb` files waiting for your Mac. |
+
+Environment variables (mainly for containers):
+
+| Variable | Same as | Notes |
+|---|---|---|
+| `NDESD_DATA` | `--data` | Default `./ndesd-data`. The image sets `/data`. |
+| `NDESD_ADMIN_LISTEN` | `--admin-listen` | Default `127.0.0.1:8080`. The image sets `0.0.0.0:8080` inside the container; publish it on `127.0.0.1` only. |
+| `NDESD_SYNC_LISTEN` | `--sync-listen` | First-run default for the sync port, `127.0.0.1:8485`. The image sets `0.0.0.0:8485`. |
+| `NDESD_ADMIN_BEHIND_PROXY` | `--admin-behind-proxy` | `1` turns it on. |
+| `NDESD_CLIENT_IP_HEADER` | `--client-ip-header` (classic) | Header naming the client behind a proxy, for example `CF-Connecting-IP`. Honoured only when the TCP peer is loopback, so it does nothing through Docker port mapping or from another container. |
+| `NDESD_RUN_AS` | none | `uid:gid`. When ndesd starts as root it makes the data folder belong to that user, then switches to it before serving. The image sets `65532:65532`. |
+
+---
+
+## Classic mode (flags, tokens file)
+
+The server reads a tokens file, one line per device:
 
 ```
 # /etc/ndesd/tokens   (mode 0600, owner ndesd)       <role> <label> <sha256 of the token>
@@ -29,57 +60,26 @@ upload iphone-1 3f2c...64 hex characters...9a
 both   mac      b71e...64 hex characters...04
 ```
 
-- Roles: `upload` may only upload (and ping); `pull` may list, download and delete (and ping); `both` may do everything. A phone gets `upload`; the Mac gets `both` (it sends sealed files and runs `ndes pull`).
-- Make a phone's line with `ndes sender-config --server https://inbox.example.com --label iphone-1` (or the Mac app: Settings > Devices > Show QR code). It prints the QR payload and the line to add. The line holds only a hash, never the token.
-- Make a token for the Mac by hand: `umask 077; openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n' > mac.token`, then `printf 'both mac %s\n' "$(printf %s "$(cat mac.token)" | sha256sum | cut -d' ' -f1)"`. Keep `mac.token` for `ndes pull --token-file`. Tokens must be random and at least 32 bytes.
-- Start it with `ndesd --tokens-file /etc/ndesd/tokens --inbox /var/lib/ndesd/inbox --listen 127.0.0.1:8485` (and `--client-ip-header CF-Connecting-IP` behind a Cloudflare tunnel, see [CLOUDFLARE.md](CLOUDFLARE.md)).
-- **Add or remove a device:** edit the tokens file, then `sudo systemctl reload ndesd` (SIGHUP). A broken file is rejected and the old tokens stay in force, with the error in `journalctl -u ndesd`; an empty file is valid and revokes everything in it. **After every revocation check `journalctl -u ndesd -n 5` for "tokens reloaded"**: if it says "reload failed" instead, the stolen token still works. Revoking a stolen phone = delete its line, reload, check.
+- Roles: `upload` may only upload (and ping); `pull` may list, download and delete (and ping); `both` may do everything. A phone gets `upload`; the Mac gets `both` (it sends sealed files and pulls).
+- **By approval:** add `--pairing` and the Mac app and phone connect as in managed mode. The pairing window opens from the Mac app, or at start with `--pairing-open-minutes <n>`. ndesd writes approved devices into the tokens file, so its folder must be writable by `ndesd` (for example `/var/lib/ndesd/tokens`, not `/etc`).
+- **By hand, a phone:** `ndes sender-config --server https://inbox.example.com --label iphone-1` prints the QR payload and the line to add. The line holds only a hash, never the token.
+- **By hand, the Mac:** `umask 077; openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n' > mac.token`, then `printf 'both mac %s\n' "$(printf %s "$(cat mac.token)" | sha256sum | cut -d' ' -f1)"`. Keep `mac.token` for `ndes pull --token-file`. Tokens must be random and at least 32 bytes.
+- Start it with `ndesd --tokens-file /etc/ndesd/tokens --inbox /var/lib/ndesd/inbox --listen 127.0.0.1:8485` (and `--client-ip-header CF-Connecting-IP` behind a Cloudflare tunnel on the same host, see [CLOUDFLARE.md](CLOUDFLARE.md)).
+- **Add or remove a device by hand:** edit the tokens file, then `sudo systemctl reload ndesd` (SIGHUP). A broken file is rejected and the old tokens stay in force, with the error in `journalctl -u ndesd`; an empty file is valid and revokes everything in it. **After every revocation check `journalctl -u ndesd -n 5` for "tokens reloaded"**: if it says "reload failed" instead, the stolen token still works.
 - The size limit for one sealed upload is `--max-sealed-bytes` (default 95,420,416: the phone's 90 MiB per-file limit plus a MiB for padding and headers).
 - `GET /v1/ping` (any valid token, 204) is what the phone's "Test connection" calls.
+- The plaintext token file (`--token-file`, or `token:` in `--config`) still works as one token with the role `both`, with a deprecation warning at startup. The warning never prints the token.
 
-**Server-side sealing mode (old behaviour, needs the keys).** `PUT /inbox` with `X-Ndes-*` headers and `curl` (section 5 below). It makes the server see the plaintext name and contents for a moment, so it is **off by default**. It needs `--enable-server-sealing` and `--config` (inbox_pub and k_auth).
+### Server-side sealing (off by default)
 
-**If you already run `ndesd --config ...` (including a systemd unit from this guide), it will refuse to start after you upgrade** until you either add `--enable-server-sealing` to its `ExecStart` or move to sealed-only mode. This is deliberate: a server that is not meant to seal files must not hold the keys. The managed mode below (web GUI) keeps its keys by design, so it always has server-side sealing; it also reads an optional `<data>/tokens` file and reloads it on SIGHUP, and `NDESD_CLIENT_IP_HEADER` sets the client IP header.
+`PUT /inbox` with `X-Ndes-*` headers lets a client without the vault's keys (for example `curl`, §5) upload a plain file that the server seals. The server then sees the name and contents for a moment, so it is off unless you ask for it:
 
-The plaintext token file (`--token-file`, or `token:` in `--config`) still works as one token with the role `both`, with a deprecation warning at startup. The warning never prints the token.
-
-Systemd for sealed-only mode (`/etc/systemd/system/ndesd.service`, hardening lines as in section 4.2 below):
-
-```ini
-[Service]
-User=ndesd
-ExecStart=/usr/local/bin/ndesd --tokens-file /etc/ndesd/tokens --inbox /var/lib/ndesd/inbox --listen 127.0.0.1:8485 --client-ip-header CF-Connecting-IP
-ExecReload=/bin/kill -HUP $MAINPID
-Restart=on-failure
-```
-
-Not tested on a real tunnel or a real phone yet (see [CLOUDFLARE.md](CLOUDFLARE.md)).
+- Classic mode: `--enable-server-sealing` and `--config <file>` with `inbox_pub` and `k_auth` (§3). Without `--enable-server-sealing`, ndesd refuses to start with `--config`, so a server not meant to seal never holds the keys.
+- Managed mode: only if you paste the vault's keys under Advanced on the admin page.
 
 ---
 
-# Easy setup: the web GUI (managed mode)
-
-Run `ndesd` with no `--config`/`--inbox` and it starts a small web GUI for setup. No config files, tokens or systemd flags to write by hand.
-
-```bash
-ndesd --data /var/lib/ndesd            # or: docker compose up -d
-```
-
-- **Admin GUI** on `127.0.0.1:8080` (`--admin-listen`). It is for the owner only: it answers only loopback, private-network and Tailscale addresses (public sources and proxied requests get 403), and it needs a password. Reach it from another machine with an SSH tunnel (`ssh -L 8080:127.0.0.1:8080 server`) or over Tailscale (`--admin-listen <tailscale-ip>:8080`). 
-- **Behind Cloudflare Tunnel / Zero Trust:** run `cloudflared` on the same host (or Docker network) pointing at `http://127.0.0.1:8080`, start ndesd with `--admin-behind-proxy` (or `NDESD_ADMIN_BEHIND_PROXY=1`), and protect the hostname with a Cloudflare Access policy. ndesd then accepts proxy headers from a local peer, uses `Cf-Connecting-Ip` for rate limiting and marks the cookie Secure. Access plus the GUI password are your two locks, so do not skip the Access policy. Do **not** route the sync port through the same tunnel unless you add its own Access service-token rule.
-- **Sync server** on its own port, `8485` by default. Change address, port, limits and HTTPS in the GUI.
-- First run: the log prints a one-time **setup code** (also saved as `<data>/setup-code`). Enter it with a new password to claim the GUI.
-- In the GUI: paste the server keys from your vault (`ndes server-config` output), pick the address to listen on, then copy the server URL and token into the send n*des app on your devices. The inbox panel shows files waiting and free disk.
-- Everything lives in `--data`: `server.conf` (keys and token, mode 0600), `admin.json` (password hash and settings), `inbox/`.
-- Env vars for containers: `NDESD_DATA`, `NDESD_ADMIN_LISTEN`, `NDESD_SYNC_LISTEN` (first-run default).
-
-The manual setup below (flags + systemd) still works unchanged.
-
----
-
-# `ndesd` Mode B Deployment Checklist (Linux + Tailscale)
-
-This guide walks through deploying `ndesd` (Mode B write-only inbox server, `SPEC.md` § 8) on a Linux host reachable over Tailscale, uploading files with `curl`, and pulling/ingesting them into your vault from a trusted device with `ndes pull`.
+The sections below set up classic mode on Linux with systemd and Tailscale, then show uploads with `curl` and pulls with `ndes pull`.
 
 ---
 
@@ -125,7 +125,9 @@ sudo install -d -o ndesd -g ndesd -m 0700 /var/lib/ndesd/inbox
 
 ---
 
-## 3. Generate `server-config` and Bearer Token Without Leaking Secrets
+## 3. Keys and Token for Server-Side Sealing (skip for sealed-only)
+
+Only needed if you turn on server-side sealing (`--enable-server-sealing`). A sealed-only server needs just the tokens file from "Classic mode" above, in `/etc/ndesd/tokens` (or `/var/lib/ndesd/tokens` with `--pairing`).
 
 ### 3.1 Export `inbox_pub` and `k_auth` on Your Trusted Device (Mac)
 Per `SPEC.md` § 3, never print `k_auth` into terminal scrollback or shell history. Redirect `ndes server-config` directly to a regular file; `ndes` automatically sets the output file's permissions to `0600` before writing the secret:
@@ -137,6 +139,8 @@ ndes server-config --vault /path/to/vault > server.conf
 *(Verify with `ls -l server.conf` that its mode is `-rw-------`.)*
 
 ### 3.2 Generate the Bearer Token
+This makes a single plaintext token file for `--token-file` (role `both`, deprecated). If you use a tokens file instead, make the Mac's token with the recipe under "Classic mode", copy only `server.conf` below, and use `mac.token` wherever this guide says `ndesd.token`.
+
 `ndesd` requires a bearer token between 32 and 512 printable ASCII characters (no spaces or control characters). Generate a 32-byte (44-character Base64) random token with `umask 077` so it is created with mode `0600` from the start:
 
 ```bash
@@ -197,7 +201,7 @@ Plain http to a `100.x` address is only safe while the traffic really goes throu
 > [!NOTE]
 > Behind `tailscale serve` every request reaches `ndesd` from `127.0.0.1`, so the per-IP failed-authentication limiter (5 failures, then 429) becomes **one shared bucket** for all clients. For a single user this is acceptable (a wrong token from any device slows everyone down for a while); it is not a protection against a second, hostile tailnet member beyond that shared limit. See also the note in §4.1.
 
-If you keep the plain-http setup below, `ndesd` binds to the Tailscale IP directly.
+If you keep the plain-http setup below, `ndesd` binds to the Tailscale IP directly. With `tailscale serve`, use `--listen 127.0.0.1:8485` and drop `--allow-insecure-http`.
 
 ### 4.2 Hardened `systemd` Service (`/etc/systemd/system/ndesd.service`)
 Create `/etc/systemd/system/ndesd.service` (replacing `100.101.102.103` with your server's `tailscale ip -4` output):
@@ -224,10 +228,12 @@ WorkingDirectory=/var/lib/ndesd
 #   --max-inbox-bytes 2147483648    (max total size of stored inbox files, see §4.3)
 #   --min-free-bytes 268435456      (free space to leave on the disk, see §4.3)
 #   --min-upload-rate 65536         (slowest accepted upload, bytes/s, see §4.3)
+# Sealed-only. For server-side sealing (curl, §5) add:
+#   --enable-server-sealing --config /etc/ndesd/server.conf
+# For pairing by approval add --pairing and keep the tokens file in /var/lib/ndesd
+# (ReadWritePaths below must then include it).
 ExecStart=/usr/local/bin/ndesd \
-    --enable-server-sealing \
-    --config /etc/ndesd/server.conf \
-    --token-file /etc/ndesd/ndesd.token \
+    --tokens-file /etc/ndesd/tokens \
     --inbox /var/lib/ndesd/inbox \
     --listen 100.101.102.103:8485 \
     --allow-insecure-http \
@@ -314,11 +320,11 @@ sudo systemctl status ndesd.service
 
 | Flag | Default | What it limits |
 |---|---|---|
-| `--max-upload-bytes` | `4294967296` (4 GiB) | Plaintext size of one `PUT /inbox` body (for a client-sealed `PUT /inbox/{id}`, the size of the sealed file). A larger `Content-Length` gets 413 at once. Both `PUT /inbox` and `PUT /inbox/{id}` need a `Content-Length` and get 411 without one (for the server-sealed upload the padded size goes into the metadata before the body is read, SPEC 5.3). The old `--max-chunked-duration` flag is gone. |
+| `--max-upload-bytes` | `4294967296` (4 GiB) | Plaintext size of one `PUT /inbox` body (for a client-sealed `PUT /inbox/{id}`, the size of the sealed file). A larger `Content-Length` gets 413 at once. Both `PUT /inbox` and `PUT /inbox/{id}` need a `Content-Length` and get 411 without one (for the server-sealed upload the padded size goes into the metadata before the body is read, SPEC 5.3). |
 | `--max-inbox-files` | `10000` | Number of `.inb` + in-flight `.part` files in the inbox directory. When reached, uploads get 507 `inbox file limit reached`. |
-| `--max-inbox-bytes` | `2147483648` (2 GiB) | Sum of the sizes of the stored `.inb` files plus what uploads in flight may still add. Checked together with the file count under one lock, so concurrent uploads cannot overshoot it. An upload whose declared `Content-Length` (plus up to 70 KiB of header and 16 bytes per 64 KiB chunk) does not fit in what remains gets 507 `inbox byte limit reached` before any body is read. An upload **without** `Content-Length` (chunked) is admitted against everything that remains, one such upload at a time, and is cut off with the same 507 if it grows past that. The Mac app and `curl --data-binary @file` always send `Content-Length`. |
+| `--max-inbox-bytes` | `2147483648` (2 GiB) | Sum of the sizes of the stored `.inb` files plus what uploads in flight may still add. Checked together with the file count under one lock, so concurrent uploads cannot overshoot it. An upload whose declared `Content-Length` (plus up to 70 KiB of header and 16 bytes per 64 KiB chunk) does not fit in what remains gets 507 `inbox byte limit reached` before any body is read. The Mac app and `curl --data-binary @file` always send `Content-Length`. |
 | `--min-free-bytes` | `268435456` (256 MiB) | Free space on the inbox file system that uploads must leave alone. An upload that would eat into it (by its declared length) gets 507 `server out of space`. `0` turns the margin off. |
-| `--min-upload-rate` | `65536` (64 KiB/s) | Slowest accepted upload. The whole upload must finish within **60 s + Content-Length / rate** (a 100 MiB file: 60 s + 1600 s), or within `--max-chunked-duration` (default `10m`) when the length is not declared. This is in addition to `--io-timeout`, which only bounds a single stalled read, so a client that sends one byte every few seconds can no longer hold an upload slot indefinitely: it gets 408 `upload too slow` and the slot is freed. |
+| `--min-upload-rate` | `65536` (64 KiB/s) | Slowest accepted upload. The whole upload must finish within **60 s + Content-Length / rate** (a 100 MiB file: 60 s + 1600 s). This is in addition to `--io-timeout`, which only bounds a single stalled read, so a client that sends one byte every few seconds can no longer hold an upload slot indefinitely: it gets 408 `upload too slow` and the slot is freed. |
 
 The three 507 answers have different bodies so clients can tell them apart: `inbox file limit reached`, `inbox byte limit reached`, `server out of space`. The Mac app shows "Server inbox full; pull first." for the first two and "The server is out of space." for the third. A disk that fills up *during* an upload (ENOSPC or a quota error from the file system) is mapped to 507 `server out of space` as well, and the `.part` file is removed.
 
@@ -355,7 +361,7 @@ The "send n*des" Mac app sends one file at a time (`PUT /inbox/{id}` with the se
 
 ## 5. Uploading Files to `ndesd` with `curl`
 
-All requests require `Authorization: Bearer <token>` and hit `http://100.101.102.103:8485/inbox`.
+Needs server-side sealing (`--enable-server-sealing`, §3). All requests require `Authorization: Bearer <token>` and hit `http://100.101.102.103:8485/inbox`.
 
 **Do not put the token on the command line.** Anything in a process argument list (`curl -H "Authorization: Bearer $TOKEN"`, `TOKEN=$(cat …)` expanded into an argument) is visible to every local user through `ps`, and ends up in shell history if typed. Build a header file once and let curl read it with `-H @file` (curl 7.55 or newer):
 
@@ -422,7 +428,7 @@ From your Mac (connected to the same Tailscale tailnet):
 ndes pull \
   --vault /path/to/vault \
   --server http://100.101.102.103:8485 \
-  --token-file /path/to/ndesd.token
+  --token-file /path/to/mac.token
 
 # Output:
 # Passphrase:

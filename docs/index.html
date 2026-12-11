@@ -89,7 +89,7 @@
       <div class="stops">
         <article class="leg" data-name="Passport scan.pdf" data-where="On your laptop" data-server="no">
           <div class="leg-head"><span class="leg-ic"><svg><use href="#i-laptop"/></svg></span><h3>Drop it in the Send window.</h3></div>
-          <p>Type your server's address, press Connect, and approve the six-digit code on the server's web page. After that, drag files onto the window. Sending works while your vault is locked, and the same flow connects the iPhone app.</p>
+          <p>Type your server's address, press Connect, and approve the six-digit code on the server's web page. After that, drag files onto the window. Sending works while your vault is locked. The iPhone app pairs by scanning a QR code from the Mac.</p>
           <figure class="shot"><img src="screenshots/mac-send-setup.webp" width="1600" height="1159" loading="lazy" alt="The Send screen in the Mac app: a server address and a Connect button"><figcaption>The one-time step: address and Connect. After that, Send is a drop zone.</figcaption></figure>
         </article>
 
@@ -151,7 +151,7 @@
         <p>Send-only, same look as the Mac app.</p>
         <ul class="ticks">
           <li><b>Share sheet</b>: send photos, files and links from any app straight to your inbox.</li>
-          <li><b>Connect by approval</b>: enter the address, compare the code on the server page, approve. A QR code works too.</li>
+          <li><b>Pairs with a QR code</b> from your Mac: scan it, compare the code, approve. A pasted pairing code works too.</li>
           <li><b>Encrypted on the phone</b>, retried in the background, and it never holds your vault.</li>
         </ul>
       </div>
@@ -222,16 +222,16 @@
 
   <section class="selfhost" id="selfhost">
     <div class="selfhost-copy">
-      <h2>Up in three commands.</h2>
-      <p>Run the inbox on any Linux box with Docker. Open its admin page on that machine (or over an SSH tunnel) and it walks you through the rest, then tells you when your first file arrives.</p>
-      <p class="small">Build the Mac app from the same repo with <code>scripts/build-app.sh</code> (macOS 14+, Apple silicon). Every step, including the iPhone app and what to do when something goes wrong, is in the <a href="guide/">guide</a>.</p>
+      <h2>Up in four commands.</h2>
+      <p>Run the inbox on any always-on Linux box with Docker and Tailscale. The log prints a link to the setup page; open it on that machine (or over an SSH tunnel) and it walks you through the rest.</p>
+      <p class="small">The Mac app is a <a href="https://github.com/klppl/sendndes/releases/latest">download</a>. Every step, including the iPhone app and what to do when something goes wrong, is in the <a href="guide/">guide</a>.</p>
     </div>
     <div class="terminal">
       <div class="terminal-bar"><span></span><span></span><span></span><button class="copy" type="button" data-copy="terminal-text"><svg class="ic"><use href="#i-copy"/></svg><span>Copy</span></button></div>
-<pre id="terminal-text"><code><span class="pr">$</span> git clone https://github.com/klppl/sendndes && cd sendndes
+<pre id="terminal-text"><code><span class="pr">$</span> curl -fsSLO https://raw.githubusercontent.com/klppl/sendndes/main/docker-compose.yml
 <span class="pr">$</span> docker compose up -d
-<span class="pr">$</span> docker compose logs ndesd   <span class="cm"># your one-time setup code</span>
-<span class="cm"># then browse to http://127.0.0.1:8080 on that machine (or over an SSH tunnel)</span></code></pre>
+<span class="pr">$</span> tailscale serve --bg --https=443 http://127.0.0.1:8485
+<span class="pr">$</span> docker compose logs ndesd   <span class="cm"># setup code and a link to the setup page</span></code></pre>
     </div>
   </section>
 

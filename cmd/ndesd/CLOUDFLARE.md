@@ -20,10 +20,19 @@ The picture: the phone seals a file on the device and uploads the ciphertext wit
          --listen 127.0.0.1:8485 --client-ip-header CF-Connecting-IP
    ```
 
-   `--client-ip-header` is honoured only when the TCP peer is loopback (that is `cloudflared`) and the header holds exactly one IP address. Without it every request arrives from 127.0.0.1, so all wrong-token attempts share one bucket (a valid token is never blocked by it, but you lose per-client limiting). If `cloudflared` runs in another container or on another host, the TCP peer is not loopback and the header is ignored on purpose. `X-Forwarded-For` is never used. Leave the flag off if you do not run a proxy on the same host.
+   `--client-ip-header` (in managed mode, `NDESD_CLIENT_IP_HEADER`) is honoured only when the TCP peer is loopback (that is `cloudflared` on the same host) and the header holds exactly one IP address. Without it every request arrives from 127.0.0.1, so all wrong-token attempts share one bucket (a valid token is never blocked by it, but you lose per-client limiting). **It does not work** when `cloudflared` runs in another container, on another host, or reaches `ndesd` through Docker port mapping: the peer `ndesd` sees is then not loopback, and the header is ignored on purpose. `X-Forwarded-For` is never used. Leave the flag off if you do not run a proxy on the same host.
 2. Point a tunnel at it, in `cloudflared`'s config: `ingress: - hostname: inbox.example.com, service: http://127.0.0.1:8485` and a final `service: http_status:404`. Do not expose `ndesd` on a public port; the tunnel is the only way in.
 3. Pair a phone (Mac app, Settings > Devices, or `ndes sender-config --server https://inbox.example.com --label iphone-1`), add the printed line to `/etc/ndesd/tokens`, run `sudo systemctl reload ndesd`.
 4. Tokens must be random and at least 32 bytes. `sender-config` makes them with the system's secure random generator. Never reuse one token on two devices: you could not revoke one without the other.
+
+### Docker variant
+
+With the Docker image (managed mode, the `docker-compose.yml` from the guide) you skip the tokens file: devices connect by approval.
+
+- Point the tunnel at the sync port: `service: http://127.0.0.1:8485` if `cloudflared` runs on the host, or `service: http://ndesd:8485` if it runs as a container on the same Compose network.
+- On the setup page enter `https://inbox.example.com` as the address your devices use. The WAF rule in section 4 must cover `/v1/pair/` or pairing is blocked.
+- Either way the container sees the connection come from a Docker address, not loopback, so `NDESD_CLIENT_IP_HEADER` has no effect and all failed attempts share one bucket. That is acceptable for one owner; a valid token is never blocked by it.
+- Do not put the admin page (port 8080) on this hostname. If you expose it at all, use a separate hostname behind Cloudflare Access and set `NDESD_ADMIN_BEHIND_PROXY=1`.
 
 ## 3. Cloudflare limits that matter (checked against Cloudflare's documentation on 2026-10-22)
 
