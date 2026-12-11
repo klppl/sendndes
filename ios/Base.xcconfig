@@ -1,0 +1,12 @@
+// Committed defaults for the Xcode project (project.yml). Do not put your own values here:
+// put them in Local.xcconfig (not committed), which is read last and overrides these.
+// scripts/build-ios.sh install writes Local.xcconfig for you.
+
+// One prefix for every identifier the app signs with:
+//   bundle ids        $(APP_ID_PREFIX).ios, $(APP_ID_PREFIX).ios.share
+//   App Group         group.$(APP_ID_PREFIX)
+//   keychain group    $(AppIdentifierPrefix)$(APP_ID_PREFIX).shared
+// The default belongs to the project owner's team; anyone else needs their own.
+APP_ID_PREFIX = se.klippel.sendndes
+
+#include? "Local.xcconfig"

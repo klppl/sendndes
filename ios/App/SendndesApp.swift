@@ -20,15 +20,8 @@ struct SendndesApp: App {
 }
 
 enum AppEnvironment {
-    static let appGroup = "group.se.klippel.sendndes"
-    static let sessionIdentifier = "se.klippel.sendndes.ios.upload"
-    /// `$(AppIdentifierPrefix)se.klippel.sendndes.shared`, filled in by Xcode from the signing team (project.yml).
-    static var keychainGroup: String? { Bundle.main.object(forInfoDictionaryKey: "KeychainAccessGroup") as? String }
-
-    @MainActor static let model: SenderModel? = {
-        let env = SenderEnvironment.live(appGroup: appGroup, keychainGroup: keychainGroup, sessionIdentifier: sessionIdentifier)
-        return try? SenderModel(env: env)
-    }()
+    /// The identifiers come from Info.plist, derived from APP_ID_PREFIX in project.yml.
+    @MainActor static let model: SenderModel? = try? SenderModel(env: SenderEnvironment.live())
 }
 
 final class AppDelegate: NSObject, UIApplicationDelegate {

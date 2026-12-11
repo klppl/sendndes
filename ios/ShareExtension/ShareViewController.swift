@@ -10,9 +10,7 @@ final class ShareViewController: UIViewController {
         super.viewDidLoad()
         let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
         let providers = items.flatMap { $0.attachments ?? [] }
-        let env = SenderEnvironment.live(appGroup: "group.se.klippel.sendndes",
-                                         keychainGroup: Bundle.main.object(forInfoDictionaryKey: "KeychainAccessGroup") as? String,
-                                         sessionIdentifier: "se.klippel.sendndes.ios.upload")
+        let env = SenderEnvironment.live()   // identifiers from Info.plist (APP_ID_PREFIX in project.yml)
         let model = ShareFlowModel(env: env, providers: providers)
         let host = UIHostingController(rootView: ShareFlowView(model: model) { [weak self] in
             self?.extensionContext?.completeRequest(returningItems: nil)

@@ -2,30 +2,34 @@
 
 Share anything from the iPhone share sheet to "send n*des". The phone locks it on the device and uploads the locked file to your own `ndesd`. The phone has no vault key and no File Provider, cannot browse or decrypt anything, and does not talk to anyone but your server. Larger files than 90 MiB go through the Mac app.
 
-Code: `ios/` (SwiftPM package `SendndesIOS`: `SenderCore` = all logic, tested on macOS; `SenderUI` = SwiftUI screens in the Mac app's look; `App/` and `ShareExtension/` = thin entry points). Spec of the upload API: `SPEC.md` section 8. Server setup: `ndesd-deploy.md` (sealed-only mode) and `ndesd-cloudflare.md`.
+Code: `ios/` (SwiftPM package `SendndesIOS`: `SenderCore` = all logic, tested on macOS; `SenderUI` = SwiftUI screens in the Mac app's look; `App/` and `ShareExtension/` = thin entry points). Spec of the upload API: `SPEC.md` section 8. Server setup: [cmd/ndesd/DEPLOY.md](../cmd/ndesd/DEPLOY.md) (sealed-only mode) and, if you use Cloudflare, [cmd/ndesd/CLOUDFLARE.md](../cmd/ndesd/CLOUDFLARE.md).
 
-## Build
+## Build and install on your iPhone
 
-```
-scripts/build-ios.sh        # tests on macOS (incl. a real ndesd on loopback) + builds for the iOS Simulator and a generic device, unsigned
-```
-
-For a real install you need XcodeGen and your own signing team (this phase did not install anything):
+You need a Mac with Xcode, signed in to your Apple ID (Xcode > Settings > Accounts; a free account works), and the iPhone plugged in, unlocked, trusting the Mac and with Developer Mode on (Settings > Privacy & Security > Developer Mode). Then:
 
 ```
-brew install xcodegen                              # you install it; no script does
-cp ios/Local.xcconfig.example ios/Local.xcconfig   # then set DEVELOPMENT_TEAM (the file is not committed)
-cd ios && xcodegen && open SendndesIOS.xcodeproj   # run the Sendndes scheme on your iPhone
+scripts/build-ios.sh install
 ```
 
-Placeholders in `ios/project.yml` that you confirm or change: bundle ids `se.klippel.sendndes.ios` and `se.klippel.sendndes.ios.share`, App Group `group.se.klippel.sendndes`, keychain group `$(AppIdentifierPrefix)se.klippel.sendndes.shared`, display name "send n*des".
+It offers to install XcodeGen (`brew install xcodegen`) if it is missing, finds your signing team, writes `ios/Local.xcconfig` (not committed), generates the Xcode project, builds and signs it for the connected iPhone and installs it. When something is missing (no phone, Developer Mode off, phone does not trust the Mac, no team) it stops and says what to do. Choose explicitly with `TEAM=ABCDE12345` or `DEVICE=<name>` in front of the command. The first time, iOS may say "Untrusted Developer": Settings > General > VPN & Device Management > your Apple ID > Trust.
+
+All identifiers come from one setting, `APP_ID_PREFIX` (default `se.klippel.sendndes` in `ios/Base.xcconfig`, overridden in `ios/Local.xcconfig`): bundle ids `<prefix>.ios` and `<prefix>.ios.share`, App Group `group.<prefix>`, keychain group `$(AppIdentifierPrefix)<prefix>.shared`. The install script picks `local.<your team id>.sendndes` for any team but the owner's, so you never edit source files.
+
+Tests (need Go as well, since they run a real `ndesd` on loopback):
+
+```
+scripts/build-ios.sh test   # SenderCore tests on macOS + unsigned builds for the iOS Simulator and a generic device
+```
 
 ## Pair
 
-1. Server: `ndesd` behind your Cloudflare tunnel ([cmd/ndesd/CLOUDFLARE.md](../cmd/ndesd/CLOUDFLARE.md)), with pairing on (the Docker image has it).
+1. Server: `ndesd` with pairing on (the Docker image has it), reachable from the phone at an https address with a DNS name. Any way works: for example `tailscale serve` gives `https://<host>.<tailnet>.ts.net`, or a Cloudflare tunnel ([cmd/ndesd/CLOUDFLARE.md](../cmd/ndesd/CLOUDFLARE.md)). The app only talks https.
 2. Mac: Settings > Server > type the address > Connect, and approve the code on the server's web page (once, for the Mac).
-3. Mac: Settings > Devices > name the device, give the server's https address > Show QR code (the server's pairing window opens by itself).
-4. iPhone: open send n*des > Scan the QR code from your Mac > compare the check value with the Mac > Pair. The phone shows a code; your Mac's QR window shows the same code: press Approve there. Then Test connection.
+3. Mac: Settings > Devices > name the device > Show QR code (the server's pairing window opens by itself).
+4. iPhone: open send n*des > scan the QR code from your Mac > compare the check value with the Mac > Pair. The phone shows a code; your Mac's QR window shows the same code: press Approve there. Then Test connection.
+
+If the camera cannot read the screen, tap "Paste pairing code instead" under the camera and paste the code from **Copy pairing code** in the Mac's QR window (Universal Clipboard works); the check value and approval steps are the same.
 
 No token is typed, copied or saved anywhere by you. (The older way, `ndes sender-config` without `--pair` and a tokens-file line, still works.)
 
@@ -41,9 +45,9 @@ Open a photo, PDF, note or web page, tap Share, choose send n*des. Items are loc
 ## Status, honestly
 
 - Made by AI for one person. Model-reviewed only (two fresh AI reviewers on the server and the app, not human); no human security audit, none planned.
-- Cloudflare terminates TLS and sees the upload token, file ids, sizes and timing, never names or contents (everything is locked on the phone first).
+- If a Cloudflare tunnel is in front, Cloudflare terminates TLS and sees the upload token, file ids, sizes and timing, never names or contents (everything is locked on the phone first).
 - `k_auth` cannot be rotated in v1. A stolen phone = remove its token line and reload.
-- Run on the iOS Simulator (iOS 27.1, 2026-10-23): pairing against a real `ndesd`, the share extension (a link from Safari), the background upload and `ndes pull` reading the file back in the vault. The simulator has no camera, so debug builds have a paste field for the `ndes sender-config --pair` payload. On a real iPhone (same day): QR scan, approval and the token check were done, and the owner then tried the share sheet and the background upload there and they worked (which item types were shared was not recorded). Everything that can run on macOS also did: the payload parser (incl. a 20,000-case fuzz), URL and name rules, sealing of 0 to 90 MiB files (memory flat), the outbox state machine with a fake transport, and real uploads to a real `ndesd` that `ndes pull` then reads back byte for byte.
+- Run on the iOS Simulator (iOS 27.1, 2026-10-23): pairing against a real `ndesd`, the share extension (a link from Safari), the background upload and `ndes pull` reading the file back in the vault. The simulator has no camera, so pairing there used the paste field (now in every build, under the camera). On a real iPhone (same day): QR scan, approval and the token check were done, and the owner then tried the share sheet and the background upload there and they worked (which item types were shared was not recorded). Everything that can run on macOS also did: the payload parser (incl. a 20,000-case fuzz), URL and name rules, sealing of 0 to 90 MiB files (memory flat), the outbox state machine with a fake transport, and real uploads to a real `ndesd` that `ndes pull` then reads back byte for byte.
 
 ## What the second review changed
 

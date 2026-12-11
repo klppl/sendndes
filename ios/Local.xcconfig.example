@@ -1,4 +1,11 @@
-// Copy to Local.xcconfig (ignored by git) and fill in. Never commit the real file.
+// Copy to Local.xcconfig (ignored by git) and fill in, or let `scripts/build-ios.sh install` write it.
+// Values here override Base.xcconfig.
+
+// Your signing team (10 characters; Xcode > Settings > Accounts, or the OU= of your Apple Development certificate).
 DEVELOPMENT_TEAM = ABCDE12345
-// Optional: a different bundle id prefix if se.klippel.sendndes is not yours to sign.
+
+// Prefix for the bundle ids, the App Group and the keychain group. It must be yours to register, so anyone but
+// the project owner needs a different one, e.g. local.abcde12345.sendndes. Default (Base.xcconfig): se.klippel.sendndes
+APP_ID_PREFIX = local.abcde12345.sendndes
+
 CODE_SIGN_STYLE = Automatic

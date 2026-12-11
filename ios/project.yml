@@ -1,16 +1,15 @@
 # XcodeGen spec for send n*des for iPhone. The generated .xcodeproj is not committed (see .gitignore).
-#   brew install xcodegen          (the owner installs it; the build scripts do not)
-#   cp Local.xcconfig.example Local.xcconfig   and fill in DEVELOPMENT_TEAM
-#   xcodegen && open SendndesIOS.xcodeproj
+# Easiest: scripts/build-ios.sh install   (generates, signs, builds and installs on a connected iPhone).
+# By hand: brew install xcodegen; cp Local.xcconfig.example Local.xcconfig and fill it in; xcodegen && open SendndesIOS.xcodeproj
+# Every identifier below is derived from APP_ID_PREFIX (Base.xcconfig, overridden by Local.xcconfig).
 name: SendndesIOS
 options:
-  bundleIdPrefix: se.klippel.sendndes
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
 configFiles:
-  Debug: Local.xcconfig
-  Release: Local.xcconfig
+  Debug: Base.xcconfig
+  Release: Base.xcconfig
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -36,8 +35,8 @@ targets:
     entitlements:
       path: App/Sendndes.entitlements
       properties:
-        com.apple.security.application-groups: [group.se.klippel.sendndes]
-        keychain-access-groups: ["$(AppIdentifierPrefix)se.klippel.sendndes.shared"]
+        com.apple.security.application-groups: ["group.$(APP_ID_PREFIX)"]
+        keychain-access-groups: ["$(AppIdentifierPrefix)$(APP_ID_PREFIX).shared"]
     info:
       path: App/Info.plist
       properties:
@@ -45,14 +44,16 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSCameraUsageDescription: "send n*des uses the camera only to scan the pairing QR code from your Mac."
-        KeychainAccessGroup: "$(AppIdentifierPrefix)se.klippel.sendndes.shared"
+        KeychainAccessGroup: "$(AppIdentifierPrefix)$(APP_ID_PREFIX).shared"
+        AppGroup: "group.$(APP_ID_PREFIX)"
+        UploadSessionIdentifier: "$(APP_ID_PREFIX).ios.upload"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         ITSAppUsesNonExemptEncryption: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: se.klippel.sendndes.ios
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_ID_PREFIX).ios
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         # No ATS exceptions anywhere: the app only talks https.
@@ -68,15 +69,17 @@ targets:
     entitlements:
       path: ShareExtension/ShareExtension.entitlements
       properties:
-        com.apple.security.application-groups: [group.se.klippel.sendndes]
-        keychain-access-groups: ["$(AppIdentifierPrefix)se.klippel.sendndes.shared"]
+        com.apple.security.application-groups: ["group.$(APP_ID_PREFIX)"]
+        keychain-access-groups: ["$(AppIdentifierPrefix)$(APP_ID_PREFIX).shared"]
     info:
       path: ShareExtension/Info.plist
       properties:
         CFBundleDisplayName: "send n*des"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        KeychainAccessGroup: "$(AppIdentifierPrefix)se.klippel.sendndes.shared"
+        KeychainAccessGroup: "$(AppIdentifierPrefix)$(APP_ID_PREFIX).shared"
+        AppGroup: "group.$(APP_ID_PREFIX)"
+        UploadSessionIdentifier: "$(APP_ID_PREFIX).ios.upload"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).ShareViewController"
@@ -89,7 +92,7 @@ targets:
               NSExtensionActivationSupportsText: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: se.klippel.sendndes.ios.share
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_ID_PREFIX).ios.share
         APPLICATION_EXTENSION_API_ONLY: YES
 schemes:
   Sendndes:
