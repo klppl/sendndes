@@ -104,13 +104,16 @@ final class Env {
     let biometric = MemoryBiometric()
     let runner: HelperRunner
     let model: AppModel
-    let defaultsName = "sendndes-test-" + UUID().uuidString
+    /// An absolute path, so CFPreferences keeps the suite in `<tmp>/defaults.plist` instead of
+    /// `~/Library/Preferences` (where removed suites still left empty plists behind); it goes with `tmp`.
+    let defaultsName: String
 
     init(maxUploadBytes: Int64 = 64 << 20, startServer: Bool = true, serverArgs: [String] = []) throws {
         guard let bin = ProcessInfo.processInfo.environment["NDES_TEST_BIN"] else {
             throw XCTSkip("NDES_TEST_BIN not set; run scripts/test-app.sh")
         }
         binDir = bin
+        defaultsName = tmp + "/defaults"
         try FileManager.default.createDirectory(atPath: tmp + "/helper", withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
         helper = tmp + "/helper/ndes"
         try FileManager.default.copyItem(atPath: bin + "/ndes", toPath: helper)
@@ -153,7 +156,7 @@ final class Env {
 
     func teardown() {
         stopServer()
-        UserDefaults.standard.removePersistentDomain(forName: defaultsName)
+        UserDefaults(suiteName: defaultsName)?.removePersistentDomain(forName: defaultsName)
         try? FileManager.default.removeItem(atPath: tmp)
     }
 
