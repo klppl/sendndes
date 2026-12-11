@@ -28,11 +28,11 @@ import (
 // Managed mode: ndesd keeps everything under one data directory and is set up
 // from the admin web GUI instead of flags.
 //
-//	<data>/server.conf   inbox_pub, k_auth, token (mode 0600)
-//	<data>/tokens        optional: more tokens with roles, one "<role> <label> <sha256-hex>" per line (mode 0600);
-//	                     reloaded on SIGHUP. Managed mode holds inbox_pub and k_auth (they are pasted in the web
-//	                     GUI), so it always has server-side sealing; for a server that holds no keys, use
-//	                     classic mode with --tokens-file.
+//	<data>/server.conf   optional: inbox_pub, k_auth, token (mode 0600). The keys are there only if the owner
+//	                     pasted them under Advanced (server-side sealing for scripts); without them the server
+//	                     holds no keys and devices upload files they sealed themselves.
+//	<data>/tokens        one "<role> <label> <sha256-hex>" per line (mode 0600): the devices approved in the
+//	                     web GUI, plus any added by hand; reloaded on SIGHUP.
 //	<data>/admin.json    admin password hash and sync settings (mode 0600)
 //	<data>/inbox/        the sealed .inb files
 const (
@@ -108,6 +108,8 @@ type adminState struct {
 	PassSalt string `json:"pass_salt,omitempty"`
 	PassHash string `json:"pass_hash,omitempty"`
 	Stopped  bool   `json:"stopped,omitempty"` // owner stopped the sync server on purpose
+	// Opened: the sync server has run before, so it starts again by itself when ndesd restarts.
+	Opened bool `json:"opened,omitempty"`
 	// SetupDone: the owner finished the guided setup in the web GUI (only steers which screen it shows).
 	// Always written, so a file without the key is one from before the guided setup existed.
 	SetupDone bool         `json:"setup_done"`
@@ -492,7 +494,31 @@ func (m *manager) startLocked() error {
 		}
 	}()
 	fmt.Fprintf(m.stderr, "ndesd: sync server listening on %s\n", r.addr)
+	if !m.state.Opened {
+		m.state.Opened = true
+		if err := m.saveStateLocked(); err != nil {
+			fmt.Fprintf(m.stderr, "ndesd: could not save admin state: %v\n", err)
+		}
+	}
 	return nil
+}
+
+// startsAtBoot says whether ndesd opens the inbox by itself when it starts: unless the owner closed it, once
+// it was set up (finished the guided setup, pasted vault keys, or opened it before). A fresh install waits
+// for the owner, so the sync port stays closed until someone has claimed the server.
+func startsAtBoot(st adminState, configured bool) bool {
+	return !st.Stopped && (st.SetupDone || st.Opened || configured)
+}
+
+// startAtBoot opens the inbox if startsAtBoot says so. It reports whether it tried.
+func (m *manager) startAtBoot() (bool, error) {
+	configured := m.configured()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !startsAtBoot(m.state, configured) {
+		return false, nil
+	}
+	return true, m.startLocked()
 }
 
 // reloadTokens re-reads server.conf's token and <data>/tokens into the running server (SIGHUP). On any

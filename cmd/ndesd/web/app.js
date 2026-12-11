@@ -4,6 +4,9 @@
 // then a dashboard. Everything goes through /api/*; the server keeps all state.
 (() => {
 const app = document.getElementById("app");
+// The startup log links to /?code=XXXXX-XXXXX. Take the code and drop it from the address bar.
+const presetCode = new URLSearchParams(location.search).get("code");
+if (presetCode != null) history.replaceState(null, "", location.pathname);
 const MIB = 1024 * 1024;
 const SVGNS = "http://www.w3.org/2000/svg";
 
@@ -163,6 +166,7 @@ function claimScreen() {
   };
   for (const el of [code, pw, pw2]) el.addEventListener("input", update);
   pw2.addEventListener("keydown", (e) => { if (e.key === "Enter" && !go.disabled) go.click(); });
+  if (presetCode) code.value = presetCode;
   update();
   fill(app, h("section", { class: "sticker card narrow" },
     h("div", { class: "hero-title" }, aster("wow", 104),
@@ -177,7 +181,7 @@ function claimScreen() {
     h("ul", { class: "checks" }, cCode, cLen, cSame),
     out,
     h("div", { class: "actions" }, h("span", { class: "grow" }), go)));
-  code.focus();
+  (code.value.length === 11 ? pw : code).focus();
 }
 
 function loginScreen() {
@@ -277,37 +281,103 @@ function keysForm(onLinked) {
   return { el: h("div", {}, ta, h("ul", { class: "checks row" }, cPub, cAuth), out, h("div", { class: "actions" }, h("span", { class: "grow" }), save)), focus: () => ta.focus() };
 }
 
+function serveCmd(port) { return "tailscale serve --bg --https=443 http://127.0.0.1:" + port; }
+
+// Checks the address devices use with the apps' own rules. The iPhone takes only https with a real DNS name
+// (no IP address, no single-word name). The Mac also takes plain http, but only to this machine (127.x, ::1)
+// or a Tailscale address (100.64–100.127), written as an IP address.
+// level: ok (Mac and iPhone), mac (Mac only), bad, empty.
+function checkAddress(raw, port) {
+  raw = raw.trim();
+  if (!raw) return { level: "empty" };
+  const httpsTip = " Use an https address: with Tailscale on this machine, run " + serveCmd(port) +
+    " and use https://<machine>.<tailnet>.ts.net.";
+  const bad = (msg) => ({ level: "bad", msg });
+  if (raw.length > 300 || !/^[\x21-\x7e]+$/.test(raw) || /[%\\]/.test(raw))
+    return bad("That doesn't look like an address. Type it like https://myserver.example.ts.net.");
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) raw = "https://" + raw;
+  let u;
+  try { u = new URL(raw); } catch (_) { return bad("That doesn't look like an address. Type it like https://myserver.example.ts.net."); }
+  const rest = raw.slice(raw.indexOf("//") + 2);
+  if (/^[^/]*:(\/|$)/.test(rest)) return bad("The port after the colon is missing. Leave out the colon, or add the port.");
+  if (/[@?#]/.test(rest) || u.pathname !== "/")
+    return bad("Type only the address, without a path or anything after it: like https://myserver.example.ts.net.");
+  const host = u.hostname;
+  const port_ = u.port ? ":" + u.port : "";
+  const v4 = /^\d+\.\d+\.\d+\.\d+$/.test(host) ? host.split(".").map(Number) : null;
+  const isIP = v4 || host.startsWith("[");
+  const loop = (v4 && v4[0] === 127) || host === "[::1]";
+  const ts = v4 && v4[0] === 100 && v4[1] >= 64 && v4[1] <= 127;
+  if (u.protocol === "https:") {
+    if (isIP) return bad("Use a name, not an IP address: the iPhone only connects to a name with an https certificate." + httpsTip);
+    const labels = host.split(".");
+    const okLabel = (l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(l);
+    if (labels.length < 2 || !labels.every(okLabel) || /^\d+$/.test(labels[labels.length - 1]))
+      return bad("Use the full name, like myserver.tailnet-name.ts.net: the iPhone won't connect to a single word or an unusual name.");
+    return { level: "ok", url: "https://" + host + port_, msg: "Works for the Mac and the iPhone." };
+  }
+  if (u.protocol === "http:") {
+    const url = "http://" + host + port_;
+    if (loop) return { level: "mac", url, msg: "Only a Mac app on this same machine can use this. The iPhone and other computers need https." + httpsTip };
+    if (ts) return { level: "mac", url, msg: "Works for the Mac over Tailscale. The iPhone needs https." + httpsTip };
+    return bad("Plain http only works for the Mac, and only to a Tailscale address (100.x.y.z) or this machine." + httpsTip);
+  }
+  return bad("The address must start with https://." + httpsTip);
+}
+
+// A sensible first value for the address: what is saved, or this page's name if it is a Tailscale name
+// (tailscale serve gives the same name https). Never a guess like the SSH tunnel's 127.0.0.1.
+function suggestedAddress(st) {
+  if (st.public_url) return st.public_url;
+  return /\.ts\.net$/i.test(location.hostname) ? "https://" + location.hostname.toLowerCase() : "";
+}
+
 // Reachability: a choice between situations, not between raw addresses.
 function reachForm(opts) {
   const st = S.sync.settings;
   const [curHost, curPort] = splitListen(st.listen);
   const choices = [];
-  for (const i of ifaces.filter((x) => x.kind === "tailscale"))
-    choices.push({ host: i.addr, badge: "ts", glyph: "T", title: "Tailscale", rec: true, ack: "implicit",
-      desc: "Your devices on the same tailnet reach " + i.addr + ". Tailscale encrypts the connection." });
-  choices.push({ host: "127.0.0.1", badge: "px", glyph: "⇄", title: "A proxy on this machine", ack: "none",
-    desc: "tailscale serve, Caddy or Cloudflare Tunnel adds HTTPS and forwards to this machine. Nothing else can reach it directly." });
-  for (const i of ifaces.filter((x) => x.kind === "lan"))
-    choices.push({ host: i.addr, badge: "lan", glyph: "⌂", title: "Local network · " + i.addr, ack: "ask",
-      desc: "Devices on this network (home Wi-Fi). Plain HTTP: only on a network you trust." });
-  for (const i of ifaces.filter((x) => x.kind === "public"))
-    choices.push({ host: i.addr, badge: "all", glyph: "!", title: "Public address · " + i.addr, ack: "ask",
-      desc: "Reachable from the internet over plain HTTP. Not recommended without HTTPS." });
-  choices.push({ host: "0.0.0.0", badge: "all", glyph: "✱", title: "Every network interface", ack: "ask",
-    desc: "For Docker (the port mapping decides who gets in) or when your firewall does the work." });
+  if (S.container) {
+    // Inside a container only the port mapping matters; 127.0.0.1 here would be the container's own.
+    choices.push({ host: "0.0.0.0", badge: "px", glyph: "⇄", title: "Docker port mapping", rec: true, ack: "ask",
+      desc: "The compose file publishes the sync port on 127.0.0.1:8485 of the host. tailscale serve (or another HTTPS proxy) on the host forwards to it." });
+    for (const i of ifaces.filter((x) => x.kind === "tailscale"))
+      choices.push({ host: i.addr, badge: "ts", glyph: "T", title: "Tailscale in this container · " + i.addr, ack: "implicit",
+        desc: "Only if Tailscale runs inside this container. Plain http: the Mac can use it, the iPhone can't." });
+  } else {
+    choices.push({ host: "127.0.0.1", badge: "px", glyph: "⇄", title: "HTTPS proxy on this machine", rec: true, ack: "none",
+      desc: "tailscale serve, Caddy or Cloudflare Tunnel adds HTTPS and forwards to this machine. Works for the Mac and the iPhone. Nothing else can reach it directly." });
+    for (const i of ifaces.filter((x) => x.kind === "tailscale"))
+      choices.push({ host: i.addr, badge: "ts", glyph: "T", title: "Tailscale, plain http · " + i.addr, ack: "implicit",
+        desc: "Macs on the same tailnet reach " + i.addr + " directly. The iPhone needs https, so it can't use this." });
+    for (const i of ifaces.filter((x) => x.kind === "lan"))
+      choices.push({ host: i.addr, badge: "lan", glyph: "⌂", title: "Local network · " + i.addr, ack: "ask",
+        desc: "Plain http on this network. The apps only use it with an HTTPS proxy in front." });
+    for (const i of ifaces.filter((x) => x.kind === "public"))
+      choices.push({ host: i.addr, badge: "all", glyph: "!", title: "Public address · " + i.addr, ack: "ask",
+        desc: "Reachable from the internet over plain HTTP. Not recommended without HTTPS." });
+    choices.push({ host: "0.0.0.0", badge: "all", glyph: "✱", title: "Every network interface", ack: "ask",
+      desc: "When your firewall decides who gets in. The apps still need an https address in front." });
+  }
   if (!choices.some((c) => c.host === curHost))
     choices.push({ host: curHost, badge: "lan", glyph: "•", title: "Saved address · " + curHost, ack: isLoop(curHost) ? "none" : "ask", desc: "The address set earlier." });
 
   let pick = choices.find((c) => c.host === curHost) || choices[0];
-  if (opts.preferTailscale && isLoop(curHost) && choices[0].rec) pick = choices[0];
   const ack = h("input", { type: "checkbox", id: "ack" });
   ack.checked = !!st.ack_plain_http;
   const ackRow = h("label", { class: "check", for: "ack" }, ack,
     h("span", {}, "I understand traffic to this address isn't encrypted by send n*des, and I trust this network (or there's HTTPS in front)."));
   const port = h("input", { id: "port", type: "number", min: "1", max: "65535", value: curPort });
-  const pubIn = h("input", { id: "pub", type: "text", spellcheck: "false", autocomplete: "off",
-    placeholder: "https://vault.example.com", value: st.public_url || "" });
+  const pubIn = h("input", { id: "pub", type: "text", spellcheck: "false", autocomplete: "off", inputmode: "url",
+    placeholder: "https://myserver.tailnet-name.ts.net", value: suggestedAddress(st), "aria-describedby": "pub-check" });
+  const verdict = h("div", { id: "pub-check", "aria-live": "polite" });
   const out = h("div", {});
+  // What devices will use: the typed address, or this server's own Tailscale address when that was picked.
+  function checked() {
+    const typed = pubIn.value.trim();
+    if (!typed && /^100\./.test(pick.host)) return checkAddress("http://" + pick.host + ":" + port.value, port.value);
+    return checkAddress(typed, port.value);
+  }
   const list = h("div", { class: "choices", role: "radiogroup", "aria-label": "Reachability" });
 
   function draw() {
@@ -322,8 +392,19 @@ function reachForm(opts) {
     }));
     update();
   }
-  function update() { save.disabled = pick.ack === "ask" && !ack.checked && !st.tls_cert; }
+  function update() {
+    const c = checked();
+    const kind = { ok: "ok", mac: "warn", bad: "bad" }[c.level] || "info";
+    fill(verdict, c.level === "empty"
+      ? banner(opts.requireAddress ? "info" : "warn", "Type the https address your devices will use. With Tailscale on this machine, run ",
+          h("code", {}, serveCmd(port.value)), " and use https://<machine>.<tailnet>.ts.net.")
+      : banner(kind, c.msg));
+    const addrBlocks = c.level === "bad" || (opts.requireAddress && c.level === "empty");
+    save.disabled = addrBlocks || (pick.ack === "ask" && !ack.checked && !st.tls_cert);
+  }
   ack.addEventListener("change", update);
+  pubIn.addEventListener("input", update);
+  port.addEventListener("input", update);
 
   const save = btn(opts.saveLabel || "Save", "primary", () => act(save, async () => {
     const host = pick.host.includes(":") ? "[" + pick.host + "]" : pick.host;
@@ -332,7 +413,7 @@ function reachForm(opts) {
       listen: host + ":" + port.value,
       ack_plain_http: pick.ack === "implicit" || (pick.ack === "ask" && ack.checked),
       tls_cert: now.tls_cert || "", tls_key: now.tls_key || "",
-      public_url: pubIn.value.trim(),
+      public_url: pubIn.value.trim() ? (checked().url || pubIn.value.trim()) : "",
     }));
     if (!S.sync.running && !S.sync.stopped) await api("POST", "/api/server/start").catch(() => {});
     await refresh();
@@ -341,8 +422,9 @@ function reachForm(opts) {
   }, out));
   draw();
   return h("div", {}, list,
-    h("label", { class: "field", for: "pub" }, h("span", { class: "field-label" }, "Address your devices use (optional)"), pubIn,
-      h("span", { class: "soft small" }, "Behind a proxy or tunnel? Put the name devices type, like https://vault.example.com. Leave empty to show this machine's address and port.")),
+    h("label", { class: "field", for: "pub" }, h("span", { class: "field-label" }, "Address your devices use"), pubIn,
+      h("span", { class: "soft small" }, "The https address of this inbox, as your devices type it. The iPhone only connects to https with a full name.")),
+    verdict,
     h("details", { class: "plain" }, h("summary", {}, "Port"),
       h("label", { class: "field", for: "port" }, h("span", { class: "field-label" }, "Sync port (not this page's port)"), port)),
     out, h("div", { class: "actions" }, opts.back || null, h("span", { class: "grow" }), save));
@@ -428,7 +510,7 @@ function setupFlow(start) {
       fill(box, stepper(0), h("section", { class: "sticker card" },
         h("div", { class: "hero-title" }, aster("happy", 92), h("h2", {}, "How will your devices reach it?"),
           h("p", { class: "soft" }, "Pick the situation that matches yours. You can change it later.")),
-        reachForm({ saveLabel: "Continue", preferTailscale: true, onSaved: () => { step = 1; draw(); } })));
+        reachForm({ saveLabel: "Continue", requireAddress: true, onSaved: () => { step = 1; draw(); } })));
       view = { redraw() {} };
       startPolling(5000);
     } else {
@@ -446,11 +528,14 @@ function setupFlow(start) {
           h("span", { class: "btns" }, btn("Copy", "small primary", () => copy(c.url, "Address")))),
         c.guessed ? banner("info", "This server listens on every interface, so the address uses the name you opened this page with. Use whatever name your devices reach this machine by.") : null,
         c.loopback ? banner("info", "This address only works on this machine. With a proxy (tailscale serve, Caddy, a tunnel), give your devices the proxy's https address instead.") : null,
-        h("p", { class: "soft" }, "Then open the pairing window here and approve the code the Mac shows."),
+        h("p", { class: "soft" }, "The Mac shows a code. When the same code appears here, press Approve."),
         live.el,
         h("div", { class: "actions" }, btn("Back", "quiet", () => { step = 0; draw(); }), h("span", { class: "grow" }), done)));
       view = { redraw() { live.redraw(); startPolling(S.pairing && S.pairing.open ? 2000 : 5000); } };
       startPolling(2000);
+      // Open the window for new devices right away, so the Mac's Connect isn't turned away.
+      if (!(S.pairing && S.pairing.open))
+        api("POST", "/api/pairing/open", { minutes: 10 }).then((p) => { S.pairing = p; live.redraw(); }).catch((e) => toast(e.message));
     }
   }
   draw();
