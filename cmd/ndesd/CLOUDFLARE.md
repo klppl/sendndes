@@ -32,7 +32,7 @@ With the Docker image (managed mode, the `docker-compose.yml` from the guide) yo
 - Point the tunnel at the sync port: `service: http://127.0.0.1:8485` if `cloudflared` runs on the host, or `service: http://ndesd:8485` if it runs as a container on the same Compose network.
 - On the setup page enter `https://inbox.example.com` as the address your devices use. The WAF rule in section 4 must cover `/v1/pair/` or pairing is blocked.
 - Either way the container sees the connection come from a Docker address, not loopback, so `NDESD_CLIENT_IP_HEADER` has no effect and all failed attempts share one bucket. That is acceptable for one owner; a valid token is never blocked by it.
-- Do not put the admin page (port 8080) on this hostname. If you expose it at all, use a separate hostname behind Cloudflare Access and set `NDESD_ADMIN_BEHIND_PROXY=1`.
+- The admin page is at `/admin` on the same port, so the tunnel reaches it too, but ndesd refuses it to public clients: Cloudflare reports their address, and only private and Tailscale clients get in. To use the admin page through the tunnel, first add a Cloudflare Access application for the path `inbox.example.com/admin`, then set `NDESD_ADMIN_BEHIND_PROXY=1`. Otherwise open it over Tailscale or an SSH tunnel.
 
 ## 3. Cloudflare limits that matter (checked against Cloudflare's documentation on 2026-10-22)
 
@@ -46,12 +46,12 @@ With the Docker image (managed mode, the `docker-compose.yml` from the guide) yo
   - If: hostname equals `inbox.example.com` and ((method equals `PUT` and URI path starts with `/inbox/`) or (method equals `GET` and URI path equals `/v1/ping`) or (URI path starts with `/v1/pair/`))
   - Then: Skip, the managed rules, Super Bot Fight Mode and Browser Integrity Check.
   `GET /inbox`, `GET /inbox/{id}` and `DELETE` stay under all your normal protections; they are for your Mac only.
-- **Cloudflare Access** in front of the whole hostname would block the phone unless you use an Access **service token** (two headers the app does not send). Not required and not supported by the app; leave Access off for this hostname, or put Access on a separate hostname for the admin page.
+- **Cloudflare Access** in front of the whole hostname would block the phone unless you use an Access **service token** (two headers the app does not send). Not required and not supported by the app; put Access on the `/admin` path only.
 - **Caching:** set a rule to bypass cache for the hostname. `ndesd` sends no cache headers on upload responses, and nothing here should ever be cached.
 - **Rate limiting at Cloudflare** is optional. If you add it, count by `CF-Connecting-IP` and leave generous room: a share of 20 files is 20 uploads.
 - **Do not turn on "Rocket Loader", "Auto Minify", HTML rewriting or "Email Obfuscation"** for this hostname; they rewrite responses. Response bodies here are tiny JSON.
 - **Do not rely on Cloudflare for authentication.** The bearer token is checked by `ndesd` in constant time, and failed attempts are limited per client address. A valid token is never blocked by that limiter.
-- **The admin web GUI (managed mode)** is a different listener (default `127.0.0.1:8080`, `--admin-behind-proxy`). Expose it, if at all, on a separate hostname behind Cloudflare Access; do not put it on the upload hostname.
+- **The admin web GUI (managed mode)** is at `/admin` on the sync port. Through the tunnel it answers only with `NDESD_ADMIN_BEHIND_PROXY=1`; set that only with an Access application on `<host>/admin`. With a separate admin port (`NDESD_ADMIN_LISTEN`) expose that, if at all, on its own hostname behind Access instead.
 
 ## 5. Day-to-day
 

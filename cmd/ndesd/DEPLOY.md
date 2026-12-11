@@ -19,13 +19,14 @@ In both modes devices seal each file themselves (`PUT /inbox/{id}`) and the serv
 ndesd --data /var/lib/ndesd
 ```
 
-- **Admin page** on `127.0.0.1:8080` (`--admin-listen`). It is for the owner only: it answers only loopback, private-network and Tailscale addresses (public sources get 403), and it needs a password. Reach it from another machine with an SSH tunnel (`ssh -L 8080:127.0.0.1:8080 server`) or over Tailscale (`--admin-listen <tailscale-ip>:8080`). `--admin-allow-public` lifts the address check (not recommended).
-- **Sync port** `127.0.0.1:8485` on first run (`--sync-listen`). After setup, address, port, limits and HTTPS are set on the admin page.
+- **One port**, `127.0.0.1:8485` (`--sync-listen`). Devices connect to it; the **admin page** is at `/admin` on the same address (`http://127.0.0.1:8485/admin`). Opening and closing the inbox on the admin page does not close the port: while the inbox is closed devices get 503. The port speaks plain HTTP; devices need an HTTPS proxy in front (`tailscale serve`, Caddy, a tunnel).
+- **Who reaches `/admin`:** it is for the owner only and needs a password. The connection must come from this machine, a private network or Tailscale (public sources get 403). If the request came through a proxy (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `Cf-Connecting-Ip` or `X-Forwarded-Host` present), the client the proxy reports (the last `X-Forwarded-For` entry and every other such header) must be private or Tailscale too. So `tailscale serve` works with no setting (`https://<machine>.<tailnet>.ts.net/admin`), while a public client through Cloudflare or another public proxy is refused. From another machine without Tailscale use an SSH tunnel: `ssh -L 8485:127.0.0.1:8485 server`, then open `http://127.0.0.1:8485/admin`. `--admin-allow-public` lifts the address check (not recommended).
 - **First run:** the log prints a one-time setup code (also saved as `<data>/setup-code`). Enter it with a new password to claim the page. The setup then asks for the address devices use and opens the pairing window.
 - **Connecting devices:** under **Devices**, **Add a device** opens a 10 minute window. The Mac app (Settings > Server > Connect) shows a six-digit code, the page shows the same code, you press **Approve**. A phone pairs from the Mac app (Settings > Devices > Show QR code) and is approved in the same way. Nothing can connect while the window is closed.
 - **Removing a device:** Devices > Remove on the page, or Settings > Devices in the Mac app. It stops working at once.
 - **Start over:** Settings > Start over removes what you tick (devices, settings, pasted keys, waiting files) and runs the setup again. The admin password stays.
-- **Behind Cloudflare Tunnel / Zero Trust:** run `cloudflared` on the same host pointing at `http://127.0.0.1:8080`, start ndesd with `--admin-behind-proxy` (or `NDESD_ADMIN_BEHIND_PROXY=1`), and protect the hostname with a Cloudflare Access policy. ndesd then accepts proxy headers, uses `Cf-Connecting-Ip` for its rate limit and marks the cookie Secure. Access plus the admin password are your two locks, so do not skip the Access policy. Do **not** route the sync port through the same hostname. See [CLOUDFLARE.md](CLOUDFLARE.md).
+- **`/admin` through a public tunnel or proxy (Cloudflare):** refused unless you set `NDESD_ADMIN_BEHIND_PROXY=1` (`--admin-behind-proxy`), which lets in any client the proxy forwards. Only do that with an access policy on `<host>/admin` first (a Cloudflare Access application for that path): Access plus the admin password are then your two locks. The proxy must still connect from this machine or a private network. See [CLOUDFLARE.md](CLOUDFLARE.md).
+- **Separate admin port (advanced):** `NDESD_ADMIN_LISTEN` (`--admin-listen`), for example `0.0.0.0:8080` in a container, serves the admin page only there, at `/`, as older versions did; `/admin` on the sync port is then not found. In this layout the sync address, port and HTTPS certificate are set on the admin page (`--sync-listen` is the first-run default) and the inbox's port really closes when you close the inbox. The separate admin port refuses every request with proxy headers unless `NDESD_ADMIN_BEHIND_PROXY=1`, so it can sit behind its own hostname with Cloudflare Access in front (do not route the sync port through that hostname).
 
 Everything lives in `--data`:
 
@@ -42,9 +43,9 @@ Environment variables (mainly for containers):
 | Variable | Same as | Notes |
 |---|---|---|
 | `NDESD_DATA` | `--data` | Default `./ndesd-data`. The image sets `/data`. |
-| `NDESD_ADMIN_LISTEN` | `--admin-listen` | Default `127.0.0.1:8080`. The image sets `0.0.0.0:8080` inside the container; publish it on `127.0.0.1` only. |
-| `NDESD_SYNC_LISTEN` | `--sync-listen` | First-run default for the sync port, `127.0.0.1:8485`. The image sets `0.0.0.0:8485`. |
-| `NDESD_ADMIN_BEHIND_PROXY` | `--admin-behind-proxy` | `1` turns it on. |
+| `NDESD_SYNC_LISTEN` | `--sync-listen` | The server's address, `127.0.0.1:8485`; the admin page is at `/admin` on it. The image sets `0.0.0.0:8485`; publish it on `127.0.0.1` only. |
+| `NDESD_ADMIN_BEHIND_PROXY` | `--admin-behind-proxy` | `1` lets public clients reach the admin page through a proxy on this machine or network. Protect `/admin` with an access policy first. |
+| `NDESD_ADMIN_LISTEN` | `--admin-listen` | Advanced: a separate admin port (for example `0.0.0.0:8080`, then publish `127.0.0.1:8080:8080`). Unset by default. |
 | `NDESD_CLIENT_IP_HEADER` | `--client-ip-header` (classic) | Header naming the client behind a proxy, for example `CF-Connecting-IP`. Honoured only when the TCP peer is loopback, so it does nothing through Docker port mapping or from another container. |
 | `NDESD_RUN_AS` | none | `uid:gid`. When ndesd starts as root it makes the data folder belong to that user, then switches to it before serving. The image sets `65532:65532`. |
 

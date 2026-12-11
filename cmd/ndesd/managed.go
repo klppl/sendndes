@@ -67,6 +67,14 @@ func defaultSyncSettings(listen string) syncSettings {
 }
 
 func (s syncSettings) validate() error {
+	if err := s.validateListen(); err != nil {
+		return err
+	}
+	return s.validateLimits()
+}
+
+// validateListen checks the address, port and HTTPS settings of a sync server with its own listener.
+func (s syncSettings) validateListen() error {
 	host, port, err := net.SplitHostPort(s.Listen)
 	if err != nil {
 		return errors.New("listen address must look like host:port, for example 127.0.0.1:8485")
@@ -84,6 +92,11 @@ func (s syncSettings) validate() error {
 	if s.TLSCert == "" && !isLoopbackListen(s.Listen) && !s.AckPlainHTTP {
 		return errors.New("plain HTTP on a non-loopback address needs the confirmation box ticked (or a TLS certificate)")
 	}
+	return nil
+}
+
+// validateLimits checks what the owner sets in either mode: the address devices use and the limits.
+func (s syncSettings) validateLimits() error {
 	if s.PublicURL != "" {
 		u, err := url.Parse(s.PublicURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
@@ -133,10 +146,99 @@ type manager struct {
 	tokens  *tokenStore // <data>/tokens: hashes of every device that was approved
 	pair    *pairing
 	handler atomic.Pointer[inboxServer]
+	gate    inboxGate // what the sync port's requests reach; empty while the inbox is closed
+
+	// sharedAddr is set when the inbox shares one permanent listener with the web GUI (the default). Opening
+	// and closing the inbox then only swaps the handler; the saved listen address and TLS files are unused.
+	// Empty: the inbox gets a listener of its own, opened and closed from the GUI (with a separate admin port).
+	sharedAddr string
+}
+
+// inboxGate hands the running inbox handler to requests and lets the manager wait for those in flight
+// before it wipes a handler it took away.
+type inboxGate struct {
+	mu      sync.Mutex
+	h       *inboxServer
+	n       int
+	drained chan struct{}
+}
+
+func (g *inboxGate) acquire() *inboxServer {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.h != nil {
+		g.n++
+	}
+	return g.h
+}
+
+func (g *inboxGate) release() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.n--
+	if g.n == 0 && g.drained != nil {
+		close(g.drained)
+		g.drained = nil
+	}
+}
+
+func (g *inboxGate) set(h *inboxServer) {
+	g.mu.Lock()
+	g.h = h
+	g.mu.Unlock()
+}
+
+// take removes the handler; new requests no longer reach it. The returned wait blocks until the requests
+// already in it are done, or until the timeout.
+func (g *inboxGate) take() (wait func(time.Duration)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.h = nil
+	if g.n == 0 {
+		return func(time.Duration) {}
+	}
+	if g.drained == nil {
+		g.drained = make(chan struct{})
+	}
+	ch := g.drained
+	return func(d time.Duration) {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-ch:
+		case <-t.C:
+		}
+	}
+}
+
+// useSharedListener puts the inbox on the web GUI's listener at addr. Call it before the inbox is opened.
+func (m *manager) useSharedListener(addr string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sharedAddr = addr
+	if s := m.state.Sync; s.Listen != addr && s.Listen != m.defaultListen {
+		fmt.Fprintf(m.stderr, "ndesd: the saved sync address %s is not used: devices and the web GUI share %s (set NDESD_ADMIN_LISTEN for a separate admin port)\n", s.Listen, addr)
+	}
+	if m.state.Sync.TLSCert != "" {
+		fmt.Fprintln(m.stderr, "ndesd: the saved HTTPS certificate is not used on the shared port; put an HTTPS proxy (tailscale serve, Caddy) in front")
+	}
+}
+
+// prepareSettings returns what setSettings stores for s, or why it can't. On a shared port the address,
+// port and HTTPS fields keep their saved values: the listener is not the GUI's to change.
+func (m *manager) prepareSettings(s syncSettings) (syncSettings, error) {
+	m.mu.Lock()
+	shared, cur := m.sharedAddr != "", m.state.Sync
+	m.mu.Unlock()
+	if !shared {
+		return s, s.validate()
+	}
+	s.Listen, s.TLSCert, s.TLSKey, s.AckPlainHTTP = cur.Listen, cur.TLSCert, cur.TLSKey, cur.AckPlainHTTP
+	return s, s.validateLimits()
 }
 
 type runningSync struct {
-	srv     *http.Server
+	srv     *http.Server // nil on a shared listener
 	handler *inboxServer
 	cancel  context.CancelFunc
 	done    chan struct{}
@@ -361,7 +463,8 @@ func (m *manager) keyFingerprint() string {
 }
 
 func (m *manager) setSettings(s syncSettings) error {
-	if err := s.validate(); err != nil {
+	s, err := m.prepareSettings(s)
+	if err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -428,21 +531,29 @@ func (m *manager) startLocked() error {
 		return fail(err)
 	}
 	s := m.state.Sync
-	if err := s.validate(); err != nil {
+	shared := m.sharedAddr != ""
+	check := s.validate
+	if shared {
+		check = s.validateLimits
+	}
+	if err := check(); err != nil {
 		cfg.Wipe()
 		return fail(err)
 	}
-	useTLS := s.TLSCert != ""
+	useTLS := s.TLSCert != "" && !shared
 	if useTLS {
 		if _, err := readProtectedFile(s.TLSKey); err != nil {
 			cfg.Wipe()
 			return fail(fmt.Errorf("TLS key: %w", err))
 		}
 	}
-	ln, err := net.Listen("tcp", s.Listen)
-	if err != nil {
-		cfg.Wipe()
-		return fail(fmt.Errorf("cannot listen on %s: %w", s.Listen, err))
+	var ln net.Listener
+	if !shared {
+		ln, err = net.Listen("tcp", s.Listen)
+		if err != nil {
+			cfg.Wipe()
+			return fail(fmt.Errorf("cannot listen on %s: %w", s.Listen, err))
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h := newInboxServer(ctx, m.dir, m.reg, cfg, serverOpts{
@@ -469,11 +580,21 @@ func (m *manager) startLocked() error {
 	if terr := m.tokens.loadApply(); terr != nil {
 		m.handler.Store(nil)
 		cancel()
-		_ = ln.Close()
+		if ln != nil {
+			_ = ln.Close()
+		}
 		h.Wipe()
 		return fail(fmt.Errorf("tokens file: %w", terr))
 	}
-	srv := newHTTPServer(h)
+	m.gate.set(h)
+	if shared {
+		m.run = &runningSync{handler: h, cancel: cancel, addr: m.sharedAddr}
+		fmt.Fprintf(m.stderr, "ndesd: inbox open on %s\n", m.sharedAddr)
+		m.markOpenedLocked()
+		return nil
+	}
+	// A listener of its own: the web GUI is elsewhere, so /admin here is not found.
+	srv := newHTTPServer(&frontHandler{m: m})
 	r := &runningSync{srv: srv, handler: h, cancel: cancel, done: make(chan struct{}), addr: ln.Addr().String(), tls: useTLS}
 	m.run = r
 	go func() {
@@ -494,13 +615,17 @@ func (m *manager) startLocked() error {
 		}
 	}()
 	fmt.Fprintf(m.stderr, "ndesd: sync server listening on %s\n", r.addr)
+	m.markOpenedLocked()
+	return nil
+}
+
+func (m *manager) markOpenedLocked() {
 	if !m.state.Opened {
 		m.state.Opened = true
 		if err := m.saveStateLocked(); err != nil {
 			fmt.Fprintf(m.stderr, "ndesd: could not save admin state: %v\n", err)
 		}
 	}
-	return nil
 }
 
 // startsAtBoot says whether ndesd opens the inbox by itself when it starts: unless the owner closed it, once
@@ -544,18 +669,24 @@ func (m *manager) reloadTokens() error {
 
 func (m *manager) stopLocked() {
 	m.handler.Store(nil)
+	wait := m.gate.take()
 	r := m.run
 	if r == nil {
 		return
 	}
 	m.run = nil
-	r.cancel()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := r.srv.Shutdown(ctx); err != nil {
-		_ = r.srv.Close()
+	r.cancel() // aborts uploads in progress
+	if r.srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := r.srv.Shutdown(ctx); err != nil {
+			_ = r.srv.Close()
+		}
+		<-r.done
+	} else {
+		fmt.Fprintf(m.stderr, "ndesd: inbox closed\n")
 	}
-	<-r.done
+	wait(10 * time.Second)
 	r.handler.Wipe()
 }
 
@@ -630,6 +761,9 @@ type syncStatus struct {
 	Fingerprint string       `json:"fingerprint,omitempty"`
 	SetupDone   bool         `json:"setup_done"`
 	Settings    syncSettings `json:"settings"`
+	// OnePort: devices and the web GUI share one port (the GUI under /admin). Settings.Listen is then that
+	// port's address and the listen and HTTPS settings can't be changed in the GUI.
+	OnePort bool `json:"one_port"`
 }
 
 func (m *manager) status() syncStatus {
@@ -641,6 +775,10 @@ func (m *manager) status() syncStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st := syncStatus{Linked: linked, Stopped: m.state.Stopped, Error: m.lastErr, Fingerprint: fp, SetupDone: m.state.SetupDone, Settings: m.state.Sync}
+	if m.sharedAddr != "" {
+		st.OnePort = true
+		st.Settings.Listen, st.Settings.TLSCert, st.Settings.TLSKey, st.Settings.AckPlainHTTP = m.sharedAddr, "", "", true
+	}
 	if m.run != nil {
 		st.Running, st.Addr, st.TLS = true, m.run.addr, m.run.tls
 	}

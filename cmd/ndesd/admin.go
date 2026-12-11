@@ -56,9 +56,13 @@ type adminServer struct {
 	m           *manager
 	allowPublic bool
 	behindProxy bool // trust a reverse proxy / tunnel on this host or private network
-	loginRL     *ipRateLimiter
-	setupRL     *ipRateLimiter
-	static      http.Handler
+	// onePort: the GUI shares the sync port under /admin (see allowed). False: a dedicated admin listener
+	// with the older, stricter rule (no proxy headers at all unless behindProxy).
+	onePort    bool
+	cookiePath string
+	loginRL    *ipRateLimiter
+	setupRL    *ipRateLimiter
+	static     http.Handler
 
 	mu       sync.Mutex
 	sessions map[string]time.Time
@@ -73,11 +77,98 @@ func newAdminServer(m *manager, allowPublic bool) *adminServer {
 		setupRL:     newIPRateLimiter(5, 10*time.Second),
 		static:      http.FileServerFS(sub),
 		sessions:    map[string]time.Time{},
+		cookiePath:  "/",
 	}
 }
 
+// proxyHeaders announce a request that came through a reverse proxy or tunnel.
+var proxyHeaders = []string{"X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP", "Forwarded", "Cf-Connecting-Ip"}
+
+func proxied(r *http.Request) bool {
+	for _, h := range proxyHeaders {
+		if len(r.Header.Values(h)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// forwardedClients are the client addresses the nearest proxy reports: the last X-Forwarded-For entry
+// (the one the proxy in front of us appended), X-Real-IP, Cf-Connecting-Ip and the last Forwarded for=.
+// ok is false if a header is there but does not hold a single IP address.
+func forwardedClients(r *http.Request) (ips []netip.Addr, ok bool) {
+	last := func(vals []string, sep string) (string, bool) {
+		if len(vals) == 0 {
+			return "", false
+		}
+		parts := strings.Split(vals[len(vals)-1], sep)
+		return strings.TrimSpace(parts[len(parts)-1]), true
+	}
+	add := func(v string) bool {
+		v = strings.Trim(v, `"`)
+		if strings.HasPrefix(v, "[") {
+			if i := strings.Index(v, "]"); i > 0 {
+				v = v[1:i]
+			}
+		} else if ap, err := netip.ParseAddrPort(v); err == nil {
+			v = ap.Addr().String()
+		}
+		ip, err := netip.ParseAddr(v)
+		if err != nil {
+			return false
+		}
+		ips = append(ips, ip.Unmap())
+		return true
+	}
+	ok = true
+	if v, has := last(r.Header.Values("X-Forwarded-For"), ","); has {
+		ok = add(v) && ok
+	}
+	for _, h := range []string{"X-Real-IP", "Cf-Connecting-Ip"} {
+		if vals := r.Header.Values(h); len(vals) > 0 {
+			ok = len(vals) == 1 && add(strings.TrimSpace(vals[0])) && ok
+		}
+	}
+	if v, has := last(r.Header.Values("Forwarded"), ","); has {
+		found := false
+		for _, kv := range strings.Split(v, ";") {
+			k, val, _ := strings.Cut(strings.TrimSpace(kv), "=")
+			if strings.EqualFold(k, "for") {
+				found = true
+				ok = add(val) && ok
+			}
+		}
+		ok = found && ok
+	}
+	return ips, ok && len(ips) > 0
+}
+
+// allowed decides who may use the GUI. The TCP peer must be this machine, a private network or Tailscale.
+// On the shared port a request through a proxy on such a peer (tailscale serve, Caddy, a tunnel) is let in
+// only if every client address the proxy reports is private or Tailscale too; behindProxy (the owner's
+// opt-in, with an access policy in front) also lets in public clients that come through the proxy.
+// A dedicated admin listener keeps the stricter rule: no proxy headers at all unless behindProxy.
 func (a *adminServer) allowed(r *http.Request) bool {
 	if a.allowPublic {
+		return true
+	}
+	if a.onePort {
+		ap, err := netip.ParseAddrPort(r.RemoteAddr)
+		if err != nil || !privateAddr(ap.Addr()) {
+			return false
+		}
+		if !proxied(r) || a.behindProxy {
+			return true
+		}
+		ips, ok := forwardedClients(r)
+		if !ok {
+			return false
+		}
+		for _, ip := range ips {
+			if !privateAddr(ip) {
+				return false
+			}
+		}
 		return true
 	}
 	// A reverse proxy in front of the admin GUI would make every request look
@@ -99,6 +190,14 @@ func (a *adminServer) allowed(r *http.Request) bool {
 // clientKey identifies the caller for rate limiting. Behind a trusted proxy
 // every connection comes from the proxy, so use the address it reports.
 func (a *adminServer) clientKey(r *http.Request) string {
+	if a.onePort {
+		if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil && privateAddr(ap.Addr()) && proxied(r) {
+			if ips, _ := forwardedClients(r); len(ips) > 0 {
+				return ips[0].String()
+			}
+		}
+		return clientIP(r.RemoteAddr)
+	}
 	if a.behindProxy {
 		if v := strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip")); v != "" && len(v) < 64 {
 			return v
@@ -115,7 +214,12 @@ func (a *adminServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "no-store")
 	if !a.allowed(r) {
-		httpError(w, http.StatusForbidden, "this page is only reachable from the server itself, your local network or Tailscale")
+		msg := "this page is only reachable from the server itself, your local network or Tailscale"
+		if a.onePort {
+			msg += ": open it on the server, over your LAN or tailnet, or through an SSH tunnel. " +
+				"Behind a public proxy or tunnel, set NDESD_ADMIN_BEHIND_PROXY=1 and protect /admin with an access policy (for example Cloudflare Access)"
+		}
+		httpError(w, http.StatusForbidden, msg)
 		return
 	}
 	if !strings.HasPrefix(r.URL.Path, "/api/") {
@@ -309,8 +413,8 @@ func (a *adminServer) startSession(w http.ResponseWriter, r *http.Request) error
 	a.sessions[tok] = now.Add(sessionTTL)
 	a.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookie, Value: tok, Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || (a.behindProxy && r.Header.Get("X-Forwarded-Proto") == "https"),
+		Name: sessionCookie, Value: tok, Path: a.cookiePath, HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil || ((a.behindProxy || (a.onePort && proxied(r))) && r.Header.Get("X-Forwarded-Proto") == "https"),
 		MaxAge: int(sessionTTL.Seconds()),
 	})
 	return nil
@@ -396,7 +500,7 @@ func (a *adminServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 		delete(a.sessions, c.Value)
 		a.mu.Unlock()
 	}
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: a.cookiePath, MaxAge: -1, HttpOnly: true})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -444,11 +548,12 @@ func (a *adminServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &s) {
 		return
 	}
-	if err := s.validate(); err != nil {
+	s, err := a.m.prepareSettings(s)
+	if err != nil {
 		apiErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if s.TLSCert != "" {
+	if s.TLSCert != "" && !a.onePort {
 		if _, err := tls.LoadX509KeyPair(s.TLSCert, s.TLSKey); err != nil {
 			apiErr(w, http.StatusBadRequest, "TLS certificate or key could not be loaded: "+err.Error())
 			return
