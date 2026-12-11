@@ -37,6 +37,8 @@ const (
 	defaultMaxConcurrentReqs = 32
 	defaultMaxInboxFiles     = 10000
 	defaultSlotWaitTimeout   = 5 * time.Second
+	defaultWaitTimeout       = 50 * time.Second // GET /v1/inbox/wait answers after this at the latest
+	defaultMaxWaiters        = 8                // concurrent GET /v1/inbox/wait requests; more get 429
 	defaultMaxInboxBytes     = int64(2) << 30   // 2 GiB of stored inbox files
 	defaultMinFreeBytes      = int64(256) << 20 // free space left alone on the file system
 	defaultMinUploadRate     = int64(64) << 10  // bytes per second, for the overall upload deadline
@@ -58,6 +60,8 @@ type serverOpts struct {
 	minFreeBytes      int64         // 0 = no margin
 	minUploadRate     int64         // bytes/s: deadline = uploadBase + length/rate (L3)
 	uploadBase        time.Duration // fixed part of that deadline (default uploadBaseTimeout)
+	waitTimeout       time.Duration // longest GET /v1/inbox/wait hold (default defaultWaitTimeout)
+	maxWaiters        int           // concurrent GET /v1/inbox/wait requests (default defaultMaxWaiters)
 
 	maxSealedBytes      int64  // largest PUT /inbox/{id} body (default defaultMaxSealedBytes)
 	enableServerSealing bool   // PUT /inbox with X-Ndes-* headers; needs inbox_pub and k_auth (off by default)
@@ -101,6 +105,12 @@ type inboxServer struct {
 	baseCtx  context.Context
 	slotMu   sync.Mutex
 	slots    map[string]int // uploads in progress per token label
+
+	// GET /v1/inbox/wait: arrived is closed (and replaced) each time an upload completes; waitSem caps the
+	// waiters, which do not hold a reqSem slot while they wait.
+	arriveMu sync.Mutex
+	arrived  chan struct{}
+	waitSem  chan struct{}
 
 	pair       *pairing // nil: device pairing is not offered
 	pairReqRL  *ipRateLimiter
@@ -153,6 +163,15 @@ func newInboxServer(baseCtx context.Context, dir *dirHandle, reg *tempRegistry, 
 	if opts.uploadBase <= 0 {
 		opts.uploadBase = uploadBaseTimeout
 	}
+	if opts.waitTimeout <= 0 {
+		opts.waitTimeout = defaultWaitTimeout
+	}
+	if opts.maxWaiters <= 0 {
+		opts.maxWaiters = defaultMaxWaiters
+	}
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	s := &inboxServer{
 		bytes:   byteQuota{max: opts.maxInboxBytes, minFree: opts.minFreeBytes},
 		dir:     dir,
@@ -160,6 +179,8 @@ func newInboxServer(baseCtx context.Context, dir *dirHandle, reg *tempRegistry, 
 		opts:    opts,
 		putSem:  make(chan struct{}, opts.maxConcurrentPUTs),
 		reqSem:  make(chan struct{}, opts.maxConcurrentReqs),
+		waitSem: make(chan struct{}, opts.maxWaiters),
+		arrived: make(chan struct{}),
 		authRL:  newIPRateLimiter(authRateBurst, authRateRefillInterval),
 		baseCtx: baseCtx,
 	}
@@ -186,15 +207,19 @@ func (s *inboxServer) Wipe() {
 }
 
 func (s *inboxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Global concurrency limit.
+	// Global concurrency limit. A long poll gives its slot back while it waits (releaseSlot).
 	select {
 	case s.reqSem <- struct{}{}:
-		defer func() { <-s.reqSem }()
+		var once sync.Once
+		releaseSlot := func() { once.Do(func() { <-s.reqSem }) }
+		defer releaseSlot()
+		s.serve(w, r, releaseSlot)
 	default:
 		httpError(w, http.StatusTooManyRequests, "too many concurrent requests")
-		return
 	}
+}
 
+func (s *inboxServer) serve(w http.ResponseWriter, r *http.Request, releaseSlot func()) {
 	// Nothing here may be cached by a proxy (an authenticated GET must never be served to someone else).
 	w.Header().Set("Cache-Control", "no-store")
 	key := s.clientKey(r)
@@ -237,6 +262,17 @@ func (s *inboxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	case path == "/v1/inbox/wait":
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			httpError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		if !role.canPull() {
+			forbidden(w)
+			return
+		}
+		s.handleWaitInbox(w, r, releaseSlot)
 	case path == "/inbox":
 		switch r.Method {
 		case http.MethodPut:
@@ -581,6 +617,7 @@ func (s *inboxServer) handlePutInbox(w http.ResponseWriter, r *http.Request) {
 		httpError(w, status, msg)
 		return
 	}
+	s.notifyArrival()
 
 	_ = rc.SetWriteDeadline(time.Now().Add(s.opts.writeTimeout))
 	w.Header().Set("Content-Type", "application/json")
@@ -735,6 +772,7 @@ func (s *inboxServer) handlePutClientSealedInbox(w http.ResponseWriter, r *http.
 		httpError(w, status, msg)
 		return
 	}
+	s.notifyArrival()
 
 	_ = rc.SetWriteDeadline(time.Now().Add(s.opts.writeTimeout))
 	w.Header().Set("Content-Type", "application/json")
@@ -776,6 +814,56 @@ func compareStreams(existing io.Reader, existingSize int64, incoming io.Reader) 
 		return false, nil
 	}
 	return true, nil
+}
+
+// notifyArrival wakes every GET /v1/inbox/wait waiting now (a new file is complete in the inbox).
+func (s *inboxServer) notifyArrival() {
+	s.arriveMu.Lock()
+	close(s.arrived)
+	s.arrived = make(chan struct{})
+	s.arriveMu.Unlock()
+}
+
+func (s *inboxServer) arrivalChan() <-chan struct{} {
+	s.arriveMu.Lock()
+	defer s.arriveMu.Unlock()
+	return s.arrived
+}
+
+// handleWaitInbox is a long poll for the Mac app: it answers like GET /inbox as soon as an upload completes
+// after the request came in (X-Ndes-Arrived: 1), or after opts.waitTimeout (X-Ndes-Arrived: 0). An upload
+// that completed just before the request is not waited for: the client compares the listed ids with what it
+// saw before. At most opts.maxWaiters wait at once; one more gets 429. Waiters give back their reqSem slot,
+// so they never crowd out other requests. Closing the inbox (baseCtx) answers them at once with 503.
+func (s *inboxServer) handleWaitInbox(w http.ResponseWriter, r *http.Request, releaseSlot func()) {
+	ch := s.arrivalChan() // before anything else: an upload completing from here on wakes this request
+	select {
+	case s.waitSem <- struct{}{}:
+		defer func() { <-s.waitSem }()
+	default:
+		httpError(w, http.StatusTooManyRequests, "too many waiting requests")
+		return
+	}
+	releaseSlot()
+	// The server sets no WriteTimeout; clear any deadline so nothing cuts the held response, and set one
+	// again before writing.
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+	timer := time.NewTimer(s.opts.waitTimeout)
+	defer timer.Stop()
+	arrived := "0"
+	select {
+	case <-ch:
+		arrived = "1"
+	case <-timer.C:
+	case <-r.Context().Done():
+		return
+	case <-s.baseCtx.Done():
+		httpError(w, http.StatusServiceUnavailable, "the inbox is closed")
+		return
+	}
+	w.Header().Set("X-Ndes-Arrived", arrived)
+	s.handleListInbox(w, r)
 }
 
 func (s *inboxServer) handleListInbox(w http.ResponseWriter, r *http.Request) {
