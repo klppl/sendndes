@@ -58,7 +58,7 @@ An optional **inbox server** lets your other devices send files into the vault. 
    docker compose logs ndesd     # setup code and a link to the setup page
    ```
 
-   Open the link from the log (on a remote machine, run `ssh -L 8080:127.0.0.1:8080 <host>` first), choose a password and enter `https://<host>.<tailnet>.ts.net` as the address your devices use. Then in the Mac app: *Settings → Server*, paste that address, *Connect*, check that the six-digit code matches, and press *Approve* on the setup page.
+   Open the link from the log, or `https://<host>.<tailnet>.ts.net/admin` from any device on your tailnet (the admin page shares the server's one port), choose a password and enter `https://<host>.<tailnet>.ts.net` as the address your devices use. Then in the Mac app: *Settings → Server*, paste that address, *Connect*, check that the six-digit code matches, and press *Approve* on the setup page.
 4. **Add your iPhone (optional).** It is not on the App Store yet; build it with `scripts/build-ios.sh install` (Xcode and a paid Apple developer account). Then *Settings → Devices → Show QR code* on the Mac, scan it with the phone and approve. The phone must be on Tailscale too.
 
 The [guide](https://klppl.github.io/sendndes/guide/) covers each step with screenshots, troubleshooting, and other ways to run the server (Cloudflare Tunnel, a reverse proxy, the plain Linux binary).
