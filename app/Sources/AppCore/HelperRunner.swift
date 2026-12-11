@@ -31,6 +31,12 @@ private final class Running: @unchecked Sendable {
     }
 }
 
+/// Where the helper's stdout goes.
+private enum Output: @unchecked Sendable {
+    case lines(@Sendable (Data) -> Bool)
+    case raw(SecureBuffer)
+}
+
 /// Runs the bundled `ndes`, one invocation at a time.
 public actor HelperRunner {
     public static let maxLine = 1 << 20
@@ -84,6 +90,19 @@ public actor HelperRunner {
     public func run(args: [String],
                     passphrase: @escaping @Sendable () -> String?,
                     onLine: @escaping @Sendable (Data) -> Bool) async throws -> HelperOutcome {
+        try await spawn(args: args, passphrase: passphrase, output: .lines(onLine))
+    }
+
+    /// Runs the helper and keeps its whole stdout in `into` (raw bytes, no line rules, no `maxTotal`).
+    /// Output past the buffer's limit stops the helper (`outputViolation`). The read buffer is zeroed after use.
+    /// The caller decides from the outcome whether the bytes count; on failure it must wipe the buffer.
+    public func capture(args: [String],
+                        passphrase: @escaping @Sendable () -> String?,
+                        into: SecureBuffer) async throws -> HelperOutcome {
+        try await spawn(args: args, passphrase: passphrase, output: .raw(into))
+    }
+
+    private func spawn(args: [String], passphrase: @escaping @Sendable () -> String?, output: Output) async throws -> HelperOutcome {
         try await acquire()
         defer { release() }
         guard let pass = passphrase() else { throw HelperError.locked }
@@ -93,7 +112,7 @@ public actor HelperRunner {
         let running = self.running
         return try await withCheckedThrowingContinuation { (c: CheckedContinuation<HelperOutcome, Error>) in
             DispatchQueue.global().async {
-                do { c.resume(returning: try HelperRunner.spawnAndCollect(path: path, args: args, passphrase: pass, running: running, afterSpawn: hook, onLine: onLine)) }
+                do { c.resume(returning: try HelperRunner.spawnAndCollect(path: path, args: args, passphrase: pass, running: running, afterSpawn: hook, output: output)) }
                 catch { c.resume(throwing: error) }
             }
         }
@@ -141,7 +160,7 @@ public actor HelperRunner {
 
     private static func spawnAndCollect(path: String, args: [String], passphrase: String, running: Running,
                                         afterSpawn: (@Sendable (pid_t) -> Void)?,
-                                        onLine: @escaping @Sendable (Data) -> Bool) throws -> HelperOutcome {
+                                        output: Output) throws -> HelperOutcome {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
@@ -214,17 +233,24 @@ public actor HelperRunner {
                 if n < 0 { if errno == EINTR { continue }; break }
                 if n == 0 { break }
                 if stopped { continue } // drain
-                total += n
-                if total > maxTotal { stop(); continue }
-                pending.append(contentsOf: buf[0..<n])
-                while let nl = pending.firstIndex(of: 0x0A) {
-                    let line = pending[pending.startIndex..<nl]
-                    pending = Data(pending[(nl + 1)...])
-                    if line.count > maxLine || line.contains(0) { stop(); break }
-                    if !onLine(Data(line)) { stop(); break }
+                switch output {
+                case .raw(let sink):
+                    let ok = buf.withUnsafeBytes { sink.append(UnsafeRawBufferPointer(rebasing: $0[0..<n])) }
+                    if !ok { stop() }
+                case .lines(let onLine):
+                    total += n
+                    if total > maxTotal { stop(); continue }
+                    pending.append(contentsOf: buf[0..<n])
+                    while let nl = pending.firstIndex(of: 0x0A) {
+                        let line = pending[pending.startIndex..<nl]
+                        pending = Data(pending[(nl + 1)...])
+                        if line.count > maxLine || line.contains(0) { stop(); break }
+                        if !onLine(Data(line)) { stop(); break }
+                    }
+                    if !stopped && pending.count > maxLine { stop() }
                 }
-                if !stopped && pending.count > maxLine { stop() }
             }
+            if case .raw = output { buf.withUnsafeMutableBytes { _ = memset_s($0.baseAddress!, $0.count, 0, $0.count) } }
             group.leave()
         }
 

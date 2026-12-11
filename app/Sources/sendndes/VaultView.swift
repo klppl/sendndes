@@ -1,6 +1,5 @@
 import AppCore
 import AppKit
-import QuickLook
 import SwiftUI
 
 struct VaultView: View {
@@ -25,7 +24,6 @@ struct VaultBrowser: View {
     @State private var selection = Set<FileEntry.ID>()
     @State private var query = ""
     @State private var targeted = false
-    @State private var quickLook: URL?
     @State private var confirmOpen: FileEntry?
     /// The folder being browsed ("" = the top of the vault). A search shows matches from every folder.
     @State private var folder = ""
@@ -91,13 +89,12 @@ struct VaultBrowser: View {
         .onChange(of: model.entries) { _, e in if !FolderTree.exists(folder, in: e) { folder = "" } }
         .onChange(of: model.adding) { _, _ in clearWhenSealed() }
         .onAppear { clearWhenSealed() }
-        .quickLookPreview($quickLook)
-        .alert("Open a decrypted copy?", isPresented: Binding(get: { confirmOpen != nil }, set: { if !$0 { confirmOpen = nil } }),
+        .alert("Open in the default app?", isPresented: Binding(get: { confirmOpen != nil }, set: { if !$0 { confirmOpen = nil } }),
                presenting: confirmOpen) { e in
-            Button("Open") { open(e) }
+            Button("Open") { openExternally(e) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("The vault no longer protects the copy. It sits in a private temporary folder and is deleted when you lock or quit, but the app you open it in may keep its own copy (recent files, autosave).")
+            Text("This writes a temporary decrypted copy to disk (deleted when you lock or quit); the other app may keep its own copy. Open shows the file in this app without one.")
         }
         .dialogSuppressionToggle("Don't ask again", isSuppressed: $skipOpenWarning)
     }
@@ -171,7 +168,10 @@ struct VaultBrowser: View {
         if model.listingStale { Banner(kind: .info, text: "The list may be out of date.", actionTitle: "Refresh") { Task { await model.rebuildListing() } } }
         ForEach(model.addNotes, id: \.self) { Banner(kind: .info, text: $0) }
         if let m = model.vaultMessage { Banner(kind: .error, text: m) }
-        if let m = model.openMessage { Banner(kind: .warn, text: m) }
+        if let m = model.openMessage {
+            Banner(kind: .warn, text: m, actionTitle: model.exportOffer == nil ? nil : "Export…",
+                   action: { if let e = model.exportOffer { export([e]) } })
+        }
         if let m = model.exportMessage {
             Banner(kind: .success, text: m,
                    actionTitle: model.exportFolder == nil ? nil : "Show in Finder",
@@ -295,13 +295,13 @@ struct VaultBrowser: View {
         .overlay { if shown.isEmpty { emptyTable } }
         .onKeyPress(.space) {
             guard chosen.count == 1 else { return .ignored }
-            previewSelected()
+            openSelected()
             return .handled
         }
         .contextMenu(forSelectionType: FileEntry.ID.self) { ids in
             if ids.count == 1 {
-                Button("Quick Look") { selection = ids; previewSelected() }
                 Button("Open") { selection = ids; openSelected() }
+                Button("Open in Default App…") { selection = ids; openExternallySelected() }
             }
             Button("Export…") { selection = ids; exportSelected() }
         } primaryAction: { ids in
@@ -335,15 +335,14 @@ struct VaultBrowser: View {
                 Text("\(c.count) selected").label(.callout, weight: .bold).foregroundStyle(Theme.ink)
                 Spacer()
                 if c.count == 1 {
-                    Button { previewSelected() } label: { Label("Quick Look", systemImage: "eye") }
-                        .buttonStyle(.chunkySmall).disabled(model.busy).help("Preview without leaving the app (Space)")
-                    Button { openSelected() } label: { Label("Open", systemImage: "arrow.up.forward.app") }
-                        .buttonStyle(.chunkySmall).disabled(model.busy)
+                    Button { openSelected() } label: { Label("Open", systemImage: "eye") }
+                        .buttonStyle(.chunkySmall).disabled(model.decrypting)
+                        .help("Show it in this app; nothing decrypted is written to disk (Space)")
                 }
                 Button { exportSelected() } label: { Label("Export…", systemImage: "square.and.arrow.up") }
                     .buttonStyle(.chunkySmall).disabled(model.exporting)
-                HelpTip(title: "Open, Quick Look and Export",
-                        text: "These make decrypted copies the vault no longer protects. Quick Look and Open use a private temporary folder that is emptied when you lock or quit; the app you open a file in may keep its own copy. Exported copies stay where you put them, so avoid synced or indexed folders.")
+                HelpTip(title: "Open and Export",
+                        text: "Open decrypts into memory and shows the file in this app; the window closes when you lock. Open in Default App (right-click) writes a temporary decrypted copy that is deleted when you lock or quit, and the other app may keep its own. Exported copies stay where you put them, so avoid synced or indexed folders.")
             }
             .padding(.horizontal, 12).padding(.vertical, 7)
             .sticker(radius: 12)
@@ -353,22 +352,25 @@ struct VaultBrowser: View {
 
     // MARK: Actions
 
-    private func previewSelected() {
-        guard chosen.count == 1, let e = chosen.first else { return }
-        Task { if let url = await model.prepareOpen(e) { quickLook = url } }
-    }
-
+    /// In-app viewer: decrypted into memory only.
     private func openSelected() {
         guard chosen.count == 1, let e = chosen.first else { return }
-        if skipOpenWarning { open(e) } else { confirmOpen = e }
+        Task { if let f = await model.openInApp(e) { ViewerWindows.shared.show(f) } }
     }
 
-    private func open(_ e: FileEntry) {
+    /// Secondary: a temporary decrypted copy handed to the default app, after a warning.
+    private func openExternallySelected() {
+        guard chosen.count == 1, let e = chosen.first else { return }
+        if skipOpenWarning { openExternally(e) } else { confirmOpen = e }
+    }
+
+    private func openExternally(_ e: FileEntry) {
         Task { if let url = await model.prepareOpen(e) { NSWorkspace.shared.open(url) } }
     }
 
-    private func exportSelected() {
-        let chosen = self.chosen
+    private func exportSelected() { export(chosen) }
+
+    private func export(_ chosen: [FileEntry]) {
         guard !chosen.isEmpty else { return }
         let p = NSOpenPanel()
         p.canChooseFiles = false; p.canChooseDirectories = true; p.canCreateDirectories = true; p.allowsMultipleSelection = false

@@ -73,6 +73,16 @@ public final class AppModel {
     public private(set) var exportMessage: String?
     public private(set) var exportFolder: String?
     public var openMessage: String?
+    /// The file that was too large to view in the app; the UI offers Export for it.
+    public private(set) var exportOffer: FileEntry?
+    /// A file is being decrypted into memory for the viewer.
+    public private(set) var decrypting = false
+    /// Largest file the in-app viewer decrypts into memory. Bigger ones are exported instead.
+    public static let maxViewBytes: Int64 = 512 << 20
+    /// The cap in force (tests lower it).
+    var viewLimit: Int64 = AppModel.maxViewBytes
+    /// Files decrypted into memory and shown in viewer windows. All are closed and zeroed on lock.
+    public private(set) var openFiles: [DecryptedFile] = []
 
     // Verify and change passphrase
     public private(set) var verifying = false
@@ -784,8 +794,59 @@ public final class AppModel {
         exportMessage = m + "."
     }
 
-    /// Decrypts one file into a private temporary folder and returns its URL for the caller to open. The copy is
-    /// deleted on lock and quit. Only harmless file types are offered (see `OpenPolicy`).
+    /// Decrypts one file into memory for the in-app viewer. Nothing is written to disk. The helper streams the
+    /// plaintext (`--unverified-stream`) and the bytes are shown only after it exits 0, when the whole file has
+    /// been authenticated; on any failure, or a lock meanwhile, the buffer is zeroed and nil is returned.
+    public func openInApp(_ e: FileEntry) async -> DecryptedFile? {
+        guard lockState == .unlocked, !decrypting else { return nil }
+        openMessage = nil
+        exportOffer = nil
+        let name = Self.exportFileName(for: e, taken: [], folder: "/nonexistent")
+        guard let kind = ViewerKind.of(fileName: name) else {
+            openMessage = "This file type isn't shown in the app (it could run code). Use Export instead."
+            return nil
+        }
+        guard e.size <= viewLimit else {
+            openMessage = "This file is too large to view in the app (over \(ByteCountFormatter.string(fromByteCount: viewLimit, countStyle: .memory))). Export it instead."
+            exportOffer = e
+            return nil
+        }
+        let gen = generation
+        decrypting = true
+        defer { if gen == generation { decrypting = false } }
+        let buf = SecureBuffer(expected: Int(e.size), limit: Int(viewLimit))
+        let outcome: HelperOutcome
+        do {
+            outcome = try await runner.capture(
+                args: ["get", "--passphrase-stdin", "--vault=\(vaultPath)", "-o=-", "--unverified-stream", "--", e.id],
+                passphrase: { [box] in box.get() }, into: buf)
+        } catch {
+            buf.wipe()
+            if gen == generation { openMessage = Self.message(for: error) }
+            return nil
+        }
+        guard gen == generation else { buf.wipe(); return nil } // locked meanwhile
+        guard outcome.exitStatus == 0, !outcome.outputViolation, !outcome.killedByUs, !outcome.stdinFailed else {
+            buf.wipe()
+            if outcome.outputViolation {
+                openMessage = "This file is larger than its listing said, so it isn't shown. Export it instead."
+                exportOffer = e
+            } else {
+                let last = String(decoding: outcome.stderrTail, as: UTF8.self).split(separator: "\n").last.map(String.init) ?? ""
+                openMessage = last == "ndes: wrong passphrase or altered vault.json" ? "Wrong passphrase."
+                    : "The file could not be decrypted and checked (exit \(outcome.exitStatus)). Verify the vault."
+            }
+            return nil
+        }
+        let f = DecryptedFile(entry: e, name: name, kind: kind, buffer: buf)
+        f.onRelease = { [weak self] f in self?.openFiles.removeAll { $0 === f } }
+        openFiles.append(f)
+        return f
+    }
+
+    /// Fallback: decrypts one file into a private temporary folder and returns its URL for the caller to hand
+    /// to another app (explicit "Open in default app"). The copy is deleted on lock and quit. Only harmless file
+    /// types are offered (see `OpenPolicy`).
     public func prepareOpen(_ e: FileEntry) async -> URL? {
         guard lockState == .unlocked, !busy else { return nil }
         openMessage = nil
@@ -841,7 +902,7 @@ public final class AppModel {
     /// True while something that uses the passphrase or the network is running. A pull the watcher started
     /// does not count: background work never keeps the vault unlocked (the lock cuts it off; the files that
     /// were not brought in stay on the server and come in after the next unlock).
-    public var workRunning: Bool { (pullRunning && !autoPullRunning) || busy || adding || exporting || creating || verifying || changingPassphrase || pairingBusy || !sendQueue.isIdle }
+    public var workRunning: Bool { (pullRunning && !autoPullRunning) || busy || decrypting || adding || exporting || creating || verifying || changingPassphrase || pairingBusy || !sendQueue.isIdle }
 
     /// Called every few seconds. Locks after `autoLockMinutes` without input, but not while work is running
     /// (the lock then comes on the first tick after it finishes). Sleep, screen lock and session resign
@@ -872,6 +933,10 @@ public final class AppModel {
         Task { await runner.terminateAll() }
         TokenFile.removeAll()
         PrivateDir.removeAll()
+        openFiles.forEach { $0.close() }
+        openFiles = []
+        decrypting = false
+        exportOffer = nil
         exportMessage = nil
         exportFolder = nil
         exporting = false

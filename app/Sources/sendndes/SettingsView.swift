@@ -50,7 +50,7 @@ private struct GeneralTab: View {
             }
             Section {
                 Toggle("Bring in new files from the inbox while the vault is unlocked", isOn: $model.autoPull)
-                Toggle("Ask before opening a decrypted copy", isOn: Binding(get: { !skipOpenWarning }, set: { skipOpenWarning = !$0 }))
+                Toggle("Warn before Open in Default App (writes a temporary decrypted copy)", isOn: Binding(get: { !skipOpenWarning }, set: { skipOpenWarning = !$0 }))
             }
         }
         .formStyle(.grouped)
