@@ -47,31 +47,21 @@ An optional **inbox server** lets your other devices send files into the vault. 
 
 ## Get started
 
-1. **Install the Mac app.** [Download the latest release](https://github.com/klppl/sendndes/releases/latest), open the disk image and drag it to Applications. It is signed and notarized by Apple.
-2. **Create a vault.** Open the app and choose *Create a vault*. Write down the recovery key; it is shown once.
-3. **Add an inbox (optional).** Run the server on a machine that stays on (from a clone of this repo, or with the prebuilt image in the guide), then connect the Mac app to it:
+1. **Install the Mac app.** [Download the latest release](https://github.com/klppl/sendndes/releases/latest), open the disk image and drag send n*des to Applications. It is signed and notarized by Apple (Apple silicon, macOS 14+).
+2. **Create a vault.** Open the app, choose *Create a vault* and pick a folder. Write down the recovery key; it is shown once. A vault on its own is a complete setup.
+3. **Add an inbox (optional).** On any always-on Linux machine with Docker and [Tailscale](https://tailscale.com):
 
    ```bash
+   curl -fsSLO https://raw.githubusercontent.com/klppl/sendndes/main/docker-compose.yml
    docker compose up -d
-   docker compose logs ndesd     # shows the one-time setup code
+   tailscale serve --bg --https=443 http://127.0.0.1:8485
+   docker compose logs ndesd     # setup code and a link to the setup page
    ```
 
-4. **Add your iPhone (optional).** Build it from `ios/` with your own signing team, then pair it by scanning the QR code in the Mac app.
+   Open the link from the log (on a remote machine, run `ssh -L 8080:127.0.0.1:8080 <host>` first), choose a password and enter `https://<host>.<tailnet>.ts.net` as the address your devices use. Then in the Mac app: *Settings → Server*, paste that address, *Connect*, check that the six-digit code matches, and press *Approve* on the setup page.
+4. **Add your iPhone (optional).** It is not on the App Store yet; build it with `scripts/build-ios.sh install` (Xcode and a paid Apple developer account). Then *Settings → Devices → Show QR code* on the Mac, scan it with the phone and approve. The phone must be on Tailscale too.
 
-The [guide](https://klppl.github.io/sendndes/guide/) walks through each step with screenshots, plus troubleshooting.
-
-<details>
-<summary>Build from source</summary>
-
-You need Go 1.27.3+ and Swift.
-
-```bash
-go build -o ndes ./cmd/ndes     # CLI
-scripts/build-app.sh            # Mac app -> build/sendndes.app
-scripts/build-linux.sh          # server and CLI binaries -> dist/
-```
-
-</details>
+The [guide](https://klppl.github.io/sendndes/guide/) covers each step with screenshots, troubleshooting, and other ways to run the server (Cloudflare Tunnel, a reverse proxy, the plain Linux binary).
 
 ## What it protects
 
@@ -83,12 +73,18 @@ Argon2id for the passphrase, ChaCha20-Poly1305 for content, X25519 for inbox upl
 
 ## Development
 
+You need Go 1.27.3+ and Swift (Xcode or the Command Line Tools).
+
 ```bash
-go test ./...                # core, CLI, server
-scripts/test-app.sh          # Mac app core tests
+go build -o ndes ./cmd/ndes     # CLI
+scripts/build-app.sh            # Mac app -> build/sendndes.app
+scripts/build-linux.sh          # server and CLI binaries -> dist/
+docker build -t ndesd .         # server image
+go test ./...                   # core, CLI, server
+scripts/test-app.sh             # Mac app core tests
 ```
 
-`core/` Go reference implementation · `cmd/` CLI and server · `app/` Mac app · `ios/` iPhone app · `swift/NdesCore` Swift implementation · `testvectors/` shared vectors · `cmd/ndesd/DEPLOY.md` server deploy notes. More in [app/README.md](app/README.md).
+`core/` Go reference implementation · `cmd/` CLI and server · `app/` Mac app · `ios/` iPhone app · `swift/NdesCore` Swift implementation · `testvectors/` shared vectors. Server reference (flags, systemd, limits): [cmd/ndesd/DEPLOY.md](cmd/ndesd/DEPLOY.md). Mac app notes: [app/README.md](app/README.md).
 
 ## License
 
