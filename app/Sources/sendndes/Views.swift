@@ -38,6 +38,7 @@ enum Prefs {
     static let pullOnUnlock = "pullOnUnlock"
     static let skipOpenWarning = "skipOpenWarning"
     static let recentVaults = "recentVaults"
+    static let hideConnectHint = "hideConnectHint"
 }
 
 /// Vault folders used on this Mac, most recent first, for one-click switching on the lock screen.

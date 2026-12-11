@@ -61,13 +61,17 @@ public final class AppModel {
     public var passphraseMessage: String?
 
     // Connect this Mac to the server by approval, and approve phones
-    public enum ConnectState: Equatable { case idle, asking, waiting(code: String), failed(String), connected }
+    public enum ConnectState: Equatable { case idle, asking, waitingForWindow, waiting(code: String), failed(String), connected }
     public private(set) var connectState: ConnectState = .idle
     public private(set) var phonePairing: PairingState?
     public private(set) var deviceList: [DeviceEntry] = []
     public var devicesMessage: String?
     var pairPollInterval: TimeInterval = 2
+    /// How often to ask again while the server's pairing window is closed. The server lets one address ask
+    /// five times, then once every 20 s; a 429 while waiting just means "ask later".
+    var pairWindowRetryInterval: TimeInterval = 10
     private var connectTask: Task<Void, Never>?
+    private var connectGeneration = 0
 
     // Add device (QR pairing for the phone app)
     public private(set) var pairing: DevicePairing?
@@ -194,9 +198,8 @@ public final class AppModel {
     /// `token` nil keeps the stored one. A different host needs the token typed again. `clearServerKeys` drops the
     /// stored sealing keys (the app then sends files for the server to seal).
     public func saveSettings(serverURL: String, token: String?, serverKeys: ServerKeys? = nil, clearServerKeys: Bool = false, vaultPath newVault: String) throws {
-        let trimmed = serverURL.trimmingCharacters(in: .whitespaces)
         let parsed: ServerURL
-        do { parsed = try URLPolicy.parse(trimmed) } catch let e as URLPolicyError { throw SettingsError.badURL(e.message) }
+        do { parsed = try URLPolicy.parseTyped(serverURL) } catch let e as URLPolicyError { throw SettingsError.badURL(e.message) }
         if let t = token, !t.isEmpty {
             guard (32...512).contains(t.utf8.count), t.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7f }) else { throw SettingsError.badToken }
         }
@@ -380,18 +383,35 @@ public final class AppModel {
     public func connect(to address: String) {
         guard connectTask == nil else { return }
         let server: ServerURL
-        do { server = try URLPolicy.parse(address.trimmingCharacters(in: .whitespaces)) }
+        do { server = try URLPolicy.parseTyped(address) }
         catch let e as URLPolicyError { connectState = .failed(e.message); return }
-        catch { connectState = .failed("That is not a valid server address."); return }
-        guard !vaultPath.isEmpty else { connectState = .failed("Choose or create a vault first."); return }
+        catch { connectState = .failed(URLPolicyError.invalid.message); return }
+        // The server's address and this Mac's token are kept per vault.
+        guard !vaultPath.isEmpty else { connectState = .failed("Create or open a vault first: the connection to your server is saved with the vault."); return }
         connectState = .asking
         let interval = pairPollInterval
+        let retry = pairWindowRetryInterval
+        connectGeneration += 1
+        let gen = connectGeneration
         connectTask = Task { [weak self] in
-            defer { self?.connectTask = nil }
+            // A cancelled attempt that ends late must not forget the task of a newer one.
+            defer { if self?.connectGeneration == gen { self?.connectTask = nil } }
             let req: PairRequestInfo
-            switch await PairClient.request(server: server, label: Self.deviceLabel(), role: "both") {
-            case .failure(let f): self?.connectState = .failed(f.message); return
-            case .success(let r): req = r
+            // A closed pairing window is the usual first-run case: keep asking until the owner opens it.
+            let windowDeadline = Date().addingTimeInterval(5 * 60)
+            var waitedForWindow = false
+            while true {
+                let result = await PairClient.request(server: server, label: Self.deviceLabel(), role: "both")
+                if Task.isCancelled { return }
+                if case .success(let r) = result { req = r; break }
+                guard case .failure(let f) = result else { return }
+                let keepWaiting = f == .closed || (waitedForWindow && f == .busy)
+                guard keepWaiting else { self?.connectState = .failed(f.message); return }
+                guard Date() < windowDeadline else { self?.connectState = .failed(PairFailure.closed.message); return }
+                waitedForWindow = true
+                self?.connectState = .waitingForWindow
+                try? await Task.sleep(nanoseconds: UInt64(retry * 1_000_000_000))
+                if Task.isCancelled { return }
             }
             self?.connectState = .waiting(code: req.spacedCode)
             let deadline = Date().addingTimeInterval(5 * 60)
@@ -469,21 +489,24 @@ public final class AppModel {
         ["sender-config", "--json", "--passphrase-stdin", "--pair", "--vault=\(vault)", "--server=\(server)", "--label=\(label)"]
     }
 
-    /// Makes a new upload token and the QR payload for a phone (`ndes sender-config`). The pairing is kept in
+    /// Makes the QR payload for a phone (`ndes sender-config --pair`): the server address and the vault's public
+    /// sealing keys, no token. The pairing is kept in
     /// memory only, and cleared after `pairingLifetime` seconds, on lock, and when the app is deactivated.
-    /// The server must still be given `pairing.tokenLine` (Add device shows the steps).
+    /// The phone then asks the server to connect, and the request is approved on the server or in this app;
+    /// no token line is involved (`pairing.tokenLine` is empty for these codes).
     @discardableResult
     public func createPairing(label: String, serverURL: String) async -> Bool {
         pairingMessage = nil
         guard lockState == .unlocked, !pairingBusy, !vaultPath.isEmpty else { pairingMessage = "Unlock the vault first."; return false }
         let label = label.trimmingCharacters(in: .whitespaces)
-        let server = serverURL.trimmingCharacters(in: .whitespaces)
         guard (1...32).contains(label.utf8.count), label.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7f }) else {
             pairingMessage = "Name the device with 1 to 32 characters, without spaces (letters, digits, - _ . are fine)."; return false
         }
-        guard let u = URL(string: server), u.scheme == "https", u.host != nil, u.user == nil, u.password == nil,
-              u.query == nil, u.fragment == nil, (u.path.isEmpty || u.path == "/") else {
-            pairingMessage = "The phone needs the https address of your server, like https://inbox.example.com."; return false
+        // The same rules as the iPhone app, so the phone never scans a code it then refuses.
+        let server: String
+        switch URLPolicy.phoneAddress(serverURL) {
+        case .success(let s): server = s
+        case .failure(let p): pairingMessage = p.message; return false
         }
         clearPairing()
         let gen = generation
@@ -901,7 +924,7 @@ public final class AppModel {
     static func message(for error: Error) -> String {
         switch error as? HelperError {
         case .locked?, .cancelled?: return "Locked."
-        case .refused?: return "The bundled helper failed its integrity check; rebuild the app."
+        case .refused?: return "The app's helper failed its integrity check. Reinstall send n*des from the download page."
         default: return "The helper could not be started."
         }
     }
@@ -909,7 +932,7 @@ public final class AppModel {
     static func message(forListingError code: String?) -> String {
         switch code {
         case "wrong-passphrase": return "Wrong passphrase."
-        case "not-a-vault": return "This folder is not a vault. Create one in Terminal with `ndes init`."
+        case "not-a-vault": return "This folder isn't a vault. Choose the folder that contains vault.json, or create a new vault."
         case "vault-unreadable": return "The vault could not be read (damaged or unsupported)."
         default: return "The helper failed."
         }
@@ -976,7 +999,7 @@ public final class AppModel {
     static func message(forPullError code: String) -> String {
         switch code {
         case "wrong-passphrase": return "Wrong passphrase."
-        case "not-a-vault": return "This folder is not a vault. Create one in Terminal with `ndes init`."
+        case "not-a-vault": return "This folder isn't a vault. Choose the folder that contains vault.json, or create a new vault."
         case "vault-unreadable": return "The vault could not be read (damaged or unsupported)."
         case "token-file": return "The helper could not read the temporary token file."
         case "server-url": return "The helper refused the server address."

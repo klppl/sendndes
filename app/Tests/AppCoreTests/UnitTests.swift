@@ -30,6 +30,67 @@ final class URLPolicyTests: XCTestCase {
     func testPlainHTTPMessage() {
         do { _ = try URLPolicy.parse("http://example.com"); XCTFail() } catch { XCTAssertEqual(error as? URLPolicyError, .plainHTTPNotAllowed) }
     }
+
+    func testMessagesArePlain() {
+        for e in [URLPolicyError.invalid, .plainHTTPNotAllowed] {
+            XCTAssertTrue(e.message.contains("https://inbox.your-tailnet.ts.net"), e.message)
+            XCTAssertFalse(e.message.contains("::1") || e.message.contains("100.64"), e.message)
+        }
+    }
+
+    /// What a person types is tidied before the strict, shared policy runs.
+    func testTypedAddressesAreNormalised() throws {
+        let cases: [(String, String)] = [
+            ("  https://inbox.example.com/ \n", "https://inbox.example.com"),
+            ("inbox.example.com", "https://inbox.example.com"),
+            ("Inbox.Example.com:8443//", "https://inbox.example.com:8443"),
+            ("http://localhost:8485", "http://127.0.0.1:8485"),
+            ("HTTP://LOCALHOST", "http://127.0.0.1"),
+            ("localhost:8485", "http://127.0.0.1:8485"),
+            ("http://100.101.102.103:8485/", "http://100.101.102.103:8485"),
+        ]
+        for (raw, want) in cases { XCTAssertEqual(try URLPolicy.parseTyped(raw).canonical, want, raw.debugDescription) }
+        for bad in ["", "   ", "http://localhost.evil.com", "http://example.com", "https://example.com/path", "ftp://x.example"] {
+            XCTAssertThrowsError(try URLPolicy.parseTyped(bad), bad)
+        }
+        XCTAssertEqual(URLPolicy.normalize("http://localhostx"), "http://localhostx")
+    }
+
+    /// The Mac only shows a QR code for an address the iPhone app accepts.
+    func testPhoneAddressRules() {
+        XCTAssertEqual(URLPolicy.phoneAddress(" inbox.tail1234.ts.net/ "), .success("https://inbox.tail1234.ts.net"))
+        XCTAssertEqual(URLPolicy.phoneAddress("https://Inbox.Example.com:8443"), .success("https://inbox.example.com:8443"))
+        XCTAssertEqual(URLPolicy.phoneAddress("http://100.101.102.103:8485"), .failure(.notHTTPS))
+        XCTAssertEqual(URLPolicy.phoneAddress("http://localhost:8485"), .failure(.notHTTPS))
+        XCTAssertEqual(URLPolicy.phoneAddress("https://100.101.102.103"), .failure(.ipLiteral))
+        XCTAssertEqual(URLPolicy.phoneAddress("https://[::1]"), .failure(.ipLiteral))
+        XCTAssertEqual(URLPolicy.phoneAddress("https://1.2.3.0x10"), .failure(.ipLiteral))
+        XCTAssertEqual(URLPolicy.phoneAddress("https://nas"), .failure(.singleLabel))
+        XCTAssertEqual(URLPolicy.phoneAddress("nas:8485"), .failure(.singleLabel))
+        XCTAssertEqual(URLPolicy.phoneAddress("https://-a.example.com"), .failure(.invalid))
+        XCTAssertEqual(URLPolicy.phoneAddress("https://a.example/x"), .failure(.invalid))
+        XCTAssertEqual(URLPolicy.phoneAddress("https://u:p@a.example"), .failure(.invalid))
+        for p in [PhoneAddressProblem.invalid, .notHTTPS, .ipLiteral, .singleLabel] {
+            XCTAssertTrue(p.message.contains("https://inbox.your-tailnet.ts.net"), p.message)
+        }
+    }
+}
+
+/// How a refused pairing request is explained.
+final class PairRequestFailureTests: XCTestCase {
+    func testStatuses() {
+        let json = Data(#"{"error":"this server is not accepting new devices right now"}"#.utf8)
+        XCTAssertEqual(PairClient.requestFailure(status: 403, body: json), .closed, "the device port, window closed")
+        XCTAssertEqual(PairClient.requestFailure(status: 403, body: Data("this page is only reachable from...\n".utf8)), .adminPage)
+        XCTAssertEqual(PairClient.requestFailure(status: 405, body: Data("method not allowed\n".utf8)), .adminPage, "the admin page refuses a POST outside /api/")
+        XCTAssertEqual(PairClient.requestFailure(status: 401, body: Data()), .notOffered, "a device port with pairing turned off")
+        XCTAssertEqual(PairClient.requestFailure(status: 404, body: Data()), .notOffered)
+        XCTAssertEqual(PairClient.requestFailure(status: 429, body: Data()), .busy)
+        XCTAssertEqual(PairClient.requestFailure(status: 400, body: Data()), .rejected)
+        XCTAssertEqual(PairClient.requestFailure(status: 500, body: Data()), .unexpected)
+        XCTAssertTrue(PairFailure.adminPage.message.contains("admin page"))
+        XCTAssertTrue(PairFailure.adminPage.message.contains("8485"))
+    }
 }
 
 final class DisplayNameTests: XCTestCase {

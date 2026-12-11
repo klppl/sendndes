@@ -12,7 +12,8 @@ public enum PairFailure: Error, Equatable {
     case unexpected
     case redirected    // an http:// address that the server or a proxy sends to https://
     case denied, expired
-    case notOffered    // an older server without pairing
+    case notOffered    // a server without pairing (turned off, or an older version)
+    case adminPage     // the address of the server's admin page, not the one for devices
     case tokenRejected
 
     public var message: String {
@@ -25,7 +26,8 @@ public enum PairFailure: Error, Equatable {
         case .redirected: return "The server redirected the request. Use its https:// address."
         case .denied: return "The request was denied on the server."
         case .expired: return "The request ran out of time (5 minutes). Press Connect to try again."
-        case .notOffered: return "This server does not offer device pairing. Update it to the latest send n*des server."
+        case .notOffered: return "This server does not accept new devices: device pairing is turned off, or the server needs an update to the latest send n*des server."
+        case .adminPage: return "That looks like the server's admin page. Use the address the server shows for devices (port 8485, or your https address)."
         case .tokenRejected: return "The server rejected this device's token. Connect again."
         }
     }
@@ -102,12 +104,23 @@ enum PairClient {
                 guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let id = o["id"] as? String, id.count == 32,
                       let code = o["code"] as? String, code.count == 6, code.allSatisfy(\.isNumber) else { return .failure(.unexpected) }
                 return .success(PairRequestInfo(id: id, code: code, secret: secret))
-            case 403: return .failure(.closed)
-            case 429: return .failure(.busy)
-            case 400: return .failure(.rejected)
-            case 401, 404, 405: return .failure(.notOffered)
-            default: return .failure(.unexpected)
+            default: return .failure(requestFailure(status: status, body: data))
             }
+        }
+    }
+
+    /// Why a pairing request was turned away. The device port answers a closed window with a JSON 403; the admin
+    /// page answers a POST outside /api/ with 405, and a caller it does not serve with a plain-text 403.
+    static func requestFailure(status: Int, body: Data) -> PairFailure {
+        switch status {
+        case 403:
+            let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+            return json?["error"] is String ? .closed : .adminPage
+        case 405: return .adminPage
+        case 429: return .busy
+        case 400: return .rejected
+        case 401, 404: return .notOffered
+        default: return .unexpected
         }
     }
 

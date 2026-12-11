@@ -90,6 +90,31 @@ final class ConnectTests: XCTestCase {
         else { XCTFail("a closed window accepted a request") }
     }
 
+    /// With the server's pairing window closed the Mac waits for it instead of failing, and can be cancelled.
+    func testWaitsForThePairingWindow() async throws {
+        let m = env.model
+        env.secrets.value = nil; env.secrets.server = nil
+        m.pairPollInterval = 0.2
+        m.pairWindowRetryInterval = 0.3
+        let server = try URLPolicy.parse(address)
+        _ = await PairClient.ownerAction(server: server, token: ownerToken, method: "POST", path: "/v1/pair/close")
+        m.connect(to: address + "/")
+        await waitFor("waiting for the window") { m.connectState == .waitingForWindow }
+        _ = await PairClient.ownerAction(server: server, token: ownerToken, method: "POST", path: "/v1/pair/open", json: ["minutes": 5])
+        await waitFor("the code once the window opens") { if case .waiting = m.connectState { return true }; return false }
+        m.cancelConnect()
+        XCTAssertEqual(m.connectState, .idle)
+
+        // Cancel while still waiting for the window.
+        _ = await PairClient.ownerAction(server: server, token: ownerToken, method: "POST", path: "/v1/pair/close")
+        m.connect(to: address)
+        await waitFor("waiting again") { m.connectState == .waitingForWindow }
+        m.cancelConnect()
+        XCTAssertEqual(m.connectState, .idle)
+        try await Task.sleep(nanoseconds: 600_000_000)
+        XCTAssertEqual(m.connectState, .idle, "a cancelled wait stays cancelled")
+    }
+
     func testDenyAndCancel() async throws {
         let m = env.model
         env.secrets.value = nil; env.secrets.server = nil

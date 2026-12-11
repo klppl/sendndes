@@ -47,6 +47,21 @@ final class PairingTests: XCTestCase {
         }
     }
 
+    func testPairingUsesThePhoneRules() async throws {
+        await env.unlock()
+        let m = env.model
+        for url in ["https://100.101.102.103", "https://nas", "http://127.0.0.1:8485"] {
+            let r = await m.createPairing(label: "iphone", serverURL: url)
+            XCTAssertFalse(r, url)
+            XCTAssertNil(m.pairing)
+            XCTAssertTrue(m.pairingMessage?.contains("https://inbox.your-tailnet.ts.net") == true, m.pairingMessage ?? "nil")
+        }
+        // A tidied address goes into the code in its canonical form.
+        let ok = await m.createPairing(label: "iphone", serverURL: " Inbox.Example.com/ ")
+        XCTAssertTrue(ok, m.pairingMessage ?? "nil")
+        XCTAssertEqual(m.pairing?.server, "https://inbox.example.com")
+    }
+
     func testPairingClearsAfterTheLifetimeOnLockAndOnDeactivate() async throws {
         await env.unlock()
         let m = env.model

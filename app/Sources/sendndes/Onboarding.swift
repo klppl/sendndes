@@ -71,7 +71,6 @@ struct CheckRow: View {
 struct WelcomeView: View {
     let model: AppModel
     let openCreate: () -> Void
-    let goSend: () -> Void
 
     var body: some View {
         ScrollView {
@@ -92,8 +91,6 @@ struct WelcomeView: View {
                 }
                 .frame(maxWidth: 560)
                 .padding(.top, 4)
-                Button("Only here to send files to a server? Set up sending", action: goSend)
-                    .buttonStyle(.chunkyQuietSmall)
             }
             .padding(32)
             .frame(maxWidth: .infinity, minHeight: 480)
@@ -298,7 +295,9 @@ struct CreateVaultView: View {
     @Bindable var model: AppModel
     let close: () -> Void
     @State private var folder = ""
-    @State private var folderNotEmpty = false
+    @State private var folderIsVault = false
+    /// The folder chosen had files in it, so the vault goes in a new folder inside it (`ndes init` makes it).
+    @State private var madeSubfolder = false
     @State private var pass = ""
     @State private var again = ""
 
@@ -306,15 +305,17 @@ struct CreateVaultView: View {
         pass.precomposedStringWithCanonicalMapping.unicodeScalars.count >= AppModel.minPassphraseCharacters
     }
     private var matching: Bool { !pass.isEmpty && pass == again }
-    private var ready: Bool { !folder.isEmpty && !folderNotEmpty && longEnough && matching }
+    private var ready: Bool { !folder.isEmpty && !folderIsVault && longEnough && matching }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             SheetHeader(mood: model.creating ? .working : (ready ? .smitten : .happy), title: "Create a vault",
                         subtitle: "Two things: where it lives, and the passphrase that opens it.")
             FieldLabel(title: "Folder") { FolderPicker(path: folder, action: choose) }
-            if folderNotEmpty {
-                Banner(kind: .warn, text: "That folder already has files in it. Choose an empty folder, or make a new one in the dialog.")
+            if folderIsVault {
+                Banner(kind: .warn, text: "That folder is already a vault. Open it from the welcome screen instead, or choose another folder.")
+            } else if madeSubfolder {
+                Banner(kind: .info, text: "That folder already has files in it, so the vault goes in a new folder inside it: \((folder as NSString).lastPathComponent).")
             }
             FieldLabel(title: "Passphrase") {
                 VStack(spacing: 8) {
@@ -340,7 +341,7 @@ struct CreateVaultView: View {
         }
         .padding(24).frame(width: 540)
         .background(Theme.paper)
-        .animation(.snappy(duration: 0.18), value: folderNotEmpty)
+        .animation(.snappy(duration: 0.18), value: folderIsVault || madeSubfolder)
         .onAppear { model.createMessage = nil }
         .onChange(of: model.recoveryKey) { _, new in if new != nil { pass = ""; again = ""; close() } }
     }
@@ -351,11 +352,24 @@ struct CreateVaultView: View {
         p.canCreateDirectories = true
         p.prompt = "Use this folder"
         p.message = "Pick an empty folder, or make a new one. In Google Drive or Dropbox the encrypted files sync there."
-        if p.runModal() == .OK, let u = p.url {
-            folder = u.path
-            let items = (try? FileManager.default.contentsOfDirectory(atPath: u.path)) ?? []
-            folderNotEmpty = items.contains { $0 != ".DS_Store" }
+        guard p.runModal() == .OK, let u = p.url else { return }
+        let (path, isVault, sub) = Self.vaultFolder(in: u.path)
+        folder = path; folderIsVault = isVault; madeSubfolder = sub
+    }
+
+    /// An empty folder is used as it is. A folder with files in it gets a new "send ndes vault" folder inside
+    /// (numbered if that name is taken); no '*' in the name, which some sync services and Windows refuse.
+    static func vaultFolder(in chosen: String) -> (path: String, isVault: Bool, subfolder: Bool) {
+        let fm = FileManager.default
+        func hasFiles(_ p: String) -> Bool { ((try? fm.contentsOfDirectory(atPath: p)) ?? []).contains { $0 != ".DS_Store" } }
+        guard hasFiles(chosen) else { return (chosen, false, false) }
+        if fm.fileExists(atPath: (chosen as NSString).appendingPathComponent("vault.json")) { return (chosen, true, false) }
+        for n in 1...99 {
+            let candidate = (chosen as NSString).appendingPathComponent(n == 1 ? "send ndes vault" : "send ndes vault \(n)")
+            var isDir: ObjCBool = false
+            if !fm.fileExists(atPath: candidate, isDirectory: &isDir) || (isDir.boolValue && !hasFiles(candidate)) { return (candidate, false, true) }
         }
+        return (chosen, false, false)
     }
 
     private func create() {

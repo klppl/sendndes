@@ -25,7 +25,7 @@ struct DevicesTab: View {
             } header: {
                 Text("Add a phone")
             } footer: {
-                Text("The phone scans the code, then asks your server to connect and shows a code; you approve it here when the codes match. It gets its own upload-only access and can't read or delete anything. The QR code holds the server address and the vault's two public sealing keys, so show it only to the phone you are pairing. It disappears after a minute, when you close its window, when you lock the vault, or when this app loses focus. The app offers no way to save or copy it and asks macOS to keep the window out of screen sharing and screenshots, but macOS does not always honour that.")
+                Text("The phone scans the code, then asks your server to connect and shows a code; you approve it here when the codes match. It gets its own upload-only access and can't read or delete anything. The QR code holds the server address and the vault's two public sealing keys, so show it only to the phone you are pairing. It disappears after a minute, when you close its window, when you lock the vault, or when this app loses focus. Copy pairing code puts the same text on the clipboard, for a phone that can't scan; it stays on the clipboard until you copy something else. The app asks macOS to keep the window out of screen sharing and screenshots, but macOS does not always honour that.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
@@ -114,6 +114,7 @@ final class PairingWindow: NSObject, NSWindowDelegate {
 
 private struct PairingView: View {
     @Bindable var model: AppModel
+    @State private var copied = false
 
     var body: some View {
         Group {
@@ -142,6 +143,16 @@ private struct PairingView: View {
                 Text(verbatim: p.fingerprint).font(.system(.title3, design: .monospaced).bold()).foregroundStyle(Theme.ink)
             }
             Text("The phone shows the same value before it saves anything.").label(.caption, weight: .medium).foregroundStyle(Theme.inkSoft)
+            // The same string the QR code holds, for the phone's "Paste pairing code instead" (no camera needed).
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(p.payload, forType: .string)
+                copied = true
+            } label: {
+                Label(copied ? "Copied" : "Copy pairing code", systemImage: copied ? "checkmark" : "doc.on.doc")
+            }
+            .buttonStyle(.chunkyQuietSmall)
+            .help("Copies the text in the QR code. Paste it on the iPhone with Paste pairing code instead.")
             TimelineView(.periodic(from: .now, by: 1)) { ctx in
                 let left = max(0, Int(p.expires.timeIntervalSince(ctx.date).rounded(.up)))
                 Text("Hides in \(left) s").label(.callout, weight: .semibold).foregroundStyle(Theme.inkSoft)
