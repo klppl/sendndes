@@ -266,6 +266,7 @@ struct SettingsView: View {
                 }
                 Section {
                     Toggle("Send over Wi-Fi only", isOn: $model.settings.wifiOnly)
+                    Toggle("Keep original metadata (location, camera)", isOn: $model.settings.keepOriginalMetadata)
                 } footer: { Text("Off: files may also use mobile data.") }
                 Section {
                     if let p = model.pairedInfo {
@@ -289,6 +290,7 @@ struct SettingsView: View {
             .onAppear { folder = model.settings.folder }
             .onChange(of: folder) { _, f in if model.folderIsValid(f) { model.settings.folder = f; model.saveSettings() } }
             .onChange(of: model.settings.wifiOnly) { _, _ in model.saveSettings() }
+            .onChange(of: model.settings.keepOriginalMetadata) { _, _ in model.saveSettings() }
             .confirmationDialog("Remove this phone's configuration?", isPresented: $confirmRemove, titleVisibility: .visible) {
                 Button("Remove configuration", role: .destructive) { model.removeConfiguration(); dismiss() }
             } message: { Text("Keys, saved address, waiting files and history are deleted from this phone.") }

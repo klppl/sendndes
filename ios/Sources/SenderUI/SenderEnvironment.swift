@@ -45,6 +45,16 @@ public struct SenderEnvironment: Sendable {
 public struct SenderSettings: Codable, Equatable, Sendable {
     public var folder: String = SenderLimits.defaultFolder
     public var wifiOnly: Bool = false
+    public var keepOriginalMetadata: Bool = false
+
+    init() {}
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        folder = try values.decode(String.self, forKey: .folder)
+        wifiOnly = try values.decode(Bool.self, forKey: .wifiOnly)
+        keepOriginalMetadata = try values.decodeIfPresent(Bool.self, forKey: .keepOriginalMetadata) ?? false
+    }
 
     static func load(_ env: SenderEnvironment) -> SenderSettings {
         guard let d = try? Data(contentsOf: env.settingsURL), let s = try? JSONDecoder().decode(SenderSettings.self, from: d) else { return SenderSettings() }
