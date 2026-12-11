@@ -10,6 +10,7 @@ public enum MetadataScrubber {
 
     public enum Failure: Error {
         case cannotScrub
+        case cannotScrubLargePhoto
     }
 
     /// Writes a sanitized file into a job's private scratch directory. A nil result means this
@@ -20,14 +21,14 @@ public enum MetadataScrubber {
     }
 
     static func scrub(_ input: URL, type: UTType?, into directory: URL) async throws -> Scrubbed? {
-        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        let options = [kCGImageSourceShouldCache: false, kCGImageSourceShouldCacheImmediately: false] as CFDictionary
         let source = CGImageSourceCreateWithURL(input as CFURL, options)
         let destinationTypes = CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []
         if let source, let identifier = CGImageSourceGetType(source),
            UTType(identifier as String)?.conforms(to: .image) == true {
             guard destinationTypes.contains(identifier as String) else { throw Failure.cannotScrub }
             let output = directory.appendingPathComponent("scrubbed").appendingPathExtension(input.pathExtension)
-            try scrubImage(source, type: identifier, output: output)
+            try scrubImage(source, input: input, type: identifier, output: output)
             let effects = imageEntries(source).contains { !($0[kCGImagePropertyAuxiliaryData] as? [Any] ?? []).isEmpty }
             try protect(output)
             return Scrubbed(url: output, photoEffectsRemoved: effects)
@@ -74,13 +75,37 @@ public enum MetadataScrubber {
         #endif
     }
 
-    private static func scrubImage(_ source: CGImageSource, type: CFString, output: URL) throws {
+    private static func scrubImage(_ source: CGImageSource, input: URL, type: CFString, output: URL) throws {
         let count = CGImageSourceGetCount(source)
         guard count > 0 else { throw Failure.cannotScrub }
-        // HEIC can reuse compressed tiles while creating a fresh container. Creating a
-        // new source-based image also avoids retaining XMP or the bytes of removed EXIF
-        // items in a container-wide copy. PNG always uses the pixel encoder below since
-        // copying its source can leave the tail of an iTXt packet on disk.
+        if type as String == UTType.heic.identifier {
+            var remainingPixels = 16_000_000.0
+            for index in 0..<count {
+                let info = properties(source, index)
+                guard let width = info[kCGImagePropertyPixelWidth] as? Double, width.isFinite, width > 0,
+                      let height = info[kCGImagePropertyPixelHeight] as? Double, height.isFinite, height > 0
+                else { throw Failure.cannotScrub }
+                remainingPixels -= width * height
+                if remainingPixels < 0 { break }
+            }
+            if remainingPixels < 0 {
+                do {
+                    guard count == 1 else { throw Failure.cannotScrubLargePhoto }
+                    try HEICRewriter.rewrite(input, to: output)
+                    guard validImage(at: output, matching: source, rebuiltHEIC: true)
+                    else { throw Failure.cannotScrubLargePhoto }
+                    return
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    try? FileManager.default.removeItem(at: output)
+                    throw Failure.cannotScrubLargePhoto
+                }
+            }
+        }
+        // Use ImageIO's fresh-container path for smaller HEIC files and for JPEG.
+        // PNG always uses the pixel encoder because copying its source can leave
+        // the tail of an iTXt packet on disk.
         if [UTType.heic.identifier, UTType.jpeg.identifier].contains(type as String),
            rewriteFromSource(source, type: type, count: count, output: output),
            validImage(at: output, matching: source) {
@@ -166,7 +191,7 @@ public enum MetadataScrubber {
         return options
     }
 
-    private static func validImage(at url: URL, matching original: CGImageSource) -> Bool {
+    private static func validImage(at url: URL, matching original: CGImageSource, rebuiltHEIC: Bool = false) -> Bool {
         guard let output = CGImageSourceCreateWithURL(url as CFURL, nil),
               CGImageSourceGetCount(output) == CGImageSourceGetCount(original) else { return false }
         if CGImageSourceGetType(output) as String? == UTType.jpeg.identifier,
@@ -179,7 +204,11 @@ public enum MetadataScrubber {
             }
             let orientation = before[kCGImagePropertyOrientation] as? Int ?? 1
             guard orientation == (after[kCGImagePropertyOrientation] as? Int ?? 1) else { return false }
-            guard hasOnlyDisplayMetadata(output, index: index) else { return false }
+            if CGImageSourceGetType(output) as String? == UTType.heic.identifier,
+               before[kCGImagePropertyProfileName] as? String != after[kCGImagePropertyProfileName] as? String {
+                return false
+            }
+            guard hasOnlyDisplayMetadata(output, index: index, rebuiltHEIC: rebuiltHEIC) else { return false }
             let privateDictionaries = [kCGImagePropertyGPSDictionary, kCGImagePropertyIPTCDictionary,
                                        kCGImagePropertyExifAuxDictionary]
             guard privateDictionaries.allSatisfy({ after[$0] == nil }),
@@ -202,7 +231,7 @@ public enum MetadataScrubber {
         return [properties, contents] + (contents[kCGImagePropertyImages] as? [[CFString: Any]] ?? [])
     }
 
-    private static func hasOnlyDisplayMetadata(_ output: CGImageSource, index: Int) -> Bool {
+    private static func hasOnlyDisplayMetadata(_ output: CGImageSource, index: Int, rebuiltHEIC: Bool) -> Bool {
         let imageProperties = properties(output, index)
         let entries = [imageProperties] + imageEntries(output)
         guard entries.allSatisfy({ entry in
@@ -215,7 +244,9 @@ public enum MetadataScrubber {
         let thumbnailOptions = [kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
                                 kCGImageSourceCreateThumbnailFromImageAlways: false] as CFDictionary
         let type = CGImageSourceGetType(output) as String?
-        if type == UTType.jpeg.identifier || type == UTType.heic.identifier,
+        // The large-HEIC writer only emits the primary image and its tiles. The
+        // container properties above check for preview items without pixel decoding.
+        if !rebuiltHEIC, type == UTType.jpeg.identifier || type == UTType.heic.identifier,
            let thumbnail = CGImageSourceCreateThumbnailAtIndex(output, index, thumbnailOptions) {
             guard type == UTType.jpeg.identifier,
                   thumbnail.width == imageProperties[kCGImagePropertyPixelWidth] as? Int,

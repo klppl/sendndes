@@ -119,6 +119,8 @@ public final class ShareFlowModel {
                 rows[i].state = .failed("Nothing in this item can be sent.")
             } catch MetadataScrubber.Failure.cannotScrub {
                 rows[i].state = .failed("Metadata could not be removed. To send the original, enable Keep original metadata in Settings.")
+            } catch MetadataScrubber.Failure.cannotScrubLargePhoto {
+                rows[i].state = .failed("This full-resolution photo could not be scrubbed safely. Share a smaller copy or enable Keep original metadata in Settings.")
             } catch {
                 rows[i].state = .failed("This item could not be read.")
             }

@@ -50,6 +50,30 @@ struct MetadataScrubberTests {
         #expect(properties[kCGImagePropertyOrientation] as? Int == 6)
         #expect(properties[kCGImagePropertyProfileName] as? String == "Display P3")
         #expect(CGImageSourceCopyAuxiliaryDataInfoAtIndex(scrubbed, 0, kCGImageAuxiliaryDataTypeDisparity) == nil)
+        #expect(try previewPixels(scrubbed) == previewPixels(source))
+    }
+
+    @Test func malformedFullResolutionContainerFailsClosed() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let input = directory.appendingPathComponent("iphone.heic")
+        try writeFullResolutionHEIC(input, width: 5712, height: 4284)
+        let handle = try FileHandle(forWritingTo: input)
+        _ = try handle.seekToEnd()
+        try handle.write(contentsOf: Data([0xff]))
+        try handle.close()
+        await #expect(throws: MetadataScrubber.Failure.cannotScrubLargePhoto) {
+            try await MetadataScrubber.scrub(input, type: .heic, into: directory)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["iphone.heic"])
+    }
+
+    private func previewPixels(_ source: CGImageSource) throws -> Data {
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                        kCGImageSourceThumbnailMaxPixelSize: 128,
+                                        kCGImageSourceShouldCache: false]
+        let preview = try #require(CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary))
+        return try #require(preview.dataProvider?.data) as Data
     }
 
     private func writeFullResolutionHEIC(_ url: URL, width: Int, height: Int) throws {
@@ -59,6 +83,8 @@ struct MetadataScrubberTests {
                                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
         context.setFillColor(red: 0.2, green: 0.4, blue: 0.7, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(red: 0.8, green: 0.3, blue: 0.1, alpha: 1)
+        context.fill(CGRect(x: width / 3, y: height / 4, width: width / 2, height: height / 3))
         let destination = try #require(CGImageDestinationCreateWithURL(url as CFURL, UTType.heic.identifier as CFString, 1, nil))
         let metadata = CGImageMetadataCreateMutable()
         try #require(CGImageMetadataRegisterNamespaceForPrefix(metadata, "https://fixture.invalid/ns/" as CFString,
