@@ -25,6 +25,13 @@ struct ConnectBox: View {
                     .buttonStyle(.chunkyPrimary).disabled(address.trimmingCharacters(in: .whitespaces).isEmpty)
             case .asking:
                 HStack { ProgressView().controlSize(.small); Text("Asking the server…").label(.callout) }
+            case .waitingForWindow:
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack { ProgressView().controlSize(.small); Text("Waiting for you to press Add a device on the server…").label(.callout, weight: .semibold) }
+                    Text("Open the server's web page and press Add a device. This Mac keeps asking for 5 minutes.")
+                        .label(.callout, weight: .medium).foregroundStyle(Theme.inkSoft)
+                    Button("Cancel") { model.cancelConnect() }.buttonStyle(.chunkyQuietSmall)
+                }
             case .waiting(let code):
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Approve this code on your server").label(.headline, weight: .bold).foregroundStyle(Theme.ink)

@@ -10,9 +10,9 @@ struct VaultView: View {
 
     var body: some View {
         switch model.lockState {
-        case .noFolder: WelcomeView(model: model, openCreate: openCreate, goSend: goSend)
+        case .noFolder: WelcomeView(model: model, openCreate: openCreate)
         case .locked, .unlocking: LockScreen(model: model, openCreate: openCreate)
-        case .unlocked: VaultBrowser(model: model)
+        case .unlocked: VaultBrowser(model: model, goSend: goSend)
         }
     }
 }
@@ -21,6 +21,7 @@ struct VaultView: View {
 
 struct VaultBrowser: View {
     @Bindable var model: AppModel
+    let goSend: () -> Void
     @State private var selection = Set<FileEntry.ID>()
     @State private var query = ""
     @State private var targeted = false
@@ -29,6 +30,7 @@ struct VaultBrowser: View {
     /// The folder being browsed ("" = the top of the vault). A search shows matches from every folder.
     @State private var folder = ""
     @AppStorage(Prefs.skipOpenWarning) private var skipOpenWarning = false
+    @AppStorage(Prefs.hideConnectHint) private var hideConnectHint = false
 
     private var visible: [FileEntry] {
         let q = query.trimmingCharacters(in: .whitespaces)
@@ -100,6 +102,22 @@ struct VaultBrowser: View {
         .dialogSuppressionToggle("Don't ask again", isSuppressed: $skipOpenWarning)
     }
 
+    /// After a vault is made: the optional next step, once, until it is done or dismissed.
+    private var connectHint: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: "tray.and.arrow.down.fill").foregroundStyle(Theme.grape)
+            Text("Connect an inbox server (optional): your phone and other Macs can then send files that land in this vault.")
+                .label(.callout, weight: .medium).foregroundStyle(Theme.ink)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Connect…", action: goSend).buttonStyle(.chunkySmall)
+            Button { hideConnectHint = true } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .bold)) }
+                .buttonStyle(.plain).foregroundStyle(Theme.inkSoft).help("Hide").accessibilityLabel("Hide")
+        }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(Theme.grape.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.grape.opacity(0.6), lineWidth: 2))
+    }
+
     // MARK: Inbox
 
     private var inboxButton: some View {
@@ -141,6 +159,7 @@ struct VaultBrowser: View {
     // MARK: Banners and progress
 
     @ViewBuilder private var banners: some View {
+        if !model.serverConfigured && !hideConnectHint { connectHint }
         inboxBanner
         verifyBanner
         if model.listingProblems > 0 && model.verifyReport == nil {

@@ -226,7 +226,7 @@ final class IntegrationTests: XCTestCase {
         try env.model.saveSettings(serverURL: "http://127.0.0.1:\(env.port)", token: nil, vaultPath: empty)
         await env.unlock()
         XCTAssertEqual(env.model.lockState, .locked)
-        XCTAssertTrue(env.model.vaultMessage?.contains("ndes init") == true, env.model.vaultMessage ?? "nil")
+        XCTAssertTrue(env.model.vaultMessage?.contains("vault.json") == true, env.model.vaultMessage ?? "nil")
     }
 
     func testSendPullListThenExportMatches() async throws {

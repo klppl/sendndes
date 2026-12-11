@@ -15,14 +15,73 @@ public enum URLPolicyError: Error, Equatable {
     public var message: String {
         switch self {
         case .invalid:
-            return "That is not a valid server address. Use https://host or http://100.x.y.z:port."
+            return "That is not a server address this app can use. " + URLPolicy.example + "."
         case .plainHTTPNotAllowed:
-            return "Plain http is only allowed to 127.x/::1 or a Tailscale 100.64–100.127 address; use https:// for anything else."
+            return "Plain http only works for a server on this Mac or a Tailscale address. " + URLPolicy.example + "."
+        }
+    }
+}
+
+public enum PhoneAddressProblem: Error, Equatable {
+    case invalid, notHTTPS, ipLiteral, singleLabel
+
+    public var message: String {
+        switch self {
+        case .invalid: return "The phone can't use that address. " + URLPolicy.example + "."
+        case .notHTTPS: return "The phone only connects over https. " + URLPolicy.example + "."
+        case .ipLiteral: return "The phone needs the server's name, not a numeric address. " + URLPolicy.example + "."
+        case .singleLabel: return "The phone needs the server's full name, with a dot in it. " + URLPolicy.example + "."
         }
     }
 }
 
 public enum URLPolicy {
+    static let example = "Use the https address of your server, for example https://inbox.your-tailnet.ts.net"
+
+    /// Tidies what a person typed or pasted before `parse`, which stays strict (its cases are shared with the Go
+    /// helper): surrounding whitespace and trailing slashes go, a missing scheme means https://, and
+    /// http://localhost means http://127.0.0.1.
+    public static func normalize(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix("/") { s.removeLast() }
+        guard !s.isEmpty else { return s }
+        if s.range(of: "://") == nil {
+            let l = s.lowercased()
+            s = (l == "localhost" || l.hasPrefix("localhost:") ? "http://" : "https://") + s
+        }
+        let l = s.lowercased()
+        if l == "http://localhost" || l.hasPrefix("http://localhost:") { s = "http://127.0.0.1" + s.dropFirst("http://localhost".count) }
+        return s
+    }
+
+    /// `normalize`, then `parse`: for addresses typed in the app.
+    public static func parseTyped(_ raw: String) throws -> ServerURL {
+        try parse(normalize(raw))
+    }
+
+    /// The rules the iPhone app applies to the address in a pairing code (ios/Sources/SenderCore/ServerURL.swift):
+    /// https only, and a real DNS name (no IP address, no single-label name such as "nas"). Returns the canonical
+    /// address, or a message a person can act on.
+    public static func phoneAddress(_ raw: String) -> Result<String, PhoneAddressProblem> {
+        let typed = normalize(raw)
+        if typed.range(of: "://[") != nil { return .failure(.ipLiteral) }
+        let u: ServerURL
+        do { u = try parse(typed) } catch { return .failure(error as? URLPolicyError == .plainHTTPNotAllowed ? .notHTTPS : .invalid) }
+        guard u.canonical.hasPrefix("https://") else { return .failure(.notHTTPS) }
+        let host = u.host
+        if host.contains(":") { return .failure(.ipLiteral) }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        func numeric(_ l: Substring) -> Bool {
+            l.allSatisfy(\.isNumber) || (l.hasPrefix("0x") && l.dropFirst(2).allSatisfy(\.isHexDigit))
+        }
+        if let last = labels.last, numeric(last) { return .failure(.ipLiteral) }
+        guard labels.count >= 2 else { return .failure(.singleLabel) }
+        for l in labels {
+            guard (1...63).contains(l.utf8.count), l.first != "-", l.last != "-" else { return .failure(.invalid) }
+        }
+        return .success(u.canonical)
+    }
+
     public static func parse(_ raw: String) throws -> ServerURL {
         // Printable ASCII only, no percent-escapes or backslashes: nothing for the
         // two URL parsers (Foundation here, Go in the helper) to read differently.
