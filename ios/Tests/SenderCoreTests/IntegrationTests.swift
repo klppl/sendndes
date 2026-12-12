@@ -130,9 +130,6 @@ final class Env: @unchecked Sendable {
         let payload = try Env.deviceAdd(bin: env.bin, vault: env.vault, pass: env.pass, label: "iphone-x")
         #expect(payload.label == "iphone-x" && payload.server.canonical == "https://inbox.example.com")
         let server = env.pairing.server   // the loopback address stands in for the https one
-        // The server already has a token named iphone-1: it names this one iphone-1-2 and says so in the status.
-        guard case .success(let req) = await PairClient.request(server: server, label: "iphone-1") else { Issue.record("request refused"); return }
-        #expect(req.code.count == 6)
         // The owner sees the same code and approves.
         func owner(_ method: String, _ path: String) async throws -> (Int, Data) {
             var r = URLRequest(url: URL(string: server.canonical + path)!)
@@ -141,13 +138,19 @@ final class Env: @unchecked Sendable {
             let (d, resp) = try await URLSession.shared.data(for: r)
             return ((resp as! HTTPURLResponse).statusCode, d)
         }
+        // The server already has a token named iphone-1: it refuses to approve that label (409), never renames it.
+        guard case .success(let taken) = await PairClient.request(server: server, label: "iphone-1") else { Issue.record("request refused"); return }
+        #expect(try await owner("POST", "/v1/pair/\(taken.id)/approve").0 == 409)
+        #expect(try await owner("POST", "/v1/pair/\(taken.id)/deny").0 == 200)
+        guard case .success(let req) = await PairClient.request(server: server, label: "iphone-2") else { Issue.record("request refused"); return }
+        #expect(req.code.count == 6)
         let (c1, pending) = try await owner("GET", "/v1/pair/pending")
         #expect(c1 == 200 && String(decoding: pending, as: UTF8.self).contains(req.code))
         guard case .success(.pending) = await PairClient.status(server: server, request: req) else { Issue.record("not pending"); return }
         #expect(try await owner("POST", "/v1/pair/\(req.id)/approve").0 == 200)
         guard case .success(.approved(let token, let serverLabel)) = await PairClient.status(server: server, request: req) else { Issue.record("not approved"); return }
         #expect(token.count == 43)
-        #expect(serverLabel == "iphone-1-2", "the phone keeps the name the server chose")
+        #expect(serverLabel == "iphone-2", "the phone keeps the name the server confirms")
         // The token works for uploading and for nothing else, and is released only once.
         var ping = UploadRequest.ping(server: server, token: token)!
         ping.timeoutInterval = 10
@@ -161,7 +164,7 @@ final class Env: @unchecked Sendable {
         try store.save(payload, token: token, serverLabel: serverLabel)
         let saved = try #require(store.load())
         #expect(saved.token == token && saved.deviceID == payload.deviceID && saved.fingerprint == payload.fingerprint)
-        #expect(saved.serverLabel == "iphone-1-2" && saved.label == "iphone-x" && store.publicInfo()?.serverLabel == "iphone-1-2")
+        #expect(saved.serverLabel == "iphone-2" && saved.label == "iphone-x" && store.publicInfo()?.serverLabel == "iphone-2")
         let outbox = try Outbox(directory: env.dir.appendingPathComponent("outbox"))
         let item = try ShareSealer(pairing: saved, outbox: outbox, folder: "iPhone").seal(data: Data("paired by approval".utf8), suggestedName: "hello.txt")
         let sealed = try Data(contentsOf: outbox.sealedURL(item.id))
