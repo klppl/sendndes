@@ -59,7 +59,7 @@ func TestInboxRoundTrip(t *testing.T) {
 			t.Fatalf("%d: decrypt ingested: %v", n, err)
 		}
 		want := msz(n)
-		want.Dir = "Inbox/" + testLabel + "/" + testMeta.Dir
+		want.Dir = testLabel + "/" + testMeta.Dir
 		if got != want {
 			t.Fatalf("%d: ingested metadata %+v, want %+v", n, got, want)
 		}

@@ -442,7 +442,7 @@ func (g *generator) genInbox() {
 	v.Ingest.FK = ofk[:]
 	v.Ingest.WrapNonce = wrapNonce
 	v.Ingest.MetaNonce = objMetaNonce
-	v.Ingest.Meta = newMetaFields(om, "scan-0001.pdf in Inbox/phone/Scans")
+	v.Ingest.Meta = newMetaFields(om, "scan-0001.pdf in phone/Scans")
 	v.Ingest.MetaPlaintext = omPlain
 	v.Ingest.Header = objBytes[:objectFixedHeader+len(omPlain)+metaOverhead]
 

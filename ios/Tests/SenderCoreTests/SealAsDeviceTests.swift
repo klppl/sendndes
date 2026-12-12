@@ -72,9 +72,9 @@ import Testing
         let out = DataOutput()
         try reader.decryptAll(to: out)
         #expect(out.data == plain)
-        // Ingest re-encrypts it into an object under Inbox/<label>/.
+        // Ingest re-encrypts it into an object under <label>/.
         let result = try rig.vault.ingest(inbox: DataInput(sealed), expected: id, state: state, to: DataOutput())
-        #expect(result.sender.id == rig.device && result.metadata.dir == "Inbox/iphone-1/iPhone")
+        #expect(result.sender.id == rig.device && result.metadata.dir == "iphone-1/iPhone")
     }
 
     @Test func aVaultThatDoesNotKnowTheDeviceOrRevokedItRefusesTheFile() throws {

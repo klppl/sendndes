@@ -10,10 +10,6 @@ import (
 	"golang.org/x/crypto/curve25519"
 )
 
-// InboxFolder is the top folder that ingested files go to (SPEC 6.3):
-// Inbox/<device label>/<the sender's dir>/<name>.
-const InboxFolder = "Inbox"
-
 type inboxHeader struct {
 	fileID   FileID
 	device   DeviceID
@@ -157,10 +153,10 @@ type InboxInfo struct {
 }
 
 // IngestedMeta returns the metadata an ingested object gets (SPEC 6.3): the
-// sender's, moved under Inbox/<device label>/, with rev 1.
+// sender's, moved under <device label>/ at the vault root, with rev 1.
 func IngestedMeta(sender Metadata, label string) Metadata {
 	m := sender
-	m.Dir = InboxFolder + "/" + label
+	m.Dir = label
 	if sender.Dir != "" {
 		m.Dir += "/" + sender.Dir
 	}

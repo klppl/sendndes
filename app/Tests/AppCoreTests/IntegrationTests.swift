@@ -260,7 +260,7 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(env.model.entries.count, 3)
         let big = try XCTUnwrap(env.model.entries.first { $0.name.hasPrefix("Räksm") })
         XCTAssertEqual(big.size, Int64(payload.count))
-        XCTAssertTrue(env.model.entries.contains { $0.name == "n.txt" && $0.dir.hasPrefix("Inbox/") && $0.dir.hasSuffix("/Folder/sub") })
+        XCTAssertTrue(env.model.entries.contains { $0.name == "n.txt" && $0.dir.hasSuffix("/Folder/sub") && !$0.dir.hasPrefix("Inbox/") })
 
         let out = env.tmp + "/exported.bin"
         let r = runTool(env.helper, ["get", "--vault=\(env.vault)", "--passphrase-stdin", "-o=\(out)", "--", big.id], stdin: passphrase + "\n")

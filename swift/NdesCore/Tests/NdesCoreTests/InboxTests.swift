@@ -70,7 +70,7 @@ import Testing
         let reader = try testVault.openObject(DataInput(ingestedFile), expected: objectID)
         let m = reader.metadata
         #expect(m == storedMetadata(ingest["meta"] as! JSONObject))
-        #expect(m.dir == "Inbox/phone/Scans")
+        #expect(m.dir == "phone/Scans")
         try reader.decryptAll(to: out)
         #expect(out.data == vfile(ib["plaintext_file"] as! String))
         #expect(keyBytes(try testVault.unwrapFK(reader.header)) == hex(ingest["fk"]))

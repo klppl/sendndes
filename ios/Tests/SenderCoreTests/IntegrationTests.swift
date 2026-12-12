@@ -173,7 +173,7 @@ final class Env: @unchecked Sendable {
         try Env.run(env.bin + "/ndes", ["pull", "--vault", env.vault.path, "--passphrase-stdin", "--server", server.canonical,
                                          "--token-file", env.pullTokenFile.path], stdin: env.pass + "\n").ok()
         let out = env.dir.appendingPathComponent("hello-out")
-        try env.ndes(["get", "Inbox/iphone-x/iPhone/hello.txt", "-o", out.path]).ok()
+        try env.ndes(["get", "iphone-x/iPhone/hello.txt", "-o", out.path]).ok()
         #expect(try Data(contentsOf: out) == Data("paired by approval".utf8))
     }
 
@@ -187,7 +187,7 @@ final class Env: @unchecked Sendable {
         _ = try Env.run(env.bin + "/ndes", ["pull", "--vault", env.vault.path, "--passphrase-stdin", "--server", "http://127.0.0.1:\(env.port)",
                                              "--token-file", env.pullTokenFile.path], stdin: env.pass + "\n")
         #expect(try FileManager.default.contentsOfDirectory(atPath: env.inbox.path) == [item.id + ".inb"])
-        #expect(try env.ndes(["get", "Inbox/iphone-1/iPhone/x.txt", "-o", env.dir.appendingPathComponent("x-out").path]).status != 0)
+        #expect(try env.ndes(["get", "iphone-1/iPhone/x.txt", "-o", env.dir.appendingPathComponent("x-out").path]).status != 0)
     }
 
     @Test func swiftSealedFilesArePulledAndReadBackByteIdentical() async throws {
@@ -200,7 +200,7 @@ final class Env: @unchecked Sendable {
             let data = pattern(n, seed: UInt8(n % 251))
             try data.write(to: src)
             let item = try sealer.seal(fileAt: src, suggestedName: "f-\(n).bin")
-            expected["Inbox/iphone-1/iPhone/f-\(n).bin"] = data
+            expected["iphone-1/iPhone/f-\(n).bin"] = data
             let status = try await env.upload(item, outbox: outbox)
             #expect(status == 201, "size \(n)")
             #expect(outbox.item(item.id) == nil, "stored items leave the outbox")
@@ -213,7 +213,7 @@ final class Env: @unchecked Sendable {
         try pattern(777).write(to: src)
         let item = try sealer.seal(fileAt: src, suggestedName: "again.bin")
         #expect(try await env.upload(item, outbox: outbox) == 201)
-        expected["Inbox/iphone-1/iPhone/again.bin"] = pattern(777)
+        expected["iphone-1/iPhone/again.bin"] = pattern(777)
 
         // The Mac side pulls, ingests, and returns every file byte for byte.
         let pull = try Env.run(env.bin + "/ndes", ["pull", "--vault", env.vault.path, "--passphrase-stdin", "--server", "http://127.0.0.1:\(env.port)",
@@ -284,7 +284,7 @@ final class Env: @unchecked Sendable {
         try Env.run(env.bin + "/ndes", ["pull", "--vault", env.vault.path, "--passphrase-stdin", "--server", "http://127.0.0.1:\(env.port)",
                                          "--token-file", env.pullTokenFile.path], stdin: env.pass + "\n").ok()
         let out = env.dir.appendingPathComponent("big-out")
-        try env.ndes(["get", "Inbox/iphone-1/iPhone/big.bin", "-o", out.path]).ok()
+        try env.ndes(["get", "iphone-1/iPhone/big.bin", "-o", out.path]).ok()
         let sum = try Env.run("/usr/bin/shasum", ["-a", "256", out.path]).ok().out.split(separator: " ").first.map(String.init)
         let want = try Env.run("/usr/bin/shasum", ["-a", "256", src.path]).ok().out.split(separator: " ").first.map(String.init)
         #expect(sum == want && sum != nil)

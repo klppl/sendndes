@@ -157,7 +157,7 @@ func (a *app) cmdDevice(args []string) error {
 func (a *app) cmdDeviceAdd(args []string) error {
 	fs := a.flags("device add", true, false)
 	server := fs.String("server", "", "https URL of the inbox server")
-	label := fs.String("label", "", "name of the device; also its folder under Inbox/")
+	label := fs.String("label", "", "name of the device; also the top folder its files land in")
 	reservedID := fs.String("device-id", "", "preallocated random device ID (Mac app)")
 	jsonFlag := fs.Bool("json", false, "one JSON object per line (for the Mac app)")
 	js := jsonLines{a.stdout}

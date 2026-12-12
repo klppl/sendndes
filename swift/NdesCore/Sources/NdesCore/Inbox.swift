@@ -9,9 +9,6 @@ func inboxFK(dh: [UInt8], kAuth: SymmetricKey, ephPub: [UInt8], inboxPub: [UInt8
     return hkdf32(SymmetricKey(data: ikm), salt: ephPub + inboxPub + device.bytes, info: Label.inboxFK)
 }
 
-/// The folder ingested files go to (SPEC 6.3): Inbox/<device label>/<dir>.
-public let inboxFolder = "Inbox"
-
 /// Seals files to a vault's inbox as one sender device (SPEC 6.2). Holds
 /// only `inbox_pub`, the device_id and that device's own K_auth_d: it cannot
 /// read anything, including what it sealed.
@@ -132,7 +129,7 @@ public final class InboxReader {
 public struct IngestResult: Sendable {
     /// The new object's id; its file belongs at `objectID.objectPath`.
     public let objectID: FileID
-    /// The object's metadata: the sender's, under Inbox/<label>/, rev 1.
+    /// The object's metadata: the sender's, under <label>/ at the vault root, rev 1.
     public let metadata: Metadata
     public let sender: SenderDevice
 }
@@ -148,9 +145,9 @@ public enum IngestComparison: Equatable, Sendable {
 
 extension Metadata {
     /// The metadata an ingested object gets (SPEC 6.3): `dir` moved under
-    /// `Inbox/<label>/`, `rev` = 1. Written like any metadata (NFC, rules).
+    /// `<label>/` at the vault root, `rev` = 1. Written like any metadata (NFC, rules).
     func ingested(label: String) throws -> Metadata {
-        var dir = Array("\(inboxFolder)/\(label)".utf8)
+        var dir = Array(label.utf8)
         if !dirUTF8.isEmpty { dir += [0x2F] + dirUTF8 }
         return try Metadata(nameUTF8: nameUTF8, dirUTF8: dir, mtime: mtime, mimeUTF8: mimeUTF8, rev: 1, size: size)
     }

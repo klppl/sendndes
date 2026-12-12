@@ -48,7 +48,7 @@ import Testing
         #expect(r.objectID == objID)
         let out = DataOutput()
         let m = try testVault.decryptObject(DataInput(obj.data), expected: objID, to: out)
-        #expect(m == (try Metadata(name: "file-\(n).bin", dir: "Inbox/phone/Round/Trip", mtime: Int64.max - 1,
+        #expect(m == (try Metadata(name: "file-\(n).bin", dir: "phone/Round/Trip", mtime: Int64.max - 1,
                                    mime: "application/octet-stream", rev: 1, size: Int64(n))))
         #expect(out.data == plain)
         #expect(try testVault.compareIngested(inbox: DataInput(inb.data), existingObject: DataInput(obj.data),

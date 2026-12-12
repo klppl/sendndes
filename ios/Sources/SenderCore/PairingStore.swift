@@ -44,7 +44,7 @@ public struct Pairing: Equatable, Sendable, CustomStringConvertible, CustomDebug
 
 public struct PublicPairing: Codable, Equatable, Sendable {
     public let url: String
-    /// The device name from the pairing code (the vault files this phone's items under `Inbox/<label>/`).
+    /// The device name from the pairing code (the vault files this phone's items under `<label>/`).
     public let label: String
     public let fp: String
     /// The name the server uses for this phone's token (it may carry a `-2` suffix).

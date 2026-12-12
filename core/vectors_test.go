@@ -368,7 +368,7 @@ func TestVectorInbox(t *testing.T) {
 				t.Fatalf("decrypt ingested object: %v", err)
 			}
 			wantMeta, _ := ing.Meta.metadata()
-			if meta != wantMeta || meta.Dir != "Inbox/phone/Scans" {
+			if meta != wantMeta || meta.Dir != "phone/Scans" {
 				t.Fatalf("ingested metadata %+v", meta)
 			}
 			if mp, _, _ := EncodeMetadata(meta); !bytes.Equal(mp, ing.MetaPlaintext) {

@@ -224,7 +224,7 @@ func TestPullEndToEndAndIdempotency(t *testing.T) {
 		t.Fatalf("expected 0 bytes, got %d", len(gotEmpty))
 	}
 
-	code, gotMulti, stderr := runInProcess([]string{"get", "Inbox/phone/docs/2026/report.bin", "-o", "-", "--unverified-stream", "--vault", vaultDir, "--passphrase-stdin"}, pass+"\n")
+	code, gotMulti, stderr := runInProcess([]string{"get", "phone/docs/2026/report.bin", "-o", "-", "--unverified-stream", "--vault", vaultDir, "--passphrase-stdin"}, pass+"\n")
 	if code != 0 {
 		t.Fatalf("get multi failed: %s", stderr)
 	}

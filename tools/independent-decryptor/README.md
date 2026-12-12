@@ -65,7 +65,7 @@ python3 tools/independent-decryptor/dec.py decrypt-inbox \
   --vk-hex <VK_HEX> --vault /path/to/vault --out recovered.bin
 ```
 
-`--meta-out` writes the metadata the ingested object gets (under `Inbox/<label>/`).
+`--meta-out` writes the metadata the ingested object gets (under `<label>/`).
 
 ### 4. State records
 

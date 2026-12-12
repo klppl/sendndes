@@ -192,7 +192,7 @@ func TestM1PerDeviceSenders(t *testing.T) {
 	pid, _ := v.sealFrom(phone.device, phone.inboxPub, phone.kAuth, core.Metadata{Name: "a.txt", MTime: 1}, []byte("from phone"))
 	ok(t, v.run("ingest"))
 	r := ok(t, v.run("ls"))
-	if !strings.Contains(r.stdout, pid.String()) || !strings.Contains(r.stdout, "Inbox/phone/a.txt") {
+	if !strings.Contains(r.stdout, pid.String()) || !strings.Contains(r.stdout, "phone/a.txt") {
 		t.Fatalf("ls: %s", r.stdout)
 	}
 
@@ -278,7 +278,7 @@ func TestM3RmAndReplay(t *testing.T) {
 	oid, p := v.seal(kAuth, core.Metadata{Name: "x.txt", MTime: 1}, []byte("delete me"))
 	sealed := mustRead(t, p)
 	ok(t, v.run("ingest"))
-	fails(t, v.run("rm", "Inbox/phone/x.txt"))
+	fails(t, v.run("rm", "phone/x.txt"))
 	var other core.FileID
 	other[0] = 1
 	fails(t, v.run("rm", other.String()))

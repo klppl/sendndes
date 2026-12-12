@@ -31,7 +31,7 @@ scripts/build-ios.sh test   # SenderCore tests on macOS + unsigned builds for th
 
 If the camera cannot read the screen, tap "Paste pairing code instead" under the camera and paste an `ndes-sender3:` code you got another way (for example the payload `ndes device add` prints). The Mac app has no copy button for it, since the code holds the phone's sender key. The check value and approval steps are the same.
 
-The QR code is an `ndes-sender3:` code (SPEC 6.4): the server address, the vault's inbox key, this phone's own `device_id` and its own sender key K_auth_d, the name, and a check value (64 bits of SHA-256 over all of them). It holds no server token: the phone gets an upload-only token from the server once you approve. Every file the phone seals carries its `device_id`, and the Mac files it under `Inbox/<device name>/`. Only `ndes-sender3:` codes are accepted; older codes are refused.
+The QR code is an `ndes-sender3:` code (SPEC 6.4): the server address, the vault's inbox key, this phone's own `device_id` and its own sender key K_auth_d, the name, and a check value (64 bits of SHA-256 over all of them). It holds no server token: the phone gets an upload-only token from the server once you approve. Every file the phone seals carries its `device_id`, and the Mac files it under `<device name>/` at the vault root. Only `ndes-sender3:` codes are accepted; older codes are refused.
 
 When the server approves, it tells the phone the name it gave the phone's token: the name from the code, or that name with `-2`, `-3` and so on if the server already had a device by that name. Settings shows it as "Name on server"; that is the name to remove on the server to cut the phone off.
 

@@ -25,7 +25,7 @@ Share each of these from the share sheet and check the Mac afterwards (`ndes pul
 - 25 items at once: the first 20 queue, the rest say only 20 can be sent at once,
 - the same file twice (two different ids, both arrive).
 
-Check on the VPS: the inbox folder holds only `.inb` files (`ls /var/lib/ndesd/inbox`), the journal shows no file names, no ids, no tokens. `ndes pull` ingests them; `ndes ls` shows them under `Inbox/iphone-1/iPhone`.
+Check on the VPS: the inbox folder holds only `.inb` files (`ls /var/lib/ndesd/inbox`), the journal shows no file names, no ids, no tokens. `ndes pull` ingests them; `ndes ls` shows them under `iphone-1/iPhone`.
 
 ## 3. Failure paths
 

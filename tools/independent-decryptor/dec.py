@@ -693,9 +693,9 @@ def load_state(vault_dir: str, k_state: bytes) -> VaultState:
 
 
 def ingested_meta(meta: Dict[str, Any], label: str) -> Dict[str, Any]:
-    """An ingested object's metadata: dir moves under Inbox/<label>/, rev becomes 1."""
+    """An ingested object's metadata: dir moves under <label>/, rev becomes 1."""
     m = dict(meta)
-    m["dir"] = f"Inbox/{label}" + (f"/{meta['dir']}" if meta["dir"] else "")
+    m["dir"] = label + (f"/{meta['dir']}" if meta["dir"] else "")
     m["rev"] = 1
     return m
 
