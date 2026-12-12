@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +13,7 @@ import (
 	"github.com/klppl/sendndes/core"
 )
 
-// SPEC 4.2, 4.6: v2 vault.json, the KDF upgrade after a passphrase unlock,
+// SPEC 4.2, 4.6: v2 vault.json, the confirmed KDF upgrade (upgrade-kdf),
 // and --vault-key-stdin.
 
 const vectorPass = "correct horse battery staple"
@@ -92,17 +93,65 @@ func TestNewVaultIsV2(t *testing.T) {
 	}
 }
 
-// TestUpgradeOnceAndIdempotent: the first passphrase unlock of a v1 vault
-// rewrites it as v2 (same VK and inbox_pub, fresh salt and nonce); the next
-// unlocks leave it alone; a higher target raises it once more.
-func TestUpgradeOnceAndIdempotent(t *testing.T) {
+func upgradeIn(t *testing.T, dir string, extra []runOpt, flags ...string) result {
+	t.Helper()
+	return ndesIn(t, vectorPass+"\n", extra, append([]string{"upgrade-kdf", "--vault", dir, "--passphrase-stdin"}, flags...)...)
+}
+
+// TestNoUpgradeWithoutTheCommand: no passphrase unlock rewrites vault.json by
+// itself (SPEC 4.6); only upgrade-kdf does.
+func TestNoUpgradeWithoutTheCommand(t *testing.T) {
+	dir, original := v1Vault(t)
+	same := func(what string) {
+		t.Helper()
+		if !bytes.Equal(original, mustRead(t, filepath.Join(dir, "vault.json"))) {
+			t.Fatalf("%s rewrote vault.json", what)
+		}
+	}
+	r := ok(t, lsIn(t, dir, nil))
+	if r.stderr != "" {
+		t.Fatalf("non-interactive ls printed: %q", r.stderr)
+	}
+	same("ls")
+	ok(t, ndes(t, vectorPass+"\n", "verify", "--vault", dir, "--passphrase-stdin"))
+	same("verify")
+	ok(t, ndes(t, vectorPass+"\n", "recovery-key", "--json", "--vault", dir, "--passphrase-stdin"))
+	same("recovery-key")
+	fails(t, ndes(t, "wrong passphrase\n", "upgrade-kdf", "--vault", dir, "--passphrase-stdin"))
+	same("upgrade-kdf with a wrong passphrase")
+	fails(t, ndes(t, "x\n", "ls", "--vault", dir, "--passphrase-stdin", "--no-upgrade"))
+
+	// An interactive unlock prints a one-line hint and still changes nothing.
+	var out, errb bytes.Buffer
+	a := &app{stdin: strings.NewReader(""), stdout: &out, stderr: &errb, term: &fakeTerminal{answers: []string{vectorPass}}}
+	if code := a.run([]string{"ls", "--vault", dir}); code != 0 {
+		t.Fatalf("exit %d: %s", code, errb.String())
+	}
+	if errb.String() != upgradeHint+"\n" || !strings.Contains(upgradeHint, "ndes upgrade-kdf") {
+		t.Fatalf("hint: %q", errb.String())
+	}
+	same("interactive ls")
+
+	// No hint once the vault is at the target.
+	ok(t, upgradeIn(t, dir, nil))
+	errb.Reset()
+	a = &app{stdin: strings.NewReader(""), stdout: &out, stderr: &errb, term: &fakeTerminal{answers: []string{vectorPass}}}
+	if code := a.run([]string{"ls", "--vault", dir}); code != 0 || errb.Len() != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+}
+
+// TestUpgradeKDFOnceAndIdempotent: upgrade-kdf rewrites a v1 vault as v2
+// (same VK and inbox_pub, fresh salt and nonce); running it again changes
+// nothing; a higher target raises it once more and a lower one never lowers it.
+func TestUpgradeKDFOnceAndIdempotent(t *testing.T) {
 	dir, original := v1Vault(t)
 	vk := vectorVK(t)
 	old := parseVault(t, dir)
 
-	r := ok(t, lsIn(t, dir, nil))
-	if r.stderr != "" {
-		t.Fatalf("stderr: %s", r.stderr)
+	r := ok(t, upgradeIn(t, dir, nil))
+	if !strings.Contains(r.stdout, "upgraded") || r.stderr != "" {
+		t.Fatalf("%+v", r)
 	}
 	c := parseVault(t, dir)
 	if c.V != 2 || c.KDF != testKDF || c.InboxPub != old.InboxPub || c.Salt == old.Salt ||
@@ -116,21 +165,23 @@ func TestUpgradeOnceAndIdempotent(t *testing.T) {
 		t.Fatal("not rewritten")
 	}
 
-	ok(t, lsIn(t, dir, nil))
+	r = ok(t, upgradeIn(t, dir, nil))
+	if !strings.Contains(r.stdout, "nothing changed") {
+		t.Fatalf("second run: %q", r.stdout)
+	}
 	if !bytes.Equal(upgraded, mustRead(t, filepath.Join(dir, "vault.json"))) {
 		t.Fatal("upgraded twice")
 	}
 
-	// A raised default raises the file once more; t stays, m_kib goes up.
 	raise := []runOpt{withEnv("NDES_TEST_KDF_MKIB=98304")}
-	ok(t, lsIn(t, dir, raise))
+	ok(t, upgradeIn(t, dir, raise))
 	c = parseVault(t, dir)
 	if c.V != 2 || c.KDF != (core.KDFParams{T: 3, MKiB: 98304}) {
 		t.Fatalf("raised: %+v", c.KDF)
 	}
 	raised := mustRead(t, filepath.Join(dir, "vault.json"))
-	ok(t, lsIn(t, dir, raise))
-	ok(t, lsIn(t, dir, nil)) // a lower default never lowers it
+	ok(t, upgradeIn(t, dir, raise))
+	ok(t, upgradeIn(t, dir, nil)) // a lower default never lowers it
 	if !bytes.Equal(raised, mustRead(t, filepath.Join(dir, "vault.json"))) {
 		t.Fatal("rewritten although already at or above the target")
 	}
@@ -138,22 +189,42 @@ func TestUpgradeOnceAndIdempotent(t *testing.T) {
 	noTemps(t, dir)
 }
 
-func TestNoUpgradeFlag(t *testing.T) {
-	dir, original := v1Vault(t)
-	ok(t, lsIn(t, dir, nil, "--no-upgrade"))
-	if !bytes.Equal(original, mustRead(t, filepath.Join(dir, "vault.json"))) {
-		t.Fatal("--no-upgrade rewrote vault.json")
+// TestUpgradeKDFJSON: the app's form, and kdf_upgrade_available in
+// recovery-key --json before and after.
+func TestUpgradeKDFJSON(t *testing.T) {
+	dir, _ := v1Vault(t)
+	rk := core.EncodeRecoveryKey(vectorVK(t))
+	recKey := func(avail bool) {
+		t.Helper()
+		r := ok(t, ndes(t, vectorPass+"\n", "recovery-key", "--json", "--vault", dir, "--passphrase-stdin"))
+		want := fmt.Sprintf(`{"type":"recovery-key","key":"%s","kdf_upgrade_available":%v}`+"\n"+`{"type":"end"}`+"\n", rk, avail)
+		if r.stdout != want {
+			t.Fatalf("stdout %q, want %q", r.stdout, want)
+		}
 	}
-	// A wrong passphrase never upgrades.
-	fails(t, ndes(t, "wrong passphrase\n", "ls", "--vault", dir, "--passphrase-stdin"))
-	if !bytes.Equal(original, mustRead(t, filepath.Join(dir, "vault.json"))) {
-		t.Fatal("a failed unlock rewrote vault.json")
+	recKey(true)
+	r := ok(t, upgradeIn(t, dir, nil, "--json"))
+	want := fmt.Sprintf(`{"type":"kdf","upgraded":true,"t":%d,"m_kib":%d}`+"\n"+`{"type":"end"}`+"\n", testKDF.T, testKDF.MKiB)
+	if r.stdout != want {
+		t.Fatalf("stdout %q", r.stdout)
+	}
+	recKey(false)
+	r = ok(t, upgradeIn(t, dir, nil, "--json"))
+	if !strings.HasPrefix(r.stdout, `{"type":"kdf","upgraded":false,`) {
+		t.Fatalf("stdout %q", r.stdout)
+	}
+	r = ndes(t, "wrong passphrase\n", "upgrade-kdf", "--json", "--vault", dir, "--passphrase-stdin")
+	if r.code == 0 || r.stdout != `{"type":"error","code":"wrong-passphrase"}`+"\n" {
+		t.Fatalf("wrong passphrase: %+v", r)
+	}
+	r = ndes(t, rk+"\n", "upgrade-kdf", "--json", "--vault", dir, "--vault-key-stdin")
+	if r.code == 0 {
+		t.Fatalf("upgrade-kdf accepted the vault key: %+v", r)
 	}
 }
 
-// TestUpgradeReadOnlyVaultSkipsSilently: read-only use keeps working, with no
-// message and no KDF spent on the upgrade.
-func TestUpgradeReadOnlyVaultSkipsSilently(t *testing.T) {
+// TestUpgradeKDFReadOnlyVault: nothing written and a clear error.
+func TestUpgradeKDFReadOnlyVault(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
@@ -162,9 +233,9 @@ func TestUpgradeReadOnlyVaultSkipsSilently(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Chmod(dir, 0o700)
-	r := ok(t, lsIn(t, dir, nil))
-	if r.stderr != "" {
-		t.Fatalf("stderr: %q", r.stderr)
+	r := upgradeIn(t, dir, nil, "--json")
+	if r.code == 0 || r.stdout != `{"type":"error","code":"read-only"}`+"\n" {
+		t.Fatalf("%+v", r)
 	}
 	if !bytes.Equal(original, mustRead(t, filepath.Join(dir, "vault.json"))) {
 		t.Fatal("read-only vault.json changed")
@@ -172,13 +243,13 @@ func TestUpgradeReadOnlyVaultSkipsSilently(t *testing.T) {
 }
 
 // TestUpgradeInterrupted: SIGKILL or SIGTERM just before the rename leaves the
-// old vault.json in place and valid; the next unlock upgrades it.
+// old vault.json in place and valid; running upgrade-kdf again upgrades it.
 func TestUpgradeInterrupted(t *testing.T) {
 	vk := vectorVK(t)
 	for _, sig := range []string{"KILL", "TERM"} {
 		t.Run(sig, func(t *testing.T) {
 			dir, original := v1Vault(t)
-			r := lsIn(t, dir, []runOpt{withEnv("NDES_TEST_UPGRADE_SIGNAL=" + sig)})
+			r := upgradeIn(t, dir, []runOpt{withEnv("NDES_TEST_UPGRADE_SIGNAL=" + sig)})
 			if r.code == 0 {
 				t.Fatalf("not interrupted: %+v", r)
 			}
@@ -193,8 +264,8 @@ func TestUpgradeInterrupted(t *testing.T) {
 			if sig == "KILL" && len(parts) != 1 {
 				t.Fatalf("SIGKILL should leave one temp file, got %v", parts)
 			}
-			// Readers skip the leftover; the next unlock upgrades.
-			ok(t, lsIn(t, dir, nil))
+			ok(t, lsIn(t, dir, nil)) // readers skip the leftover
+			ok(t, upgradeIn(t, dir, nil))
 			if c := parseVault(t, dir); c.V != 2 {
 				t.Fatal("not upgraded after the interruption")
 			}
@@ -207,8 +278,9 @@ func TestUpgradeInterrupted(t *testing.T) {
 	}
 }
 
-// TestConcurrentUpgrades: several processes unlocking a v1 vault at once all
-// succeed, and exactly one valid v2 vault.json results, with no temp files.
+// TestConcurrentUpgrades: several upgrade-kdf processes at once all succeed
+// (they take turns on the vault lock; later ones find nothing to do), and
+// exactly one valid v2 vault.json results, with no temp files.
 func TestConcurrentUpgrades(t *testing.T) {
 	dir, _ := v1Vault(t)
 	vk := vectorVK(t)
@@ -218,12 +290,12 @@ func TestConcurrentUpgrades(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res[i] = lsIn(t, dir, nil)
+			res[i] = upgradeIn(t, dir, nil)
 		}()
 	}
 	wg.Wait()
 	for i, r := range res {
-		if r.code != 0 || r.stderr != "" {
+		if r.code != 0 {
 			t.Errorf("process %d: %+v", i, r)
 		}
 	}
@@ -235,8 +307,8 @@ func TestConcurrentUpgrades(t *testing.T) {
 }
 
 // TestUpgradeYieldsToAConcurrentWriter: if vault.json changes between the
-// unlock and the rename (another passwd), the upgrade gives way and never
-// undoes that change.
+// unlock and the rename (another passwd), the upgrade gives way, never undoes
+// that change, and says so.
 func TestUpgradeYieldsToAConcurrentWriter(t *testing.T) {
 	dir, _ := v1Vault(t)
 	other := mustRead(t, "../../testvectors/vault/vault_v2.json") // a valid vault.json written "meanwhile"
@@ -246,10 +318,10 @@ func TestUpgradeYieldsToAConcurrentWriter(t *testing.T) {
 	defer func() { upgradeTestHook = nil }()
 	var out, errb bytes.Buffer
 	a := &app{stdin: strings.NewReader(vectorPass + "\n"), stdout: &out, stderr: &errb}
-	if code := a.run([]string{"ls", "--vault", dir, "--passphrase-stdin"}); code != 0 {
-		t.Fatalf("exit %d: %s", code, errb.String())
+	if code := a.run([]string{"upgrade-kdf", "--vault", dir, "--passphrase-stdin"}); code == 0 {
+		t.Fatal("succeeded although vault.json changed")
 	}
-	if errb.Len() != 0 {
+	if !strings.Contains(errb.String(), "run upgrade-kdf again") {
 		t.Fatalf("stderr: %s", errb.String())
 	}
 	if !bytes.Equal(other, mustRead(t, filepath.Join(dir, "vault.json"))) {
@@ -258,18 +330,18 @@ func TestUpgradeYieldsToAConcurrentWriter(t *testing.T) {
 	noTemps(t, dir)
 }
 
-// TestUpgradeFailureIsANote: any other failure keeps the command working and
-// the old file in place.
-func TestUpgradeFailureIsANote(t *testing.T) {
+// TestUpgradeFailureKeepsTheOldFile: any failure before the rename leaves
+// vault.json as it was.
+func TestUpgradeFailureKeepsTheOldFile(t *testing.T) {
 	dir, original := v1Vault(t)
 	upgradeTestHook = func() error { return errors.New("injected") }
 	defer func() { upgradeTestHook = nil }()
 	var out, errb bytes.Buffer
 	a := &app{stdin: strings.NewReader(vectorPass + "\n"), stdout: &out, stderr: &errb}
-	if code := a.run([]string{"ls", "--vault", dir, "--passphrase-stdin"}); code != 0 {
-		t.Fatalf("exit %d: %s", code, errb.String())
+	if code := a.run([]string{"upgrade-kdf", "--vault", dir, "--passphrase-stdin"}); code == 0 {
+		t.Fatal("succeeded")
 	}
-	if !strings.Contains(errb.String(), "note: vault.json was not upgraded") || !strings.Contains(errb.String(), "injected") {
+	if !strings.Contains(errb.String(), "injected") || !strings.Contains(errb.String(), "unchanged") {
 		t.Fatalf("stderr: %q", errb.String())
 	}
 	if !bytes.Equal(original, mustRead(t, filepath.Join(dir, "vault.json"))) {
@@ -300,13 +372,14 @@ func TestVaultKeyStdin(t *testing.T) {
 	}
 	fails(t, ndes(t, vectorPass+"\n", "ls", "--vault", dir, "--vault-key-stdin")) // a passphrase is not a key
 
-	// recovery-key --json: what the app runs once per unlock. It upgrades.
+	// recovery-key --json: what the app runs once per unlock. It never
+	// upgrades; it says whether upgrade-kdf would.
 	r = ok(t, ndes(t, vectorPass+"\n", "recovery-key", "--json", "--vault", dir, "--passphrase-stdin"))
-	if r.stdout != `{"type":"recovery-key","key":"`+rk+`"}`+"\n"+`{"type":"end"}`+"\n" {
+	if r.stdout != `{"type":"recovery-key","key":"`+rk+`","kdf_upgrade_available":true}`+"\n"+`{"type":"end"}`+"\n" {
 		t.Fatalf("stdout: %q", r.stdout)
 	}
-	if c := parseVault(t, dir); c.V != 2 {
-		t.Fatal("recovery-key did not upgrade")
+	if !bytes.Equal(original, mustRead(t, filepath.Join(dir, "vault.json"))) {
+		t.Fatal("recovery-key upgraded vault.json")
 	}
 	r = ndes(t, "wrong passphrase\n", "recovery-key", "--json", "--vault", dir, "--passphrase-stdin")
 	if r.code == 0 || r.stdout != `{"type":"error","code":"wrong-passphrase"}`+"\n" {
@@ -318,13 +391,22 @@ func TestVaultKeyStdin(t *testing.T) {
 	unlocksTo(t, dir, "vagabond-unshackle-emporium-acrobat", vectorVK(t))
 }
 
-// TestPasswdRaisesTheCost: passwd on a v1 vault writes v2 at the target.
-func TestPasswdRaisesTheCost(t *testing.T) {
+// TestPasswdKeepsTheCost: passwd keeps the file's version and cost (a v1
+// vault stays v1, readable by older builds); raising it is upgrade-kdf's job.
+func TestPasswdKeepsTheCost(t *testing.T) {
 	dir, _ := v1Vault(t)
 	ok(t, ndes(t, vectorPass+"\nvagabond-unshackle-emporium-acrobat\n", "passwd", "--vault", dir, "--passphrase-stdin"))
-	if c := parseVault(t, dir); c.V != 2 || c.KDF != testKDF {
+	if c := parseVault(t, dir); c.V != 1 || c.KDF != (core.KDFParams{T: 3, MKiB: 65536}) {
 		t.Fatalf("passwd wrote v%d %+v", c.V, c.KDF)
 	}
 	unlocksTo(t, dir, "vagabond-unshackle-emporium-acrobat", vectorVK(t))
 	noTemps(t, dir)
+
+	// And a v2 file keeps its (higher) cost.
+	ok(t, ndesIn(t, "vagabond-unshackle-emporium-acrobat\n", []runOpt{withEnv("NDES_TEST_KDF_MKIB=98304")}, "upgrade-kdf", "--vault", dir, "--passphrase-stdin"))
+	ok(t, ndes(t, "vagabond-unshackle-emporium-acrobat\nsnowplow-canary-ivory-pancreas\n", "passwd", "--vault", dir, "--passphrase-stdin"))
+	if c := parseVault(t, dir); c.V != 2 || c.KDF != (core.KDFParams{T: 3, MKiB: 98304}) {
+		t.Fatalf("passwd wrote v%d %+v", c.V, c.KDF)
+	}
+	unlocksTo(t, dir, "snowplow-canary-ivory-pancreas", vectorVK(t))
 }

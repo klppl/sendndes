@@ -149,8 +149,9 @@ func (a *app) confirmRecoveryKey(vk *[core.KeySize]byte) error {
 }
 
 // unlock reads vault.json through the vault handle and unlocks it: with the
-// passphrase (then raising the KDF cost if it is below newVaultKDF, SPEC 4.6),
-// or with --vault-key-stdin from the vault key in recovery-key form, which
+// passphrase (never rewriting vault.json; an interactive unlock of a vault
+// below newVaultKDF gets a hint to run upgrade-kdf, SPEC 4.6), or with
+// --vault-key-stdin from the vault key in recovery-key form, which
 // runs no KDF (SPEC 4.3 recovery-key unlock).
 func (a *app) unlock(v *dirHandle) (*core.VaultKeys, error) {
 	data, err := v.readConfig()
@@ -181,6 +182,8 @@ func (a *app) unlock(v *dirHandle) (*core.VaultKeys, error) {
 	if err != nil {
 		return nil, err
 	}
-	a.maybeUpgrade(v, data, c, pass, keys)
+	if a.interactive() && a.kdfUpgradeAvailable() {
+		fmt.Fprintln(a.stderr, upgradeHint)
+	}
 	return keys, nil
 }

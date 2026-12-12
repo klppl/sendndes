@@ -52,6 +52,8 @@ commands:
   recover <vault-dir> [--force] [--unverified-key]
                                          rebuild vault.json from the recovery key
   recovery-key                           print the recovery key (needs the passphrase)
+  upgrade-kdf                            raise vault.json's passphrase protection to
+                                         Argon2id 1 GiB (older ndes versions can't read it)
   server-config                          print the inbox server's inbox_pub and K_auth
   sender-config --server <https-url> --label <name> [--json]
                                          pair a phone: print a QR payload and the server tokens-file line
@@ -67,8 +69,6 @@ common flags:
   --passphrase-stdin        read passphrases from stdin, one per line
   --vault-key-stdin         read the vault key (recovery-key form) from stdin
                             instead of the passphrase; no KDF runs (Mac app)
-  --no-upgrade              do not rewrite vault.json after a passphrase unlock
-                            to raise its KDF cost (read-only use)
   --generate-passphrase    generate and show a new passphrase once (init, passwd, recover)
   --allow-weak-passphrase   bypass the strength check for a new passphrase (tests)
 `
@@ -91,8 +91,6 @@ type app struct {
 	// --vault-key-stdin: the first stdin line is the vault key (recovery-key
 	// form) instead of the passphrase, so no KDF runs (the Mac app's session).
 	vaultKeyStdin bool
-	// --no-upgrade: never rewrite vault.json to raise its KDF cost (SPEC 4.6).
-	noUpgrade bool
 	// What unlock read and parsed.
 	config      *core.Config
 	configBytes []byte
@@ -122,6 +120,7 @@ func (a *app) run(args []string) int {
 		"passwd":        a.cmdPasswd,
 		"recover":       a.cmdRecover,
 		"recovery-key":  a.cmdRecoveryKey,
+		"upgrade-kdf":   a.cmdUpgradeKDF,
 		"server-config": a.cmdServerConfig,
 		"sender-config": a.cmdSenderConfig,
 	}
@@ -161,7 +160,6 @@ func (a *app) flags(name string, withVault, newPass bool) *flag.FlagSet {
 	if withVault {
 		fs.StringVar(&a.vault, "vault", "", "vault directory")
 		fs.BoolVar(&a.vaultKeyStdin, "vault-key-stdin", false, "read the vault key instead of the passphrase from stdin")
-		fs.BoolVar(&a.noUpgrade, "no-upgrade", false, "do not raise vault.json's KDF cost after unlocking")
 	}
 	fs.BoolVar(&a.passStdin, "passphrase-stdin", false, "read passphrases from stdin")
 	if newPass {

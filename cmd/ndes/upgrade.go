@@ -5,14 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/klppl/sendndes/core"
 	"golang.org/x/sys/unix"
 )
 
-// newVaultKDF is the Argon2id cost of new vault.json files and the level older
-// ones are raised to after a passphrase unlock (SPEC 4.2, 4.6). Only tests
-// lower it.
+// newVaultKDF is the Argon2id cost of new vault.json files and the level
+// upgrade-kdf raises older ones to (SPEC 4.2, 4.6). Only tests lower it.
 var newVaultKDF = core.DefaultKDF()
 
 // upgradeTestHook, if set (only by tests), runs inside the upgrade after the
@@ -66,36 +66,114 @@ func unchangedSince(v *dirHandle, read []byte) func() error {
 	}
 }
 
-// maybeUpgrade raises vault.json's KDF cost after a successful passphrase
-// unlock (SPEC 4.6): a v1 file, or a v2 file below newVaultKDF, is re-wrapped
-// with a fresh salt and nonce at the new cost. VK, objects and inbox_pub do not
-// change. It never fails the command: a read-only vault or a busy lock is
-// skipped silently, anything else gets a note on stderr.
-func (a *app) maybeUpgrade(v *dirHandle, read []byte, c *core.Config, pass string, keys *core.VaultKeys) {
-	if a.noUpgrade {
-		return
+// upgradeHint is what an interactive passphrase unlock prints for a vault
+// below newVaultKDF. Nothing is rewritten without upgrade-kdf (SPEC 4.6).
+const upgradeHint = "note: this vault uses the older passphrase protection (Argon2id 64 MiB); run `ndes upgrade-kdf` to raise it to 1 GiB (send n*des 0.1.5 and older can't open it afterwards)"
+
+// kdfUpgradeAvailable reports whether the vault.json that unlock read is
+// below newVaultKDF (a v1 file, or a lower t or m_kib).
+func (a *app) kdfUpgradeAvailable() bool {
+	if a.config == nil {
+		return false
 	}
+	_, need := core.UpgradeTarget(a.config, newVaultKDF)
+	return need
+}
+
+// cmdUpgradeKDF raises vault.json's KDF cost after a passphrase unlock (SPEC
+// 4.6): VK is re-wrapped under the same passphrase as a version 2 file with t
+// and m_kib raised to at least newVaultKDF, a fresh salt and a fresh nonce,
+// and vault.json is replaced atomically. Running it again changes nothing.
+func (a *app) cmdUpgradeKDF(args []string) (retErr error) {
+	fs := a.flags("upgrade-kdf", true, false)
+	jsonFlag := fs.Bool("json", false, "one JSON object per line (for the Mac app)")
+	js := jsonLines{a.stdout}
+	defer func() {
+		if *jsonFlag && retErr != nil {
+			js.rec("error", "code", upgradeErrCode(retErr))
+		}
+	}()
+	if _, err := parse(fs, args, 0, 0); err != nil {
+		return err
+	}
+	if a.vaultKeyStdin {
+		return errors.New("upgrade-kdf: needs the passphrase (--passphrase-stdin or the terminal), not --vault-key-stdin")
+	}
+	v, err := a.openVault(a.vaultDir())
+	if err != nil {
+		return err
+	}
+	defer v.Close()
+	pass, err := a.readSecret("Passphrase: ")
+	if err != nil {
+		return err
+	}
+	// Hold the vault lock from before the read to after the rename, so
+	// concurrent runs take turns: a later one finds the file already raised.
+	if err := lockVault(v, true); err != nil {
+		return err
+	}
+	data, err := v.readConfig()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return &notVaultError{msg: fmt.Sprintf("no %s in %s (not a vault?)", core.ConfigFile, display(v.path))}
+		}
+		return fmt.Errorf("%s: %w", core.ConfigFile, err)
+	}
+	c, err := core.ParseConfig(data)
+	if err != nil {
+		return err
+	}
+	keys, err := core.Unlock(c, pass)
+	if err != nil {
+		return err
+	}
+	defer keys.Wipe()
 	target, need := core.UpgradeTarget(c, newVaultKDF)
+	if need {
+		if err := upgradeConfig(v, data, target, pass, keys); err != nil {
+			if errors.Is(err, errConfigChanged) {
+				return fmt.Errorf("%w; nothing written, run upgrade-kdf again", err)
+			}
+			if errors.Is(err, unix.EROFS) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+				return fmt.Errorf("the vault is read-only (%w); nothing written", err)
+			}
+			return fmt.Errorf("%w; vault.json is unchanged", err)
+		}
+	} else {
+		target = c.KDF
+	}
+	if *jsonFlag {
+		if err := js.rec("kdf", "upgraded", need, "t", target.T, "m_kib", target.MKiB); err != nil {
+			return err
+		}
+		return js.rec("end")
+	}
+	msg := "vault.json upgraded to Argon2id t=%d, %d MiB. The passphrase and recovery key are unchanged.\n"
 	if !need {
-		return
+		msg = "vault.json is already at Argon2id t=%d, %d MiB; nothing changed.\n"
 	}
-	err := upgradeConfig(v, read, target, pass, keys)
+	_, err = fmt.Fprintf(a.stdout, msg, target.T, target.MKiB/1024)
+	return err
+}
+
+// upgradeErrCode is jsonErrCode plus the upgrade's own failures.
+func upgradeErrCode(err error) string {
 	switch {
-	case err == nil, errors.Is(err, errVaultBusy), errors.Is(err, errConfigChanged),
-		errors.Is(err, unix.EROFS), errors.Is(err, unix.EACCES), errors.Is(err, unix.EPERM):
-		return
+	case errors.Is(err, errConfigChanged):
+		return "changed"
+	case errors.Is(err, unix.EROFS), errors.Is(err, unix.EACCES), errors.Is(err, unix.EPERM):
+		return "read-only"
 	}
-	fmt.Fprintf(a.stderr, "note: vault.json was not upgraded to the stronger passphrase protection (it still works as it is): %s\n", oneLine(err.Error()))
+	return jsonErrCode(err)
 }
 
 // upgradeConfig replaces vault.json like passwd does (SPEC 4.4): temp file,
-// fsync, read back and unlock with the same passphrase, then one rename. The
-// temp file is created before Argon2id runs, so a read-only vault costs no KDF.
+// fsync, read back and unlock with the same passphrase, a re-read that the file
+// is still the one unlocked, then one rename. The caller holds the vault lock.
+// A signal before the rename removes the temp file and leaves vault.json as it
+// was; after it, the new file is complete.
 func upgradeConfig(v *dirHandle, read []byte, target core.KDFParams, pass string, keys *core.VaultKeys) error {
-	if err := lockVault(v, false); err != nil {
-		return err
-	}
-	defer unix.Flock(v.fd(), unix.LOCK_UN)
 	still := unchangedSince(v, read)
 	if err := still(); err != nil {
 		return err

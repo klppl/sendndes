@@ -895,7 +895,6 @@ func (a *app) cmdPasswd(args []string) error {
 		return err
 	}
 	defer v.Close()
-	a.noUpgrade = true // passwd writes the raised cost itself
 	keys, err := a.unlock(v)
 	if err != nil {
 		return err
@@ -905,9 +904,9 @@ func (a *app) cmdPasswd(args []string) error {
 	if err != nil {
 		return err
 	}
-	// The new file keeps a higher cost and raises a lower one (SPEC 4.4, 4.6).
-	target, _ := core.UpgradeTarget(a.config, newVaultKDF)
-	data, err := core.WrapVaultKey(keys, pass, target)
+	// The new file keeps the old one's version and cost (SPEC 4.4): raising
+	// the cost is upgrade-kdf's job, and needs the user's say-so (SPEC 4.6).
+	data, err := core.RewrapKeepingCost(keys, pass, a.config)
 	if err != nil {
 		return err
 	}
@@ -1154,9 +1153,10 @@ func (a *app) cmdRecoveryKey(args []string) (retErr error) {
 	}
 	defer keys.Wipe()
 	if *jsonFlag {
-		js.rec("recovery-key", "key", core.EncodeRecoveryKey(keys.VK))
-		js.rec("end")
-		return nil
+		if err := js.rec("recovery-key", "key", core.EncodeRecoveryKey(keys.VK), "kdf_upgrade_available", a.kdfUpgradeAvailable()); err != nil {
+			return err
+		}
+		return js.rec("end")
 	}
 	_, err = fmt.Fprintln(a.stdout, core.EncodeRecoveryKey(keys.VK))
 	return err

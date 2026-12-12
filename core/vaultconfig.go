@@ -272,27 +272,39 @@ func CreateVault(passphrase string, p KDFParams) (vaultJSON []byte, keys *VaultK
 
 // WrapVaultKey builds a version 2 vault.json for keys under passphrase with
 // KDF parameters p, a fresh random salt and a fresh random wrap nonce (SPEC
-// 4.4, 4.5 step 3, 4.6). VK and inbox_pub are those of keys.
+// 4.3 init, 4.5 step 3, 4.6). VK and inbox_pub are those of keys.
 func WrapVaultKey(keys *VaultKeys, passphrase string, p KDFParams) ([]byte, error) {
+	return wrapAs(VaultConfigVersion, p, keys, passphrase)
+}
+
+// RewrapKeepingCost builds a vault.json for keys under passphrase with the
+// version and KDF parameters of c, a fresh random salt and a fresh random wrap
+// nonce (passwd, SPEC 4.4: changing the passphrase never changes the format,
+// so tools that read the old file still read the new one).
+func RewrapKeepingCost(keys *VaultKeys, passphrase string, c *Config) ([]byte, error) {
+	return wrapAs(c.V, c.KDF, keys, passphrase)
+}
+
+func wrapAs(v int, p KDFParams, keys *VaultKeys, passphrase string) ([]byte, error) {
 	salt := make([]byte, SaltSize)
 	nonce := make([]byte, NonceSize)
 	randomBytes(salt)
 	randomBytes(nonce)
-	return writeAndVerifyConfig(p, passphrase, &keys.VK, salt, nonce, &keys.InboxPub)
+	return writeAndVerifyConfig(v, p, passphrase, &keys.VK, salt, nonce, &keys.InboxPub)
 }
 
 // writeAndVerifyConfig builds vault.json, parses the bytes back and checks
 // that they open to vk with the KEK just derived. It runs Argon2id once; the
 // caller's read-back of the written file runs it again from scratch.
-func writeAndVerifyConfig(p KDFParams, passphrase string, vk *[KeySize]byte, salt, nonce []byte, inboxPub *[KeySize]byte) ([]byte, error) {
-	if !p.Valid() {
+func writeAndVerifyConfig(v int, p KDFParams, passphrase string, vk *[KeySize]byte, salt, nonce []byte, inboxPub *[KeySize]byte) ([]byte, error) {
+	if !(v == 1 && p == v1KDF) && !(v == 2 && p.Valid()) {
 		return nil, fmt.Errorf("%w: KDF parameters out of bounds", ErrUnsupported)
 	}
 	pass, err := normalizePassphrase(passphrase)
 	if err != nil {
 		return nil, err
 	}
-	c, kek := newConfig(VaultConfigVersion, p, pass, vk, salt, nonce, inboxPub)
+	c, kek := newConfig(v, p, pass, vk, salt, nonce, inboxPub)
 	clear(pass)
 	defer clear(kek[:])
 	data := c.Marshal()
