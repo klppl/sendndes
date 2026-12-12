@@ -73,8 +73,9 @@ final class IntegrationTests: XCTestCase {
         XCTAssertFalse(ok); XCTAssertEqual(m.passphraseMessage, "The current passphrase is wrong.")
         ok = await m.changePassphrase(current: passphrase, new: newPass, repeated: "different")
         XCTAssertFalse(ok); XCTAssertEqual(m.passphraseMessage, "The two new passphrases are different.")
-        ok = await m.changePassphrase(current: passphrase, new: "short", repeated: "short")
-        XCTAssertFalse(ok); XCTAssertEqual(m.passphraseMessage, "Use at least 12 characters.")
+        // Weak passphrases only warn in the form; an empty one is refused.
+        ok = await m.changePassphrase(current: passphrase, new: "", repeated: "")
+        XCTAssertFalse(ok); XCTAssertEqual(m.passphraseMessage, "Type a new passphrase.")
         ok = await m.changePassphrase(current: passphrase, new: newPass, repeated: newPass)
         XCTAssertTrue(ok, m.passphraseMessage ?? "nil")
         XCTAssertEqual(env.biometric.saved[m.vaultPath], newPass, "Touch ID holds the new passphrase")
@@ -113,8 +114,8 @@ final class IntegrationTests: XCTestCase {
         let pw = "snowplow-canary-ivory-pancreas"
         await m.createVault(at: folder, passphrase: pw, repeated: "different")
         XCTAssertEqual(m.createMessage, "The two passphrases are different.")
-        await m.createVault(at: folder, passphrase: "short", repeated: "short")
-        XCTAssertEqual(m.createMessage, "Use at least 12 characters.")
+        await m.createVault(at: folder, passphrase: "", repeated: "")
+        XCTAssertEqual(m.createMessage, "Type a passphrase.")
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
         XCTAssertNil(m.recoveryKey)
 
