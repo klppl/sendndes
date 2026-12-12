@@ -29,17 +29,23 @@ re-encrypt vectors from fixed values are compiled out.
   `Clibsodium` only, pinned to revision
   `cfd195c76882aa9b997560ca7cb95d72fbf5db00` (bundles libsodium 1.0.22 as a
   prebuilt xcframework with macOS and iOS slices). Used **only** for
-  `crypto_pwhash` with `crypto_pwhash_alg_argon2id13()`, opslimit 3, memlimit
-  67108864 bytes, 16-byte salt, 32-byte output; libsodium's Argon2id always
+  `crypto_pwhash` with `crypto_pwhash_alg_argon2id13()`, opslimit `t` and
+  memlimit `m_kib` × 1024 bytes from vault.json (checked against the SPEC 4.2
+  bounds first; v1: 3 and 64 MiB, new vaults: 3 and 1 GiB), 16-byte salt,
+  32-byte output; libsodium's Argon2id always
   uses one lane (p = 1). The Swift `Sodium` wrapper is not used, so the
   passphrase is passed to C without extra copies.
 
 ## API outline
 
-- `VaultConfig.parse(_:)`, `serialized()`: strict vault.json.
+- `VaultConfig.parse(_:)`, `serialized()`: strict vault.json, version 1 or 2
+  (`version`, `kdf`); `upgradeTarget(_:)` says whether a passphrase unlock
+  should rewrite it (SPEC 4.6).
 - `Vault.unlock(vaultJSON:passphrase:)` / `(vaultJSON:passphraseUTF8:)`: runs
-  Argon2id. `Vault.create(passphrase:)` and `makeVaultJSON(passphrase:)`
-  (passwd, recover) also run it. Nothing else does.
+  Argon2id at the file's cost. `Vault.create(passphrase:kdf:)` and
+  `makeVaultJSON(passphrase:kdf:)` (passwd, recover, upgrade) also run it and
+  write version 2 (default `KDFParams.default`, t = 3, 1 GiB). Nothing else
+  does.
 - `Vault(vk:vaultJSON:)`: raw VK, no Argon2 (File Provider via Keychain,
   SPEC 9). `exportVK()` returns the bytes to store.
 - `Vault(recoveryKey:)`, `vault.recoveryKey`,
@@ -132,7 +138,7 @@ Honest limits:
   turned into a `SymmetricKey`.
 - **Copies the code cannot reach:** copy-on-write may have duplicated an array
   before it is wiped; CryptoKit and Foundation make internal copies; the
-  64 MiB Argon2 work area belongs to libsodium.
+  Argon2 work area (64 MiB to 4 GiB) belongs to libsodium.
 - **Plaintext chunks** are ordinary `Data` and are not wiped.
 - Nothing is `mlock`ed, so key material can reach swap.
 - The base32 recovery-key decoder branches on character class, which is a
