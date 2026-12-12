@@ -10,24 +10,29 @@ import Foundation
 ///   - `outbox/` directory: background URLSession (`nsurlsessiond`) and background-woken app must traverse it while locked.
 ///   - `.lock`: cross-process `flock` file must be openable during background upload completion while locked.
 ///   - `<id>.inb`: Padmé-padded ciphertext streamed by background URLSession while locked.
-///   - `queue.json`: minimal upload scheduler state (random `id`, padded `sealedSize`, `pairingFP`, retry/session state,
-///     `wifiOnly`, and locked-mode completion timestamps — no file names, no exact sizes, no item categories).
+///   - `queue.json`: minimal upload scheduler state: the random `id` (the server's inbox file name), padded `sealedSize`
+///     (its `Content-Length`), a random local history id, the random local pairing generation, retry/session state, the
+///     last-change time, `wifiOnly`, and locked-mode completion timestamps. No file names, no exact sizes, no item
+///     categories, no creation time and no pairing fingerprint or key-derived value (R4-X-04). The id and padded size
+///     still let someone holding the phone after first unlock match a waiting file with a file on the server.
+///
+/// Identity change (R4-X-04): `replaceIdentity` cancels live uploads, empties the queue and deletes every sealed file and
+/// item record under the cross-process lock, and changes the pairing in the same locked step.
 public final class Outbox: @unchecked Sendable {
     public struct UploadJob: Equatable, Sendable {
         public let id: String
         public let sealedSize: Int64
-        public let pairingFP: String?
+        public let pairing: String
     }
 
     private struct QueueEntry: Codable, Equatable {
         let id: String
         let localID: UUID
         let sealedSize: Int64
-        let pairingFP: String?
+        let pairing: String
         var state: SealedItem.State
         var failure: SealedItem.FailureReason?
         var attempts: Int
-        let createdAt: Date
         var updatedAt: Date
         var session: String?
         var notBefore: Date?
@@ -98,14 +103,15 @@ public final class Outbox: @unchecked Sendable {
     // MARK: Items
 
     /// Adds a freshly sealed file (already moved to `sealedURL(id)`).
-    public func add(id: String, kind: ItemKind, sizeClass: SizeClass, sealedSize: Int64, pairingFP: String? = nil) throws -> SealedItem {
+    public func add(id: String, kind: ItemKind, sizeClass: SizeClass, sealedSize: Int64, pairing: String) throws -> SealedItem {
         guard Self.validID(id) else { throw OutboxError.badID }
         let t = now()
         let localID = UUID()
         let item = SealedItem(id: id, localID: localID, kind: kind, sizeClass: sizeClass, sealedSize: sealedSize,
-                              state: .sealed, failure: nil, attempts: 0, createdAt: t, updatedAt: t, pairingFP: pairingFP)
-        let entry = QueueEntry(id: id, localID: localID, sealedSize: sealedSize, pairingFP: pairingFP,
-                               state: .sealed, failure: nil, attempts: 0, createdAt: t, updatedAt: t, session: nil, notBefore: nil)
+                              state: .sealed, failure: nil, attempts: 0, createdAt: t, updatedAt: t, pairing: pairing)
+        // Queue order is the order of adding: no creation time is kept in Class C.
+        let entry = QueueEntry(id: id, localID: localID, sealedSize: sealedSize, pairing: pairing,
+                               state: .sealed, failure: nil, attempts: 0, updatedAt: t, session: nil, notBefore: nil)
         lock.lock(); defer { lock.unlock() }
         do {
             try writeItem(item)
@@ -148,8 +154,7 @@ public final class Outbox: @unchecked Sendable {
         let running = q.entries.filter { $0.state == .uploading }.count
         let ready = q.entries
             .filter { $0.state == .sealed && ($0.notBefore.map { $0 <= t } ?? true) }
-            .sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
-            .map { UploadJob(id: $0.id, sealedSize: $0.sealedSize, pairingFP: $0.pairingFP) }
+            .map { UploadJob(id: $0.id, sealedSize: $0.sealedSize, pairing: $0.pairing) }
         return (running, ready)
     }
 
@@ -346,6 +351,30 @@ public final class Outbox: @unchecked Sendable {
         reconcileLocked()
     }
 
+    /// The pairing identity changes (pairing again, or removing the pairing): in one step under the cross-process
+    /// lock, `cancelTransfers` stops every live background upload, every waiting, running and failed item of the old
+    /// identity is deleted (queue entry, `<id>.inb`, `<id>.json`, half-sealed temp files) with a "discarded" history
+    /// entry, and then `change` swaps or removes the pairing. No other process sees new secrets next to the old queue,
+    /// or the old queue without its sealed files. A share extension that sealed under the old pairing after this
+    /// carries the old generation, and `UploadCoordinator` discards that item instead of sending it.
+    public func replaceIdentity(cancelTransfers: () -> Void, change: () throws -> Void) rethrows {
+        lock.lock(); defer { lock.unlock() }
+        cancelTransfers()
+        var q = readQueue()
+        let t = now()
+        for entry in q.entries {
+            recordHistoryLocked(entry: entry, status: .discarded, date: t, queue: &q)
+        }
+        q.entries = []
+        try? writeQueue(q)
+        for u in (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] {
+            let n = u.lastPathComponent
+            let itemRecord = n.hasSuffix(".json") && Self.validID(String(n.dropLast(5)))
+            if n.hasSuffix(".inb") || n.hasPrefix(".sealing-") || itemRecord { try? fm.removeItem(at: u) }
+        }
+        try change()
+    }
+
     /// Everything: sealed files, items, queue and history ("Remove configuration").
     public func wipeAll() {
         lock.lock(); defer { lock.unlock() }
@@ -489,7 +518,7 @@ public final class Outbox: @unchecked Sendable {
     }
 
     private func writeQueue(_ q: QueueState) throws {
-        // Class C (afterFirstUnlock): background uploads need the queue of random ids, pairingFP, retry timers,
+        // Class C (afterFirstUnlock): background uploads need the queue of random ids, the pairing generation, retry timers,
         // wifiOnly flag, and locked completion timestamps while the phone is locked.
         let data = try JSONEncoder.outbox.encode(q)
         try files.write(data, to: queueURL, level: .afterFirstUnlock)

@@ -58,8 +58,9 @@ public final class UploadCoordinator: @unchecked Sendable {
         var running = snapshot.running
         for it in snapshot.ready {
             if running >= maxParallel { break }
-            // A file is only ever sent to the server it was locked for.
-            if let fp = it.pairingFP, fp != p.fingerprint { outbox.apply(.failed(.pairedElsewhere), to: it.id); continue }
+            // A file is only ever sent with the pairing it was locked for. One sealed under an old pairing (a share
+            // extension that loaded it before the phone paired again) is purged, never sent (R4-X-04).
+            if it.pairing != p.generation { outbox.discard(it.id); continue }
             guard let req = UploadRequest.make(server: p.server, id: it.id, token: p.token, length: it.sealedSize, allowsCellular: !wifiOnly()) else { continue }
             guard outbox.markUploading(it.id, session: session) else { continue }
             transport.start(UploadTask(id: it.id, fileURL: outbox.sealedURL(it.id), request: req))

@@ -92,7 +92,7 @@ public struct SealedItem: Codable, Equatable, Sendable, Identifiable {
     public enum State: String, Codable, Sendable { case sealed, uploading, stored, failed }
 
     public enum FailureReason: String, Codable, Sendable {
-        case tokenRejected, conflict, serverFull, tooLargeForServer, rejectedByServer, fileMissing, unexpected, pairedElsewhere
+        case tokenRejected, conflict, serverFull, tooLargeForServer, rejectedByServer, fileMissing, unexpected
 
         public var message: String {
             switch self {
@@ -103,7 +103,6 @@ public struct SealedItem: Codable, Equatable, Sendable, Identifiable {
             case .rejectedByServer: return "The server did not accept the file."
             case .fileMissing: return "The encrypted file is gone from this phone."
             case .unexpected: return "The server's answer was not what send n*des expects (a login page or a redirect in front of it?). The file is kept; try again."
-            case .pairedElsewhere: return "This file was locked for a different server or vault than the one this phone is paired with now. Discard it and share it again."
             }
         }
     }
@@ -123,8 +122,9 @@ public struct SealedItem: Codable, Equatable, Sendable, Identifiable {
     public var attempts: Int
     public let createdAt: Date
     public var updatedAt: Date
-    /// The check value of the pairing it was locked for: a file is only ever sent to the server it was locked for.
-    public var pairingFP: String?
+    /// The generation of the pairing it was locked for (`Pairing.generation`): a file is only ever sent with the
+    /// pairing it was locked for.
+    public var pairing: String?
     /// Which background session owns the running upload ("app" or "share").
     public var session: String?
     /// After a 429 or a 5xx the item waits until this time.

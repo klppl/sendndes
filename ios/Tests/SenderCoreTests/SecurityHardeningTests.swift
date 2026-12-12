@@ -138,7 +138,7 @@ final class LockableSecrets: SecretStoring, @unchecked Sendable {
             let id = String(format: "%032x", i + 1)
             try pattern(2048, seed: UInt8(i + 1)).write(to: outbox.sealedURL(id))
             try prot.protect(outbox.sealedURL(id), level: .afterFirstUnlock)
-            return try outbox.add(id: id, kind: kind, sizeClass: .under100KB, sealedSize: 2048)
+            return try outbox.add(id: id, kind: kind, sizeClass: .under100KB, sealedSize: 2048, pairing: store.loadUploadInfo()!.generation)
         }
 
         // Pre-lock: record one completed item in Class A history.json so we can prove locked completions

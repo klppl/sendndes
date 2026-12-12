@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import NdesCore
 
-/// The paired configuration: what is not secret (address, label, fingerprint) lives in the shared container,
+/// The paired configuration: what is not secret (address, labels, fingerprint, generation) lives in the shared container,
 /// the secrets and this phone's device_id in the Keychain. Both the app and the share extension read it; only the
 /// app writes it.
 public struct Pairing: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
@@ -18,6 +18,25 @@ public struct Pairing: Equatable, Sendable, CustomStringConvertible, CustomDebug
     /// This phone's own sender key K_auth_d.
     public let kAuth: [UInt8]
     public let token: String
+    /// The name the server gave this phone's token when it approved it (`label` in the pair status). It is `label`,
+    /// or `label-2` and so on when the server already had a device by that name.
+    public let serverLabel: String
+    /// A random tag made each time this phone pairs (16 hex). The outbox remembers it for each waiting file, so a file
+    /// locked under one pairing is never sent with another. It is local only: not derived from a key, never sent.
+    public let generation: String
+
+    public init(server: ServerURL, label: String, fingerprint: String, deviceID: DeviceID, inboxPub: [UInt8], kAuth: [UInt8],
+                token: String, serverLabel: String? = nil, generation: String = PairingStore.newGeneration()) {
+        self.server = server
+        self.label = label
+        self.fingerprint = fingerprint
+        self.deviceID = deviceID
+        self.inboxPub = inboxPub
+        self.kAuth = kAuth
+        self.token = token
+        self.serverLabel = serverLabel ?? label
+        self.generation = generation
+    }
 
     /// The sealer for this phone: it seals every file as this device.
     public func makeSealer() -> InboxSealer { InboxSealer(inboxPub: inboxPub, deviceID: deviceID, kAuthBytes: kAuth) }
@@ -25,8 +44,33 @@ public struct Pairing: Equatable, Sendable, CustomStringConvertible, CustomDebug
 
 public struct PublicPairing: Codable, Equatable, Sendable {
     public let url: String
+    /// The device name from the pairing code (the vault files this phone's items under `Inbox/<label>/`).
     public let label: String
     public let fp: String
+    /// The name the server uses for this phone's token (it may carry a `-2` suffix).
+    public let serverLabel: String
+    /// See `Pairing.generation`.
+    public let gen: String
+
+    public init(url: String, label: String, fp: String, serverLabel: String, gen: String) {
+        self.url = url
+        self.label = label
+        self.fp = fp
+        self.serverLabel = serverLabel
+        self.gen = gen
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        url = try c.decode(String.self, forKey: .url)
+        label = try c.decode(String.self, forKey: .label)
+        fp = try c.decode(String.self, forKey: .fp)
+        serverLabel = try c.decode(String.self, forKey: .serverLabel)
+        gen = try c.decode(String.self, forKey: .gen)
+        guard PairingStore.validServerLabel(serverLabel), PairingStore.validGeneration(gen) else {
+            throw DecodingError.dataCorruptedError(forKey: .gen, in: c, debugDescription: "bad pairing.json")
+        }
+    }
 }
 
 public final class PairingStore: @unchecked Sendable {
@@ -43,10 +87,36 @@ public final class PairingStore: @unchecked Sendable {
 
     private var publicURL: URL { directory.appendingPathComponent(Self.fileName) }
 
-    /// Saves a pairing with the upload token the server gave this phone. It replaces whatever was paired before
-    /// completely: the old token, device_id and sender key are deleted first, so nothing of the old identity is left.
-    public func save(_ p: SenderPayload, token: String) throws {
+    /// A fresh pairing generation: 8 random bytes, lowercase hex.
+    public static func newGeneration() -> String {
+        var rng = SystemRandomNumberGenerator()
+        return (0..<8).map { _ in UInt8.random(in: .min ... .max, using: &rng) }.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func validGeneration(_ s: String) -> Bool {
+        s.utf8.count == 16 && s.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
+    }
+
+    /// The server's token label rule (ndesd `validTokenLabel`): 1 to 32 characters, letters and digits, and `.`, `_`
+    /// and `-` after the first, no `..`.
+    public static func validServerLabel(_ s: String) -> Bool {
+        let b = Array(s.utf8)
+        guard (1...32).contains(b.count), !s.contains("..") else { return false }
+        for (i, c) in b.enumerated() {
+            let alnum = (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || (c >= 0x30 && c <= 0x39)
+            if !alnum && (i == 0 || (c != 0x2E && c != 0x5F && c != 0x2D)) { return false }
+        }
+        return true
+    }
+
+    /// Saves a pairing with the upload token the server gave this phone, and the name the server gave it
+    /// (`serverLabel`, the payload's label when nil). It replaces whatever was paired before completely: the old token,
+    /// device_id and sender key are deleted first, so nothing of the old identity is left, and the pairing gets a new
+    /// generation. Call it inside `Outbox.replaceIdentity` so the old identity's waiting files go in the same step.
+    public func save(_ p: SenderPayload, token: String, serverLabel: String? = nil) throws {
         guard !token.isEmpty else { throw SecretStoreError(status: -50) }
+        let serverLabel = serverLabel ?? p.label
+        guard Self.validServerLabel(serverLabel) else { throw SecretStoreError(status: -50) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // Class C (afterFirstUnlock): background URLSession uploads must traverse config/ to read pairing.json while locked.
         try files.protect(directory, level: .afterFirstUnlock)
@@ -58,8 +128,8 @@ public final class PairingStore: @unchecked Sendable {
         try secrets.write(.deviceID, Data(p.deviceID.rawBytes))
         try secrets.write(.kAuth, Data(p.kAuth))
         try secrets.write(.inboxPub, Data(p.inboxPub))
-        let pub = PublicPairing(url: p.server.canonical, label: p.label, fp: p.fingerprint)
-        // Class C (afterFirstUnlock): background uploads need the server address and pairing fingerprint while locked.
+        let pub = PublicPairing(url: p.server.canonical, label: p.label, fp: p.fingerprint, serverLabel: serverLabel, gen: Self.newGeneration())
+        // Class C (afterFirstUnlock): background uploads need the server address and the pairing generation while locked.
         try files.write(try JSONEncoder().encode(pub), to: publicURL, level: .afterFirstUnlock)
     }
 
@@ -87,7 +157,8 @@ public final class PairingStore: @unchecked Sendable {
         // pairing, never pass.
         let fp = PairingStore.fingerprint(url: pub.url, inboxPub: [UInt8](k), deviceID: device, kAuth: [UInt8](a), label: pub.label)
         guard fp == pub.fp else { return .notPaired }
-        return .paired(Pairing(server: server, label: pub.label, fingerprint: pub.fp, deviceID: device, inboxPub: [UInt8](k), kAuth: [UInt8](a), token: token))
+        return .paired(Pairing(server: server, label: pub.label, fingerprint: pub.fp, deviceID: device, inboxPub: [UInt8](k), kAuth: [UInt8](a),
+                               token: token, serverLabel: pub.serverLabel, generation: pub.gen))
     }
 
     public func load() -> Pairing? {
@@ -107,15 +178,15 @@ public final class PairingStore: @unchecked Sendable {
         return true
     }
 
-    /// What an upload needs: the address, the token (readable after the first unlock) and the check value. Not the
-    /// sealing keys, which are only readable while the phone is unlocked.
-    public struct UploadInfo: Equatable, Sendable { public let server: ServerURL; public let token: String; public let fingerprint: String }
+    /// What an upload needs: the address, the token (readable after the first unlock) and the pairing generation. Not
+    /// the sealing keys, which are only readable while the phone is unlocked.
+    public struct UploadInfo: Equatable, Sendable { public let server: ServerURL; public let token: String; public let generation: String }
 
     public func loadUploadInfo() -> UploadInfo? {
         guard let data = try? files.read(from: publicURL, level: .afterFirstUnlock), let pub = try? JSONDecoder().decode(PublicPairing.self, from: data),
               pub.fp.utf8.count == 16, let server = try? ServerURL.parse(pub.url), server.canonical == pub.url,
               let t = try? secrets.read(.token), let token = String(data: t, encoding: .utf8), !token.isEmpty else { return nil }
-        return UploadInfo(server: server, token: token, fingerprint: pub.fp)
+        return UploadInfo(server: server, token: token, generation: pub.gen)
     }
 
     /// SPEC 6.4: the first 8 bytes of SHA-256( u16be len(url) | url | inbox_pub | device_id | k_auth | u16be len(label) | label ),
@@ -140,7 +211,8 @@ public final class PairingStore: @unchecked Sendable {
         return try? JSONDecoder().decode(PublicPairing.self, from: data)
     }
 
-    /// Removes the secrets, the device_id and the saved address. The caller also clears the outbox and the history.
+    /// Removes the secrets, the device_id and the saved address. Call it inside `Outbox.replaceIdentity`; the caller
+    /// also clears the history.
     public func remove() throws {
         try secrets.deleteAll()
         try? FileManager.default.removeItem(at: publicURL)

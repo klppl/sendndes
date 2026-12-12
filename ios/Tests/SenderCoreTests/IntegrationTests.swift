@@ -130,7 +130,8 @@ final class Env: @unchecked Sendable {
         let payload = try Env.deviceAdd(bin: env.bin, vault: env.vault, pass: env.pass, label: "iphone-x")
         #expect(payload.label == "iphone-x" && payload.server.canonical == "https://inbox.example.com")
         let server = env.pairing.server   // the loopback address stands in for the https one
-        guard case .success(let req) = await PairClient.request(server: server, label: payload.label) else { Issue.record("request refused"); return }
+        // The server already has a token named iphone-1: it names this one iphone-1-2 and says so in the status.
+        guard case .success(let req) = await PairClient.request(server: server, label: "iphone-1") else { Issue.record("request refused"); return }
         #expect(req.code.count == 6)
         // The owner sees the same code and approves.
         func owner(_ method: String, _ path: String) async throws -> (Int, Data) {
@@ -144,8 +145,9 @@ final class Env: @unchecked Sendable {
         #expect(c1 == 200 && String(decoding: pending, as: UTF8.self).contains(req.code))
         guard case .success(.pending) = await PairClient.status(server: server, request: req) else { Issue.record("not pending"); return }
         #expect(try await owner("POST", "/v1/pair/\(req.id)/approve").0 == 200)
-        guard case .success(.approved(let token)) = await PairClient.status(server: server, request: req) else { Issue.record("not approved"); return }
+        guard case .success(.approved(let token, let serverLabel)) = await PairClient.status(server: server, request: req) else { Issue.record("not approved"); return }
         #expect(token.count == 43)
+        #expect(serverLabel == "iphone-1-2", "the phone keeps the name the server chose")
         // The token works for uploading and for nothing else, and is released only once.
         var ping = UploadRequest.ping(server: server, token: token)!
         ping.timeoutInterval = 10
@@ -156,9 +158,10 @@ final class Env: @unchecked Sendable {
         if case .success = await PairClient.status(server: server, request: req) { Issue.record("the token was released twice") }
         // Save it like the app does, and the phone can seal and upload as its own device.
         let store = PairingStore(directory: env.dir.appendingPathComponent("cfg"), secrets: MemorySecrets())
-        try store.save(payload, token: token)
+        try store.save(payload, token: token, serverLabel: serverLabel)
         let saved = try #require(store.load())
         #expect(saved.token == token && saved.deviceID == payload.deviceID && saved.fingerprint == payload.fingerprint)
+        #expect(saved.serverLabel == "iphone-1-2" && saved.label == "iphone-x" && store.publicInfo()?.serverLabel == "iphone-1-2")
         let outbox = try Outbox(directory: env.dir.appendingPathComponent("outbox"))
         let item = try ShareSealer(pairing: saved, outbox: outbox, folder: "iPhone").seal(data: Data("paired by approval".utf8), suggestedName: "hello.txt")
         let sealed = try Data(contentsOf: outbox.sealedURL(item.id))
@@ -238,7 +241,7 @@ final class Env: @unchecked Sendable {
         #expect(try await env.upload(item, outbox: outbox) == 201)
         // Replay the same bytes under the same id: the server says it is already stored.
         try FileManager.default.copyItem(at: keep, to: outbox.sealedURL(item.id))
-        _ = try outbox.add(id: item.id, kind: item.kind, sizeClass: item.sizeClass, sealedSize: item.sealedSize)
+        _ = try outbox.add(id: item.id, kind: item.kind, sizeClass: item.sizeClass, sealedSize: item.sealedSize, pairing: env.pairing.generation)
         #expect(try await env.upload(item, outbox: outbox) == 200)
         #expect(try FileManager.default.contentsOfDirectory(atPath: env.inbox.path).count == 1)
         // An upload token cannot list, read or delete.
