@@ -4,14 +4,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
+	"os"
+	"slices"
 
 	"github.com/klppl/sendndes/core"
 )
 
+type openVaultFile func(string) (*os.File, int64, error)
+
 // readRecord reads one state record file through the vault handle. A file
 // longer than a record is read only far enough to know that.
-func readRecord(v *dirHandle, f vaultFile) ([]byte, error) {
-	r, _, err := v.openFileRel(f.rel)
+func readRecord(open openVaultFile, f vaultFile) ([]byte, error) {
+	r, _, err := open(f.rel)
 	if err != nil {
 		return nil, err
 	}
@@ -26,7 +31,7 @@ func loadState(v *dirHandle, s *scan, keys *core.VaultKeys) (*core.State, []stri
 	st := &core.State{}
 	var problems []string
 	for _, f := range s.records {
-		data, err := readRecord(v, f)
+		data, err := readRecord(v.openFileRel, f)
 		if err == nil {
 			var rec core.Record
 			if rec, err = core.OpenRecord(data, f.id, keys); err == nil {
@@ -53,20 +58,48 @@ func (a *app) vaultState(v *dirHandle, keys *core.VaultKeys) (*scan, *core.State
 	return s, st, nil
 }
 
-// vaultSamples reads what a vault key is checked against (SPEC 4.3, 4.5):
-// every state record and the start of every object. A file that cannot be
-// read still counts as an unreadable one.
-func vaultSamples(v *dirHandle, s *scan) core.RecoverySamples {
-	var out core.RecoverySamples
-	for _, f := range s.records {
-		data, _ := readRecord(v, f)
-		out.Records = append(out.Records, core.RecordSample{Data: data, ID: f.id})
+// vaultSamples reads state records and object headers on demand. A file that
+// cannot be read still counts as a sample that failed authentication.
+func vaultSamples(open openVaultFile, s *scan) (iter.Seq[core.RecordSample], iter.Seq[core.ObjectSample]) {
+	records := func(yield func(core.RecordSample) bool) {
+		for _, f := range s.records {
+			data, _ := readRecord(open, f)
+			if !yield(core.RecordSample{Data: data, ID: f.id}) {
+				return
+			}
+		}
 	}
-	for _, f := range s.objects {
-		p, size := readPrefix(v, f.rel, 86)
-		out.Objects = append(out.Objects, core.ObjectSample{Prefix: p, Size: size, ID: f.id})
+	objects := func(yield func(core.ObjectSample) bool) {
+		for _, f := range s.objects {
+			p, size := readPrefix(open, f.rel, 86)
+			if !yield(core.ObjectSample{Prefix: p, Size: size, ID: f.id}) {
+				return
+			}
+		}
 	}
-	return out
+	return records, objects
+}
+
+// Recovery reports counts, so it checks every sample.
+func recoverySamples(v *dirHandle, s *scan) core.RecoverySamples {
+	records, objects := vaultSamples(v.openFileRel, s)
+	return core.RecoverySamples{Records: slices.Collect(records), Objects: slices.Collect(objects)}
+}
+
+// readPrefix returns up to the first n bytes of a regular vault file and its
+// size, or nothing if it cannot be read.
+func readPrefix(open openVaultFile, rel string, n int) ([]byte, int64) {
+	r, size, err := open(rel)
+	if err != nil {
+		return nil, 0
+	}
+	defer r.Close()
+	b := make([]byte, min(int64(n), size)) // never more than the file has
+	k, err := io.ReadFull(r, b)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		return nil, 0
+	}
+	return b[:k], size
 }
 
 // writeRecord seals rec and writes it as a new file under state/, creating

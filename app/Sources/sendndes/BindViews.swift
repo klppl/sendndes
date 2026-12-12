@@ -162,12 +162,12 @@ struct RecoveryUnlockSheet: View {
     private func finish() { key = ""; close() }
 }
 
-/// After a recovery-key unlock: set a new passphrase (this removes a binding to another Mac), and optionally
-/// bind the vault to this Mac again.
+/// Set a new passphrase and choose the binding after a recovery-key unlock.
 struct NewPassphraseSheet: View {
     @Bindable var model: AppModel
     @State private var draft = NewPassphraseDraft()
     @State private var bindAgain = true
+    @State private var confirmUnbound = false
     @State private var allowLoginKeychain = false
 
     var body: some View {
@@ -176,12 +176,12 @@ struct NewPassphraseSheet: View {
             Text("You opened the vault with the recovery key. Choose a passphrase for everyday unlocking. Your files and your recovery key stay the same.")
                 .label(.body).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
             if model.vaultBound == true {
-                Text(model.deviceKeyHere ? "This Mac keeps its existing binding." : "The new passphrase removes the binding to the other Mac.")
+                Text(model.deviceKeyHere ? "This Mac keeps its existing binding." : bindHere ? "The new passphrase binds the vault to this Mac." : "The new passphrase removes the binding to the other Mac.")
                     .label(.callout).foregroundStyle(Theme.inkSoft).fixedSize(horizontal: false, vertical: true)
             }
             NewPassphraseFields(draft: $draft, submit: save).disabled(model.changingPassphrase)
             if model.bindAvailable && !model.deviceKeyHere {
-                Toggle("Bind the vault to this Mac afterwards", isOn: $bindAgain).toggleStyle(.checkbox)
+                Toggle("Bind the vault to this Mac", isOn: $bindAgain).toggleStyle(.checkbox)
                 if bindAgain {
                     if model.bindingNeedsLoginKeychain {
                         Text(BindSection.loginKeychainWarning).foregroundStyle(Theme.tomatoText)
@@ -191,13 +191,20 @@ struct NewPassphraseSheet: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            if model.recoveryBindingMissing {
+                Text("This Mac previously bound the vault. The binding is missing from vault.json.")
+                    .foregroundStyle(Theme.tomatoText)
+                if !bindHere {
+                    Toggle("Save an unbound vault anyway", isOn: $confirmUnbound).toggleStyle(.checkbox)
+                }
+            }
             if let m = model.newPassphraseMessage { Text(verbatim: m).font(.callout) }
             if let m = model.bindMessage { Text(verbatim: m).font(.callout) }
             HStack {
                 Spacer()
                 Button("Later") { model.dismissNewPassphrase() }.keyboardShortcut(.cancelAction).disabled(model.changingPassphrase)
                 Button(model.changingPassphrase ? "Saving…" : "Set passphrase") { save() }.keyboardShortcut(.defaultAction)
-                    .disabled(!draft.ready || model.changingPassphrase || (requiresKeychainConsent && !allowLoginKeychain))
+                    .disabled(!draft.ready || model.changingPassphrase || (requiresKeychainConsent && !allowLoginKeychain) || requiresUnboundConsent)
             }
         }
         .padding(24).frame(width: 540)
@@ -206,15 +213,21 @@ struct NewPassphraseSheet: View {
         .onAppear { if draft.passphrase.isEmpty { draft.generate() } }
     }
 
+    private var bindHere: Bool { model.bindAvailable && bindAgain }
+
+    private var requiresUnboundConsent: Bool {
+        model.recoveryBindingMissing && !bindHere && !confirmUnbound
+    }
+
     private var requiresKeychainConsent: Bool {
         model.bindAvailable && !model.deviceKeyHere && bindAgain && model.bindingNeedsLoginKeychain
     }
 
     private func save() {
-        guard draft.ready, !requiresKeychainConsent || allowLoginKeychain else { return }
-        let (n, r, b) = (draft.passphrase, draft.repeated, bindAgain)
+        guard draft.ready, !requiresUnboundConsent, !requiresKeychainConsent || allowLoginKeychain else { return }
+        let (n, r, b) = (draft.passphrase, draft.repeated, bindHere)
         Task {
-            if await model.setPassphraseAfterRecovery(new: n, repeated: r, bindAgain: b, allowLoginKeychain: allowLoginKeychain) { draft = NewPassphraseDraft() }
+            if await model.setPassphraseAfterRecovery(new: n, repeated: r, bindAgain: b, allowLoginKeychain: allowLoginKeychain, confirmUnbound: confirmUnbound) { draft = NewPassphraseDraft() }
         }
     }
 }

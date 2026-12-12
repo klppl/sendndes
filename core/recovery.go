@@ -6,6 +6,8 @@ import (
 	"encoding/base32"
 	"errors"
 	"fmt"
+	"iter"
+	"slices"
 	"strings"
 )
 
@@ -117,8 +119,13 @@ type RecoveryCheck struct {
 // that fail prove nothing. Records are tried first and the first that
 // authenticates ends the check, unless all is set (recover counts objects).
 func CheckVaultKey(keys *VaultKeys, s RecoverySamples, all bool) RecoveryCheck {
+	return checkVaultKey(keys, slices.Values(s.Records), slices.Values(s.Objects), all)
+}
+
+func checkVaultKey(keys *VaultKeys, records iter.Seq[RecordSample], objects iter.Seq[ObjectSample], all bool) RecoveryCheck {
 	var rc RecoveryCheck
-	for _, r := range s.Records {
+	for r := range records {
+		rc.How = Unverifiable
 		if _, err := OpenRecord(r.Data, r.ID, keys); err == nil {
 			rc.Records++
 			if !all {
@@ -127,7 +134,8 @@ func CheckVaultKey(keys *VaultKeys, s RecoverySamples, all bool) RecoveryCheck {
 			}
 		}
 	}
-	for _, o := range s.Objects {
+	for o := range objects {
+		rc.How = Unverifiable
 		fk, err := o.unwrapFK(keys)
 		switch {
 		case err == nil:
@@ -145,9 +153,7 @@ func CheckVaultKey(keys *VaultKeys, s RecoverySamples, all bool) RecoveryCheck {
 	switch {
 	case rc.Records > 0 || rc.Unwrapped > 0:
 		rc.How = Verified
-	case len(s.Records) > 0 || len(s.Objects) > 0:
-		rc.How = Unverifiable
-	default:
+	case rc.How == 0:
 		rc.How = ChecksumOnly
 	}
 	return rc
@@ -206,6 +212,12 @@ func RecoverVault(recoveryKey, newPassphrase string, p KDFParams, s RecoverySamp
 // own files: a state record that authenticates, or an object that unwraps.
 // Otherwise it fails with ErrWrongRecoveryKey.
 func UnlockWithVaultKey(key string, s RecoverySamples) (*VaultKeys, error) {
+	return UnlockWithVaultKeySamples(key, slices.Values(s.Records), slices.Values(s.Objects))
+}
+
+// UnlockWithVaultKeySamples loads samples on demand, stopping at the first
+// authenticating state record or object header.
+func UnlockWithVaultKeySamples(key string, records iter.Seq[RecordSample], objects iter.Seq[ObjectSample]) (*VaultKeys, error) {
 	vk, err := DecodeRecoveryKey(key)
 	if err != nil {
 		return nil, err
@@ -215,7 +227,7 @@ func UnlockWithVaultKey(key string, s RecoverySamples) (*VaultKeys, error) {
 	if err != nil {
 		return nil, err
 	}
-	if CheckVaultKey(keys, s, false).How != Verified {
+	if checkVaultKey(keys, records, objects, false).How != Verified {
 		keys.Wipe()
 		return nil, ErrWrongRecoveryKey
 	}

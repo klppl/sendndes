@@ -138,7 +138,7 @@ private struct PairingView: View {
     }
 
     private func approve(_ request: PendingPair) {
-        Task { await model.decidePair(request.id, approve: true, confirmedRole: request.role); model.clearPairing() }
+        Task { await model.decidePair(request.id, approve: true, confirmedRole: request.role) }
     }
 
     @ViewBuilder private func content(_ p: DevicePairing) -> some View {
@@ -181,7 +181,7 @@ private struct PairingView: View {
                         .padding(8).sticker(radius: 12)
                     }
                 } else if !model.tokenIsSet || model.tokenNeedsReentry {
-                    Text("Connect this Mac to your server first (Settings > Server), or approve on the server's web page.").label(.caption, weight: .medium).foregroundStyle(Theme.tomatoText)
+                    Text("Connect this Mac to the server’s private or Tailscale address in Settings > Server.").label(.caption, weight: .medium).foregroundStyle(Theme.tomatoText)
                 } else {
                     Text("Waiting for the phone…").label(.caption, weight: .medium).foregroundStyle(Theme.inkSoft)
                 }

@@ -11,7 +11,7 @@ public enum PairFailure: Error, Equatable {
     case unreachable
     case unexpected
     case redirected    // an http:// address that the server or a proxy sends to https://
-    case denied, expired
+    case denied, expired, labelInUse, privatePairingRequired
     case notOffered    // a server without pairing (turned off, or an older version)
     case adminPage     // the address of the server's admin page, not the one for devices
     case ownerViaProxy, tokenRejected, notTailscaleRoute, randomUnavailable
@@ -25,6 +25,8 @@ public enum PairFailure: Error, Equatable {
         case .unexpected: return "The server's answer was not understood."
         case .redirected: return "The server redirected the request. Use its https:// address."
         case .denied: return "The request was denied on the server."
+        case .labelInUse: return "That label is already in use. Revoke the old device or choose another label."
+        case .privatePairingRequired: return "Pair this Mac using the server’s private or Tailscale address."
         case .expired: return "The request ran out of time (5 minutes). Press Connect to try again."
         case .notOffered: return "This server does not accept new devices: device pairing is turned off, or the server needs an update to the latest send n*des server."
         case .adminPage: return "That looks like the server's admin page. Use the address the server shows for devices (port 8485, or your https address)."
@@ -100,6 +102,7 @@ enum PairClient {
     }
 
     static func request(server: ServerURL, label: String, role: String, route: RouteGuard = RouteGuard()) async -> Result<PairRequestInfo, PairFailure> {
+        guard role != "both" || server.isPrivate else { return .failure(.privatePairingRequired) }
         guard let (secret, hash) = secretAndHash() else { return .failure(.randomUnavailable) }
         switch await call(server, "POST", "/v1/pair/request", json: ["label": label, "role": role, "secret_hash": hash], route: route) {
         case .failure(let f): return .failure(f)
@@ -134,6 +137,7 @@ enum PairClient {
         switch await call(server, "GET", "/v1/pair/status/" + request.id, secret: request.secret, route: route) {
         case .failure(let f): return .failure(f)
         case .success(let (status, data)):
+            if status == 409 { return .failure(.labelInUse) }
             guard status == 200, let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let state = o["state"] as? String else {
                 return .failure(status == 404 ? .expired : status == 429 ? .busy : .unexpected)
             }
@@ -175,6 +179,7 @@ enum PairClient {
         case .failure(let f): return .failure(f)
         case .success(let (status, _)):
             if status == 200 || status == 204 { return .success(()) }
+            if status == 409, path.hasSuffix("/approve") { return .failure(.labelInUse) }
             return .failure(status == 401 || status == 403 ? ownerAuthFailure(status, server: server) : status == 404 ? .expired : .unexpected)
         }
     }

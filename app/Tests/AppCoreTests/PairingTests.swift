@@ -5,7 +5,7 @@ import NdesCore
 @MainActor
 final class PairingTests: XCTestCase {
     var env: Env!
-    override func setUpWithError() throws { env = try Env(startServer: false) }
+    override func setUpWithError() throws { env = try Env(serverArgs: ["--pairing"]) }
     override func tearDown() async throws { env?.teardown() }
 
     func testPairingCreatesSeparateSenderKeys() async throws {
@@ -73,21 +73,45 @@ final class PairingTests: XCTestCase {
         let m = env.model
         m.pairingLifetime = 0.3
         _ = await m.createPairing(label: "a", serverURL: "https://inbox.example.com")
-        XCTAssertNotNil(m.pairing)
+        let expired = try XCTUnwrap(m.pairing?.deviceID)
         try await Task.sleep(nanoseconds: 800_000_000)
         XCTAssertNil(m.pairing, "gone after its lifetime")
+        await assertRevoked(expired)
 
         m.pairingLifetime = 60
         _ = await m.createPairing(label: "b", serverURL: "https://inbox.example.com")
-        XCTAssertNotNil(m.pairing)
+        let locked = try XCTUnwrap(m.pairing?.deviceID)
         m.lock()
         XCTAssertNil(m.pairing, "gone on lock")
 
         await env.unlock()
+        await assertRevoked(locked)
         _ = await m.createPairing(label: "c", serverURL: "https://inbox.example.com")
+        let closed = try XCTUnwrap(m.pairing?.deviceID)
         m.clearPairing()   // the window closing, or the app losing focus
         XCTAssertNil(m.pairing)
+        await assertRevoked(closed)
     }
+
+    private func assertRevoked(_ id: String) async {
+        let deadline = Date().addingTimeInterval(5)
+        repeat {
+            await env.model.refreshDevices()
+            if env.model.vaultDevices.contains(where: { $0.id == id && $0.revoked }) { return }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        } while Date() < deadline
+        XCTFail("Unfinished pairing was not revoked")
+    }
+
+    func testServerLabelCollisionDoesNotCreateVaultSender() async throws {
+        await env.unlock()
+        let created = await env.model.createPairing(label: "owner-test", serverURL: "https://inbox.example.com")
+        XCTAssertFalse(created)
+        XCTAssertEqual(env.model.pairingMessage, PairFailure.labelInUse.message)
+        await env.model.refreshDevices()
+        XCTAssertFalse(env.model.vaultDevices.contains { $0.label == "owner-test" })
+    }
+
 
     func testNothingSecretOnTheCommandLine() async {
         let args = AppModel.deviceAddArguments(vault: "/v", server: "https://inbox.example.com", label: "iphone")

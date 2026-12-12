@@ -158,6 +158,7 @@ func (a *app) cmdDeviceAdd(args []string) error {
 	fs := a.flags("device add", true, false)
 	server := fs.String("server", "", "https URL of the inbox server")
 	label := fs.String("label", "", "name of the device; also its folder under Inbox/")
+	reservedID := fs.String("device-id", "", "preallocated random device ID (Mac app)")
 	jsonFlag := fs.Bool("json", false, "one JSON object per line (for the Mac app)")
 	js := jsonLines{a.stdout}
 	fail := func(err error) error {
@@ -190,12 +191,22 @@ func (a *app) cmdDeviceAdd(args []string) error {
 	if err != nil {
 		return fail(err)
 	}
+	id := core.NewDeviceID()
+	if *reservedID != "" {
+		id, err = core.ParseDeviceID(*reservedID)
+		if err != nil {
+			return fail(err)
+		}
+	}
 	for _, d := range st.Devices() {
+		if d.ID == id {
+			return fail(fmt.Errorf("%w: device ID is already in use", errSenderConfig))
+		}
 		if d.Label == *label && !d.Revoked {
 			return fail(fmt.Errorf("%w: a device labelled %s exists; choose another label or revoke it first", errSenderConfig, *label))
 		}
 	}
-	d := core.Device{ID: core.NewDeviceID(), Label: *label, Created: time.Now().UnixNano()}
+	d := core.Device{ID: id, Label: *label, Created: time.Now().UnixNano()}
 	// A redirect to a regular file gets mode 0600 before the secret is written.
 	if f, ok := a.stdout.(*os.File); ok {
 		if st, err := f.Stat(); err == nil && st.Mode().IsRegular() {

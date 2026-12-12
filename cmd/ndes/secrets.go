@@ -225,7 +225,8 @@ func (a *app) unlock(v *dirHandle) (*core.VaultKeys, error) {
 		if err != nil {
 			return nil, err
 		}
-		return core.UnlockWithVaultKey(key, vaultSamples(v, s))
+		records, objects := vaultSamples(v.openFileRel, s)
+		return core.UnlockWithVaultKeySamples(key, records, objects)
 	}
 	if c.Bound && a.deviceSecret == nil {
 		// Before asking for a passphrase that cannot work on its own.
