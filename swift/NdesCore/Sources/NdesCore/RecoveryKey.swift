@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// Recovery key (SPEC 3): base32(VK | first 3 bytes of
-/// SHA-256("ndes/v1/recovery-checksum" | VK)), 56 characters in 14 groups of 4.
+/// SHA-256("ndes/v4/recovery-checksum" | VK)), 56 characters in 14 groups of 4.
 enum RecoveryKey {
     static let alphabet: [UInt8] = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".utf8)
     static let characters = 56
@@ -83,8 +83,8 @@ enum RecoveryKey {
     }
 }
 
-/// A file offered to the recovery checks: its path inside the vault (the
-/// expected file_id comes from it) and a way to open it.
+/// A file offered to the vault-key checks: its path inside the vault (the
+/// expected id comes from it) and a way to open it.
 public struct RecoveryCandidate {
     public let path: String
     public let open: () throws -> NdesInput
@@ -95,16 +95,15 @@ public struct RecoveryCandidate {
     }
 }
 
-/// The four cases of SPEC 4.5 step 2.
+/// How a vault key was checked against the vault (SPEC 4.5 step 2).
 public enum RecoveryVerification: Equatable, Sendable {
-    /// Case 1. `unwrapping` of `readable` readable objects unwrap; if they
-    /// differ, tell the user "N of M objects do not unwrap with this key".
-    case verified(unwrapping: Int, readable: Int)
-    /// Case 2: no object unwraps, but an inbox file authenticates.
-    case verifiedByInbox
-    /// Case 3: refuse unless the user overrides (`--unverified-key`).
+    /// Case 1: `records` state records authenticate, and `unwrapping` of
+    /// `readable` readable objects unwrap. If those two differ, tell the user
+    /// "N of M objects do not unwrap with this key".
+    case verified(records: Int, unwrapping: Int, readable: Int)
+    /// Case 2: refuse unless the user overrides (`--unverified-key`).
     case cannotBeVerified(readable: Int)
-    /// Case 4: no objects and no inbox files; only the checksum vouches for the key.
+    /// Case 3: no records and no objects; only the checksum vouches for the key.
     case nothingToCheck
 }
 
@@ -114,54 +113,57 @@ extension Vault {
         RecoveryKey.encode(vk)
     }
 
-    /// Decodes a recovery key (checksum included) into a vault. No Argon2.
+    /// Decodes a recovery key (checksum included) into a vault. No Argon2,
+    /// and no check against any vault: see `unlock(vaultJSON:recoveryKey:...)`.
     public convenience init(recoveryKey: String) throws {
         try self.init(vkKey: RecoveryKey.decode(recoveryKey))
     }
 
-    /// Recovery-key unlock (SPEC 4.3). Succeeds only if the derived
-    /// `inbox_pub` equals the one in vault.json. Otherwise, if `sampleObject`
-    /// is given (the vault has at least one object), tries to unwrap its
-    /// `wrapped_fk` to tell an altered vault.json from a wrong key.
-    public static func unlock<D: DataProtocol>(vaultJSON: D, recoveryKey: String,
-                                                sampleObject: RecoveryCandidate?) throws -> Vault {
-        let config = try VaultConfig.parse(vaultJSON)
+    /// Vault-key unlock (SPEC 4.3): the recovery key or a client's session
+    /// key. vault.json must parse; the key must then be confirmed by the
+    /// vault's own files: a state record that authenticates (tried first), or
+    /// a readable object whose `wrapped_fk` unwraps. Otherwise `.wrongRecoveryKey`.
+    public static func unlock<D: DataProtocol, R: Sequence, O: Sequence>(
+        vaultJSON: D, recoveryKey: String, stateRecords: R, objects: O
+    ) throws -> Vault where R.Element == RecoveryCandidate, O.Element == RecoveryCandidate {
+        _ = try VaultConfig.parse(vaultJSON)
         let vault = try Vault(recoveryKey: recoveryKey)
-        if constantTimeEqual(vault.inboxPublicKey, config.inboxPublicKey) {
-            return vault
-        }
-        if let sampleObject, vault.objectUnwraps(sampleObject) == true {
-            throw NdesError.vaultJSONAltered
-        }
-        throw NdesError.wrongRecoveryKeyOrAlteredVaultJSON
+        for r in stateRecords where vault.recordAuthenticates(r) { return vault }
+        for o in objects where vault.objectUnwraps(o) == true { return vault }
+        throw NdesError.wrongRecoveryKey
     }
 
     /// SPEC 4.5 step 2: checks a recovered key against the vault's files.
     /// No failed check counts against the key on its own.
-    public func verifyRecoveredKey<O: Sequence, I: Sequence>(objects: O, inboxFiles: I) -> RecoveryVerification
-    where O.Element == RecoveryCandidate, I.Element == RecoveryCandidate {
-        var readable = 0
-        var unwrapping = 0
-        var sawObject = false
-        for candidate in objects {
-            sawObject = true
-            switch objectUnwraps(candidate) {
+    public func verifyRecoveredKey<R: Sequence, O: Sequence>(stateRecords: R, objects: O) -> RecoveryVerification
+    where R.Element == RecoveryCandidate, O.Element == RecoveryCandidate {
+        var records = 0, sawAny = false
+        for r in stateRecords {
+            sawAny = true
+            if recordAuthenticates(r) { records += 1 }
+        }
+        var readable = 0, unwrapping = 0
+        for o in objects {
+            sawAny = true
+            switch objectUnwraps(o) {
             case .none: continue  // not readable
             case .some(let ok):
                 readable += 1
                 if ok { unwrapping += 1 }
             }
         }
-        if unwrapping > 0 {
-            return .verified(unwrapping: unwrapping, readable: readable)
+        if records > 0 || unwrapping > 0 {
+            return .verified(records: records, unwrapping: unwrapping, readable: readable)
         }
-        var sawInbox = false
-        for candidate in inboxFiles {
-            sawInbox = true
-            if inboxAuthenticates(candidate) { return .verifiedByInbox }
-        }
-        if !sawObject && !sawInbox { return .nothingToCheck }
-        return .cannotBeVerified(readable: readable)
+        return sawAny ? .cannotBeVerified(readable: readable) : .nothingToCheck
+    }
+
+    /// Whether a state record file authenticates with K_state and parses.
+    func recordAuthenticates(_ c: RecoveryCandidate) -> Bool {
+        guard let expected = try? FileID(recordPath: c.path),
+              let input = try? c.open(),
+              let data = try? input.readFull(StateRecord.fileSize + 1) else { return false }
+        return (try? openRecord(data, expected: expected)) != nil
     }
 
     /// nil if the object is not readable (path, header, meta_len, structural

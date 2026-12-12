@@ -2,34 +2,40 @@
 /// contain keys, passphrases, FKs or plaintext.
 public enum NdesError: Error, Equatable, Sendable, CustomStringConvertible {
     /// Bad structure: magic, kind, meta_len, failed structural check,
-    /// non-canonical vault.json, all-zero X25519 result, bad recovery-key syntax.
+    /// non-canonical vault.json, a bad state record plaintext, all-zero
+    /// X25519 result, bad recovery-key syntax, a bad pairing payload.
     case malformed(String)
-    /// A version or KDF parameters v1 does not accept.
+    /// A file version other than 0x03, a vault.json version other than 4, or
+    /// KDF parameters outside the bounds (SPEC 4.2).
     case unsupported(String)
     /// An AEAD tag did not verify.
     case auth(String)
     /// Metadata decrypted but is not canonical or breaks a field rule (SPEC 5.2),
     /// or a writer was given metadata it must reject.
     case metadata(String)
-    /// `wrapped_vk` did not open.
+    /// `wrapped_vk` did not open: wrong passphrase or altered vault.json.
     case wrongPassphrase
-    /// `wrapped_vk` opened but `inbox_pub` is not the one derived from VK.
-    case inboxKeyMismatch
     /// A recovery key's checksum does not match.
     case recoveryTypo
-    /// The path is not a valid object or inbox name, or does not match the header file_id.
+    /// The path is not a valid object, inbox or record name, or does not match the header id.
     case path(String)
     /// A new passphrase failed the strength policy (SPEC 3).
     case weakPassphrase(String)
-    /// Recovery-key unlock (SPEC 4.3 step 4): the key unwraps an object but
-    /// `inbox_pub` does not match, so vault.json has been altered.
-    case vaultJSONAltered
-    /// Recovery-key unlock (SPEC 4.3 step 4): nothing confirms the key.
-    case wrongRecoveryKeyOrAlteredVaultJSON
-    /// The vault is bound to a device (vault.json version 3, SPEC 4.7) and no
-    /// device secret, or not the one `bind.kid` names, was given. Checked
-    /// before the KDF runs. The recovery key still unlocks the vault.
+    /// Vault-key unlock (SPEC 4.3): no state record or object confirms the key.
+    case wrongRecoveryKey
+    /// The vault is bound to a device (SPEC 4.7) and no device secret, or not
+    /// the one `bind.kid` names, was given. Checked before the KDF runs. The
+    /// recovery key still unlocks the vault.
     case deviceBound
+    /// The KDF would need more than half of this machine's memory (SPEC 4.3).
+    case kdfMemory(String)
+    /// An inbox file whose device_id has no device record (SPEC 6.3).
+    case unknownDevice
+    /// An inbox file whose device_id has a revoke record (SPEC 6.3).
+    case revokedDevice
+    /// An authentic inbox file whose ingest id has a tombstone: a replay of a
+    /// deleted file (SPEC 6.3).
+    case tombstoned
     /// Reading or writing failed.
     case io(String)
 
@@ -41,13 +47,15 @@ public enum NdesError: Error, Equatable, Sendable, CustomStringConvertible {
         case .auth: return "auth"
         case .metadata: return "metadata"
         case .wrongPassphrase: return "wrong_passphrase"
-        case .inboxKeyMismatch: return "inbox_key_mismatch"
         case .recoveryTypo: return "recovery_typo"
         case .path: return "path"
         case .weakPassphrase: return "weak_passphrase"
-        case .vaultJSONAltered: return "vault_json_altered"
-        case .wrongRecoveryKeyOrAlteredVaultJSON: return "wrong_recovery_key"
+        case .wrongRecoveryKey: return "wrong_recovery_key"
         case .deviceBound: return "device_bound"
+        case .kdfMemory: return "kdf-memory"
+        case .unknownDevice: return "unknown_device"
+        case .revokedDevice: return "revoked_device"
+        case .tombstoned: return "tombstoned"
         case .io: return "io"
         }
     }
@@ -59,13 +67,15 @@ public enum NdesError: Error, Equatable, Sendable, CustomStringConvertible {
         case .auth(let s): return "authentication failed: \(s)"
         case .metadata(let s): return "invalid metadata: \(s)"
         case .wrongPassphrase: return "wrong passphrase or altered vault.json"
-        case .inboxKeyMismatch: return "inbox_pub in vault.json does not match the key derived from VK"
         case .recoveryTypo: return "recovery key has a typo"
         case .path(let s): return "path check failed: \(s)"
         case .weakPassphrase(let reason): return reason
-        case .vaultJSONAltered: return "vault.json has been altered"
-        case .wrongRecoveryKeyOrAlteredVaultJSON: return "wrong recovery key or altered vault.json"
+        case .wrongRecoveryKey: return "wrong recovery key"
         case .deviceBound: return "this vault is bound to another Mac; unlock with the recovery key"
+        case .kdfMemory(let s): return "vault.json asks for too much memory: \(s)"
+        case .unknownDevice: return "the vault does not know the device that sealed it"
+        case .revokedDevice: return "the device that sealed it is revoked"
+        case .tombstoned: return "a replay of a deleted file"
         case .io(let s): return "I/O error: \(s)"
         }
     }

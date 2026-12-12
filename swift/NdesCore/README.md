@@ -17,8 +17,9 @@ swift build
 
 `scripts/test.sh` adds the Swift Testing framework paths when only the Command
 Line Tools are installed. With Xcode, `swift test --traits NDES_TESTVECTORS`
-works directly. Without the trait the suite still runs; the four tests that
-re-encrypt vectors from fixed values are compiled out.
+works directly. Without the trait the suite still runs; the tests that
+re-encrypt vectors from fixed values are compiled out. The vault vectors use
+the production cost, so the suite runs Argon2id at 1 GiB a few times.
 
 ## Dependencies
 
@@ -31,33 +32,44 @@ re-encrypt vectors from fixed values are compiled out.
   prebuilt xcframework with macOS and iOS slices). Used **only** for
   `crypto_pwhash` with `crypto_pwhash_alg_argon2id13()`, opslimit `t` and
   memlimit `m_kib` × 1024 bytes from vault.json (checked against the SPEC 4.2
-  bounds first; v1: 3 and 64 MiB, new vaults: 3 and 1 GiB), 16-byte salt,
+  bounds first; new vaults: 3 and 1 GiB), 16-byte salt,
   32-byte output; libsodium's Argon2id always
   uses one lane (p = 1). The Swift `Sodium` wrapper is not used, so the
   passphrase is passed to C without extra copies.
 
-## API outline
+## API outline (format v4)
 
-- `VaultConfig.parse(_:)`, `serialized()`: strict vault.json, version 1 or 2
-  (`version`, `kdf`); `upgradeTarget(_:)` says whether `upgrade-kdf` would
-  raise it (SPEC 4.6; never done without the user's say-so).
-- `Vault.unlock(vaultJSON:passphrase:)` / `(vaultJSON:passphraseUTF8:)`: runs
-  Argon2id at the file's cost. `Vault.create(passphrase:kdf:)` and
-  `makeVaultJSON(passphrase:kdf:)` (recover, upgrade) also run it and
-  write version 2 (default `KDFParams.default`, t = 3, 1 GiB). Nothing else
-  does.
-- `Vault(vk:vaultJSON:)`: raw VK, no Argon2 (File Provider via Keychain,
-  SPEC 9). `exportVK()` returns the bytes to store.
+- `VaultConfig.parse(_:)`, `serialized()`, `sha256Hex` and
+  `VaultConfig.sha256Hex(of:)` (the config pin of SPEC 4.6, for
+  `--expect-config-sha256`): strict vault.json `"v": 4`, the only version.
+  KDF bounds t 3..10 and m_kib 1 GiB..4 GiB; only the `NDES_TESTVECTORS`
+  trait lowers the floor to 64 MiB (`KDFParams.minimum`).
+- `Vault.unlock(vaultJSON:passphrase:deviceSecret:)` /
+  `(vaultJSON:passphraseUTF8:deviceSecret:)`: runs Argon2id at the file's
+  cost (one run at a time per process; refuses a cost above half of physical
+  memory, `kdfMemory`). `Vault.create(passphrase:kdf:)` and
+  `makeVaultJSON(passphrase:kdf:deviceSecret:)` also run it. Nothing else does.
+- `Vault(vk:)`: raw VK, no Argon2 (File Provider via Keychain, SPEC 9).
+  `exportVK()` returns the bytes to store.
 - `Vault(recoveryKey:)`, `vault.recoveryKey`,
-  `Vault.unlock(vaultJSON:recoveryKey:sampleObject:)` (SPEC 4.3),
-  `vault.verifyRecoveredKey(objects:inboxFiles:)` (SPEC 4.5 cases 1 to 4).
+  `Vault.unlock(vaultJSON:recoveryKey:stateRecords:objects:)` (vault-key
+  unlock, SPEC 4.3: a state record or an object must confirm the key),
+  `vault.verifyRecoveredKey(stateRecords:objects:)` (SPEC 4.5 cases 1 to 3).
+- State records (SPEC 4.8): `vault.openRecord`, `vault.sealRecord`,
+  `vault.loadState` → `VaultState` (devices, revocations, tombstones).
 - `Metadata`: writer init (UTF-8 check, NFC, rules), `canonicalJSON()`,
   `paddedPlaintext()`, `Metadata.parse(padded:)` (strict, hand-written).
-- `FileID(objectPath:)`, `FileID(inboxPath:)`: the expected file_id from a
-  path. Every reader takes one.
+- `FileID(objectPath:)`, `FileID(inboxPath:)` (a bare `<id>.inb` name),
+  `FileID(recordPath:)`: the expected id from a path. Every reader takes one.
 - `vault.openObject`, `decryptObject`, `verifyObject`, `writeObject`.
-- `vault.makeInboxSealer().seal`, `vault.openInbox`, `vault.ingest`,
-  `vault.compareIngested` (already-ingested rule).
+- Senders: `InboxSealer(inboxPub:deviceID:kAuthBytes:)`,
+  `InboxSealer(payload:)`, `vault.makeInboxSealer(deviceID:)` (the Mac as its
+  own device). `PairingPayload.parse(_:)` reads `ndes-sender3:` and verifies
+  its fingerprint.
+- Ingest (SPEC 6.3): `vault.openInbox(_:expected:state:)`,
+  `vault.ingest(inbox:expected:state:to:)` (re-encrypts under a fresh FK,
+  refuses tombstoned ids), `vault.compareIngested` (already-ingested rule),
+  `vault.ingestID(_:)`.
 
 I/O goes through `NdesInput`/`NdesOutput` (`FileInput`, `FileOutput`,
 `DataInput`, `DataOutput`, `DiscardOutput`). Readers request at most one stored
@@ -81,22 +93,26 @@ outside-the-vault checks). The passphrase comes from stdin only, one line.
 ```sh
 ndes-swift-tool decrypt-object <vault.json> <object-file> <out>
 ndes-swift-tool encrypt-object <vault.json> <in> <out-object> --name N --dir D
-ndes-swift-tool seal-inbox     <vault.json> <in> <out-inbox>  --name N --dir D
-ndes-swift-tool init           <vault-dir>
+ndes-swift-tool seal-inbox     <vault.json> <in> <out-inbox>  --name N --dir D [--device-id HEX]
+ndes-swift-tool ingest-inbox   <vault.json> <inbox-file> <out-object>
+ndes-swift-tool init           <vault-dir> [--device-label L]
 ndes-swift-tool unlock         <vault.json>
 ndes-swift-tool show-meta      <vault.json> <object-file>
 ndes-swift-tool show-keys      <vault.json>   # only with --traits NDES_TESTVECTORS
 ```
 
-`show-keys` prints `inbox_pub`, `k_auth`, the recovery key and VK. Also only
+`show-keys` prints `inbox_pub`, the recovery key and VK. Also only
 in test builds, `decrypt-object` and `encrypt-object` accept `--vk-stdin` (VK
 as hex on stdin, opened with `Vault(vk:)`, no Argon2) for memory measurement.
 Both are compiled only with the test trait, and the release check verifies
 that a normal build of the tool rejects them.
 
 `encrypt-object` and `seal-inbox` print the new file_id; the caller moves the
-file to `objects/<xx>/<id>.obj` or `inbox/<id>.inb`. `seal-inbox` exists for
-check (c) below.
+file to `objects/<xx>/<id>.obj` or names it `<id>.inb`. `seal-inbox` seals as
+`--device-id`, or else as the first unrevoked device in the vault's `state/`
+records; `ingest-inbox` reads those records, writes the re-encrypted object to
+`<out-object>` and prints its id. `init` writes one device record (label `mac`
+unless `--device-label`).
 
 `../interop/run.sh` builds the Go CLI from `cmd/ndes` and this tool, creates a
 temp vault with `ndes init --passphrase-stdin`, and checks with files of 0, 1,

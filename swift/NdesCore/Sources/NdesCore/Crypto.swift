@@ -5,22 +5,24 @@ import Foundation
 // The primitives of SPEC section 2, and nothing else.
 
 enum Label {
-    static let wrap = Array("ndes/v1/wrap".utf8)
-    static let inboxX25519 = Array("ndes/v1/inbox-x25519".utf8)
-    static let inboxAuth = Array("ndes/v1/inbox-auth".utf8)
-    static let content = Array("ndes/v1/content".utf8)
-    static let meta = Array("ndes/v1/meta".utf8)
-    static let inboxFK = Array("ndes/v1/inbox-fk".utf8)
-    static let recoveryChecksum = Array("ndes/v1/recovery-checksum".utf8)
-    /// The config_aad label names the vault.json version (SPEC 4.2), so a file
-    /// relabelled from one version to the other no longer unwraps.
-    static func configAAD(version: Int) -> [UInt8] {
-        Array("ndes-config-v\(version)".utf8)
-    }
+    static let wrap = Array("ndes/v4/wrap".utf8)
+    static let inboxX25519 = Array("ndes/v4/inbox-x25519".utf8)
+    static let state = Array("ndes/v4/state".utf8)
+    /// K_auth_d: salt = device_id (SPEC 3).
+    static let inboxAuth = Array("ndes/v4/inbox-auth".utf8)
+    /// The ingest id of an inbox file: salt = its file_id (SPEC 6.3).
+    static let ingestID = Array("ndes/v4/ingest-id".utf8)
+    static let content = Array("ndes/v4/content".utf8)
+    static let meta = Array("ndes/v4/meta".utf8)
+    /// salt = eph_pub | inbox_pub | device_id (SPEC 6.2).
+    static let inboxFK = Array("ndes/v4/inbox-fk".utf8)
+    static let recoveryChecksum = Array("ndes/v4/recovery-checksum".utf8)
+    /// The first 14 bytes of config_aad (SPEC 4.2).
+    static let configAAD = Array("ndes-config-v4".utf8)
     /// A device-bound vault (SPEC 4.7): KEK = HKDF(Argon2id output, salt = device secret).
-    static let kekDeviceBound = Array("ndes/v1/kek-device-bound".utf8)
+    static let kekDeviceBound = Array("ndes/v4/kek-device-bound".utf8)
     /// bind.kid = the first 16 bytes of HKDF(device secret, salt = empty).
-    static let bindKID = Array("ndes/v1/bind-kid".utf8)
+    static let bindKID = Array("ndes/v4/bind-kid".utf8)
 }
 
 /// Argon2id cost of a vault.json (SPEC 4.2). p is always 1.
@@ -39,28 +41,38 @@ public struct KDFParams: Equatable, Sendable {
 
     static let minT: UInt32 = 3
     static let maxT: UInt32 = 10
-    static let minMKiB: UInt32 = 65536     // 64 MiB
+    /// The m_kib floor of a release build: 1 GiB, the cost of a new vault, so
+    /// a host cannot cheapen a file (SPEC 4.2).
+    static let productionMinMKiB: UInt32 = 1048576
+    /// The floor in test builds only (the NDES_TESTVECTORS trait): 64 MiB.
+    static let testMinMKiB: UInt32 = 65536
     static let maxMKiB: UInt32 = 4194304   // 4 GiB
 
-    /// The only cost a v1 vault.json may carry.
-    static let v1 = KDFParams(t: 3, mKiB: 65536)
-    /// The cheapest legal v2 cost (tests).
+    /// The m_kib floor this build accepts. Only the NDES_TESTVECTORS trait
+    /// lowers it; release builds cannot.
+    #if NDES_TESTVECTORS
+    static let minMKiB: UInt32 = testMinMKiB
+    #else
+    static let minMKiB: UInt32 = productionMinMKiB
+    #endif
+
+    /// The cheapest cost this build accepts: t = 3 and the m_kib floor
+    /// (1 GiB in a release build, 64 MiB under the test trait).
     public static let minimum = KDFParams(t: minT, mKiB: minMKiB)
     /// What new vaults get (SPEC 4.2): t=3, 1 GiB.
-    public static let `default` = KDFParams(t: 3, mKiB: 1048576)
+    public static let `default` = KDFParams(t: 3, mKiB: productionMinMKiB)
 
-    /// Within the v2 bounds.
-    public var isValid: Bool { (Self.minT...Self.maxT).contains(t) && (Self.minMKiB...Self.maxMKiB).contains(mKiB) }
+    /// Within the bounds of SPEC 4.2 for this build.
+    public var isValid: Bool { isValid(floor: Self.minMKiB) }
 
-    /// SPEC 4.6: each of t and m_kib raised to at least `target`, never lowered.
-    public func raised(to target: KDFParams) -> KDFParams {
-        KDFParams(t: max(t, target.t), mKiB: max(mKiB, target.mKiB))
+    func isValid(floor: UInt32) -> Bool {
+        (Self.minT...Self.maxT).contains(t) && (floor...Self.maxMKiB).contains(mKiB)
     }
 }
 
 /// HKDF-SHA256 with L = 32 (SPEC 3). `salt` is empty for every derivation
 /// from VK or FK; CryptoKit treats an empty salt as RFC 5869 does (HashLen
-/// zero bytes), which the K_wrap, K_auth and K_content vectors confirm.
+/// zero bytes), which the K_wrap, K_state and K_content vectors confirm.
 func hkdf32(_ ikm: SymmetricKey, salt: [UInt8] = [], info: [UInt8]) -> SymmetricKey {
     HKDF<SHA256>.deriveKey(inputKeyMaterial: ikm, salt: salt, info: info, outputByteCount: 32)
 }
@@ -129,14 +141,21 @@ enum AEAD {
 // MARK: - Argon2id (libsodium, used for nothing else)
 
 enum Argon2id {
+    /// One Argon2id run at a time in this process: each can take 1 to 4 GiB.
+    private static let lock = NSLock()
+
     /// KEK = Argon2id(passphrase, salt, t, m KiB, p=1) -> 32 bytes.
     /// libsodium's crypto_pwhash with ALG_ARGON2ID13 always uses one lane (p=1).
-    /// The cost must be within the v2 bounds (or the v1 value, which is); a
-    /// parsed VaultConfig guarantees that before anything runs here.
+    /// The cost must be within the SPEC 4.2 bounds; a parsed VaultConfig
+    /// guarantees that before anything runs here. The floor is not checked
+    /// here (a parsed config already passed it); the ceiling is, so no cost
+    /// over 4 GiB reaches libsodium.
     static func deriveKEK(passphraseUTF8 pw: [UInt8], salt: [UInt8], params: KDFParams) throws -> SymmetricKey {
         precondition(salt.count == KDFParams.saltBytes)
-        guard params.isValid else { throw NdesError.unsupported("KDF parameters") }
+        guard params.isValid(floor: 0) else { throw NdesError.unsupported("KDF parameters") }
         guard sodium_init() >= 0 else { throw NdesError.io("libsodium failed to initialize") }
+        lock.lock()
+        defer { lock.unlock() }
         let opslimit = UInt64(params.t)
         let memlimit = Int(params.mKiB) * 1024
         var out = [UInt8](repeating: 0, count: 32)

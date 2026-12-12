@@ -24,7 +24,7 @@ import Testing
         }
     }
 
-    // MARK: SPEC 4.3 recovery-key unlock
+    // MARK: SPEC 4.3 vault-key unlock
 
     func candidate(_ path: String, _ data: Data) -> RecoveryCandidate {
         RecoveryCandidate(path: path) { DataInput(data) }
@@ -35,57 +35,51 @@ import Testing
         return candidate(o["path"] as! String, vfile(o["file"] as! String))
     }
 
-    var inbox: RecoveryCandidate {
-        let ib = (vectors["inbox"] as! [JSONObject])[0]
-        return candidate(ib["path"] as! String, vfile(ib["file"] as! String))
+    func negative(_ name: String) -> RecoveryCandidate {
+        let n = (vectors["negative"] as! [JSONObject]).first { $0["name"] as! String == name }!
+        return candidate(n["path"] as! String, vfile(n["file"] as! String))
     }
 
-    @Test func recoveryUnlockSucceeds() throws {
-        let v = try Vault.unlock(vaultJSON: vaultJSONBytes, recoveryKey: testVault.recoveryKey, sampleObject: tiny)
-        #expect(v.exportVK() == testVault.exportVK())
+    @Test func vaultKeyUnlockConfirmedByARecordOrAnObject() throws {
+        let rk = testVault.recoveryKey
+        #expect(try Vault.unlock(vaultJSON: vaultJSONBytes, recoveryKey: rk, stateRecords: stateCandidates, objects: []).exportVK() == testVault.exportVK())
+        #expect(try Vault.unlock(vaultJSON: vaultJSONBytes, recoveryKey: rk, stateRecords: [], objects: [tiny]).exportVK() == testVault.exportVK())
+        // A planted record or object proves nothing, and nothing at all fails.
+        #expect(errorClass { _ = try Vault.unlock(vaultJSON: vaultJSONBytes, recoveryKey: rk,
+                                                  stateRecords: [negative("rec_other_vault")], objects: [negative("obj_flipped_wrapped_fk")]) } == "wrong_recovery_key")
+        #expect(errorClass { _ = try Vault.unlock(vaultJSON: vaultJSONBytes, recoveryKey: rk,
+                                                  stateRecords: [RecoveryCandidate](), objects: [RecoveryCandidate]()) } == "wrong_recovery_key")
+        // vault.json must still parse.
+        #expect(errorClass { _ = try Vault.unlock(vaultJSON: vfile("legacy/vault_v3_bound.json"), recoveryKey: rk,
+                                                  stateRecords: stateCandidates, objects: []) } == "unsupported")
     }
 
-    @Test func recoveryUnlockReportsAlteredVaultJSON() throws {
-        let altered = vfile("negative/vault_inbox_pub_mismatch.json")
-        #expect(errorClass {
-            _ = try Vault.unlock(vaultJSON: altered, recoveryKey: testVault.recoveryKey, sampleObject: tiny)
-        } == "vault_json_altered")
-        #expect(errorClass {
-            _ = try Vault.unlock(vaultJSON: altered, recoveryKey: testVault.recoveryKey, sampleObject: nil)
-        } == "wrong_recovery_key")
-    }
-
-    @Test func recoveryUnlockWithOtherKey() throws {
+    @Test func vaultKeyUnlockWithOtherKey() throws {
         let other = try Vault(vk: [UInt8](repeating: 7, count: 32))
         #expect(errorClass {
-            _ = try Vault.unlock(vaultJSON: vaultJSONBytes, recoveryKey: other.recoveryKey, sampleObject: tiny)
+            _ = try Vault.unlock(vaultJSON: vaultJSONBytes, recoveryKey: other.recoveryKey, stateRecords: stateCandidates, objects: [tiny])
         } == "wrong_recovery_key")
     }
 
     // MARK: SPEC 4.5 cases
 
     @Test func case1VerifiedWithCount() {
-        let bad = candidate("objects/eb/eb43342ccc273a589b0a992cb6593a82.obj", vfile("negative/obj_flipped_wrapped_fk.obj"))
-        let unreadable = candidate("objects/7c/7c600a1cfb7fd7f124bf7bfc7df095f6.obj", vfile("negative/obj_ct_zero.obj"))
-        let r = testVault.verifyRecoveredKey(objects: [tiny, bad, unreadable], inboxFiles: [RecoveryCandidate]())
-        #expect(r == .verified(unwrapping: 1, readable: 2))
+        let bad = negative("obj_flipped_wrapped_fk")
+        let unreadable = negative("obj_ct_zero")
+        #expect(testVault.verifyRecoveredKey(stateRecords: [RecoveryCandidate](), objects: [tiny, bad, unreadable])
+                == .verified(records: 0, unwrapping: 1, readable: 2))
+        #expect(testVault.verifyRecoveredKey(stateRecords: stateCandidates, objects: [bad])
+                == .verified(records: stateCandidates.count, unwrapping: 0, readable: 1))
     }
 
-    @Test func case2VerifiedByInbox() {
-        let bad = candidate("objects/eb/eb43342ccc273a589b0a992cb6593a82.obj", vfile("negative/obj_flipped_wrapped_fk.obj"))
-        let r = testVault.verifyRecoveredKey(objects: [bad], inboxFiles: [inbox])
-        #expect(r == .verifiedByInbox)
-    }
-
-    @Test func case3CannotBeVerified() throws {
+    @Test func case2CannotBeVerified() throws {
         let other = try Vault(vk: [UInt8](repeating: 7, count: 32))
-        #expect(other.verifyRecoveredKey(objects: [tiny], inboxFiles: [inbox]) == .cannotBeVerified(readable: 1))
-        // Planted inbox files without K_auth do not verify a key either.
-        let planted = candidate("inbox/958a27e63a79fba9e0206d76bc4b7cae.inb", vfile("negative/inb_no_k_auth.inb"))
-        #expect(testVault.verifyRecoveredKey(objects: [RecoveryCandidate](), inboxFiles: [planted]) == .cannotBeVerified(readable: 0))
+        #expect(other.verifyRecoveredKey(stateRecords: stateCandidates, objects: [tiny]) == .cannotBeVerified(readable: 1))
+        #expect(testVault.verifyRecoveredKey(stateRecords: [negative("rec_other_vault")], objects: [RecoveryCandidate]())
+                == .cannotBeVerified(readable: 0))
     }
 
-    @Test func case4NothingToCheck() {
-        #expect(testVault.verifyRecoveredKey(objects: [RecoveryCandidate](), inboxFiles: [RecoveryCandidate]()) == .nothingToCheck)
+    @Test func case3NothingToCheck() {
+        #expect(testVault.verifyRecoveredKey(stateRecords: [RecoveryCandidate](), objects: [RecoveryCandidate]()) == .nothingToCheck)
     }
 }

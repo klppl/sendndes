@@ -25,8 +25,9 @@ import Testing
         // Intermediate values.
         let h = reader.header
         #expect(h.layout.ctTotal == Int64(o["ct_total"] as! Int))
-        #expect(h.wrapAAD == hex(o["wrap_aad"]))
-        #expect(h.metaAAD == hex(o["meta_aad"]))
+        #expect(h.prefix == hex(o["wrap_aad"]))
+        #expect(h.prefix == hex(o["meta_aad"]))
+        #expect(Array(file.prefix(o["header"].map { hex($0).count } ?? 0)) == hex(o["header"]))
         #expect(h.metaBlob == hex(o["meta_blob"]))
         let fk = try testVault.unwrapFK(h)
         let keys = FileKeys(fk: fk)
@@ -114,11 +115,15 @@ import Testing
                     "/objects/7c/\(id).obj"] {
             #expect(errorClass { _ = try FileID(objectPath: bad) } == "path", "\(bad)")
         }
-        #expect((try? FileID(inboxPath: "inbox/\(id).inb"))?.hex == id)
-        for badInb in ["inbox/\(id.uppercased()).inb", "inbox/\(id).obj", "\(id).inb",
-                       "wrong/\(id).inb", "/abs/vault/wrong/\(id).inb", "INBOX/\(id).inb",
-                       "/abs/vault/inbox/\(id).inb", "a/inbox/\(id).inb", "/inbox/\(id).inb"] {
+        #expect((try? FileID(inboxPath: "\(id).inb"))?.hex == id)
+        for badInb in ["\(id.uppercased()).inb", "\(id).obj", "inbox/\(id).inb",
+                       "wrong/\(id).inb", "/abs/\(id).inb", "\(id).inb.part", "\(id)0.inb"] {
             #expect(errorClass { _ = try FileID(inboxPath: badInb) } == "path", "\(badInb)")
+        }
+        #expect((try? FileID(recordPath: "state/\(id).rec"))?.hex == id)
+        for badRec in ["state/\(id.uppercased()).rec", "\(id).rec", "state/\(id).obj", "state/x/\(id).rec",
+                       "STATE/\(id).rec", "/state/\(id).rec"] {
+            #expect(errorClass { _ = try FileID(recordPath: badRec) } == "path", "\(badRec)")
         }
     }
 

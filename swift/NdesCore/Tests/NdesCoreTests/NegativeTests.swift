@@ -5,31 +5,43 @@ import Testing
 @Suite struct NegativeTests {
     nonisolated(unsafe) static let cases = vectors["negative"] as! [JSONObject]
 
-    @Test(arguments: cases.indices)
-    func rejectedWithExpectedClass(_ i: Int) {
-        let n = NegativeTests.cases[i]
-        let name = n["name"] as! String
+    /// Runs one negative case the way a reader meets it and returns the error class.
+    static func classOf(_ n: JSONObject) -> String? {
         let data = vfile(n["file"] as! String)
-        let got: String?
         switch n["kind"] as! String {
         case "vault":
             let secret = n["device_secret"].map { hex($0) }
-            got = errorClass { _ = try Vault.unlock(vaultJSON: data, passphrase: n["passphrase"] as! String, deviceSecret: secret) }
+            return errorClass {
+                // The vectors are checked at the production m_kib floor, also in a test build.
+                let cfg = try VaultConfig.parse(data, mKiBFloor: KDFParams.productionMinMKiB)
+                var pw = try Passphrase.normalizedUTF8(bytes: Array((n["passphrase"] as! String).utf8))
+                defer { wipe(&pw) }
+                _ = try Vault.unlock(config: cfg, normalizedPassphrase: pw, deviceSecret: secret)
+            }
         case "object":
-            got = errorClass {
+            return errorClass {
                 let id = try FileID(objectPath: n["path"] as! String)
                 try testVault.verifyObject(DataInput(data), expected: id)
             }
         case "inbox":
-            got = errorClass {
+            return errorClass {
                 let id = try FileID(inboxPath: n["path"] as! String)
-                let r = try testVault.openInbox(DataInput(data), expected: id)
-                try r.decryptAll(to: DiscardOutput())
+                try testVault.ingest(inbox: DataInput(data), expected: id, state: testState, to: DiscardOutput())
+            }
+        case "record":
+            return errorClass {
+                let id = try FileID(recordPath: n["path"] as! String)
+                _ = try testVault.openRecord(data, expected: id)
             }
         default:
-            got = "unknown kind"
+            return "unknown kind"
         }
-        #expect(got == n["expect"] as? String, "\(name): \(n["description"]!)")
+    }
+
+    @Test(arguments: cases.indices)
+    func rejectedWithExpectedClass(_ i: Int) {
+        let n = NegativeTests.cases[i]
+        #expect(NegativeTests.classOf(n) == n["expect"] as? String, "\(n["name"]!): \(n["description"]!)")
     }
 
     /// Metadata negatives: check the plaintext the vector lists, too.
@@ -45,14 +57,28 @@ import Testing
         #expect([UInt8](try h.openMetadataBytes(FileKeys(fk: fk).meta)) == pt)
     }
 
-    /// The ingest path rejects the inbox negatives with the same class.
-    @Test(arguments: cases.indices.filter { cases[$0]["kind"] as! String == "inbox" })
-    func ingestRejects(_ i: Int) {
+    /// Reading an inbox file (without ingesting it) rejects the inbox
+    /// negatives with the same class, except a replay, which only ingest refuses.
+    @Test(arguments: cases.indices.filter { cases[$0]["kind"] as! String == "inbox" && cases[$0]["expect"] as! String != "tombstoned" })
+    func openInboxRejects(_ i: Int) {
         let n = NegativeTests.cases[i]
         let got = errorClass {
             let id = try FileID(inboxPath: n["path"] as! String)
-            try testVault.ingest(inbox: DataInput(vfile(n["file"] as! String)), expected: id, to: DiscardOutput())
+            let r = try testVault.openInbox(DataInput(vfile(n["file"] as! String)), expected: id, state: testState)
+            try r.decryptAll(to: DiscardOutput())
         }
         #expect(got == n["expect"] as? String, "\(n["name"]!)")
+    }
+
+    /// A record that fails is skipped by loadState, never merged.
+    @Test func badRecordsAreSkipped() {
+        let recs = NegativeTests.cases.filter { $0["kind"] as! String == "record" }
+        let candidates = recs.map { n in
+            let d = vfile(n["file"] as! String)
+            return RecoveryCandidate(path: n["path"] as! String) { DataInput(d) }
+        }
+        let (st, skipped) = testVault.loadState(candidates)
+        #expect(skipped.count == recs.count)
+        #expect(st.allDevices.isEmpty)
     }
 }
