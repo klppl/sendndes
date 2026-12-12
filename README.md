@@ -30,7 +30,7 @@
 
 A **vault** is a folder of encrypted files. Keep it anywhere: your Mac, a NAS, Google Drive, Dropbox. Whoever stores or syncs it sees only ciphertext.
 
-An optional **inbox server** lets your other devices send files into the vault. It is write-only and can never read anything.
+An optional **inbox server** lets your other devices send files into the vault. Each device seals files with its own key; the server holds no key and can never read anything. A lost device can be revoked.
 
 ```
  Mac / iPhone ──encrypt on the device──> inbox server
@@ -43,7 +43,7 @@ An optional **inbox server** lets your other devices send files into the vault. 
 | **Mac app** | Create, unlock and browse the vault. Touch ID, in-memory viewer, auto-lock. Pulls in what the inbox received. |
 | **iPhone app** | Send-only. Share photos and files from any app; they are encrypted on the phone. |
 | **Inbox server** (`ndesd`) | The drop box. Runs in Docker or as a Linux binary. |
-| **CLI** (`ndes`) | Everything the Mac app does, plus verify, recover and change passphrase. |
+| **CLI** (`ndes`) | Everything the Mac app does, plus verify, recover, change passphrase, and pair, list and revoke sender devices (`ndes device`). |
 
 ## Get started
 
@@ -67,6 +67,7 @@ The [guide](https://klppl.github.io/sendndes/guide/) covers each step with scree
 
 - **Encrypted:** file contents, names and folder structure, against the storage host, the sync service and the inbox server. Any tampering is detected.
 - **Visible to the host:** how many files there are, roughly how big (sizes are padded), and modification times.
+- **Format v4:** vaults made by 0.1.6 or earlier are not readable by this version; create a fresh vault.
 - **Not protected:** malware on an unlocked device, a weak passphrase, losing both passphrase and recovery key, or a host deleting files or rolling them back.
 
 - **Optional:** *Bind vault to this Mac* (Settings → Security) adds a secret from this Mac's Keychain to the passphrase, so a copy of the vault folder can't be attacked by guessing passphrases. Elsewhere, only the recovery key opens it. See [SECURITY.md](SECURITY.md).

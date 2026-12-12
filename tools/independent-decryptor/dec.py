@@ -1,5 +1,5 @@
 """
-Independent Decryptor and Validator for Ndes v1 format.
+Independent Decryptor and Validator for the Ndes v4 format.
 Derived strictly from SPEC.md and testvectors/ specification.
 """
 
@@ -10,6 +10,8 @@ import base64
 import hashlib
 import unicodedata
 import math
+import hmac
+import re
 from typing import Tuple, Dict, Any, Optional
 
 import argon2.low_level as argon2_ll
@@ -46,291 +48,268 @@ def hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int = 32) -> bytes
     return hkdf.derive(ikm)
 
 
+V = b"ndes/v4/"
+FORMAT_VERSION = 0x03          # objects, inbox files and state records (SPEC 5.1)
+KIND_OBJECT, KIND_INBOX, KIND_RECORD = 0x01, 0x02, 0x03
+KDF_MIN_T, KDF_MAX_T = 3, 10
+KDF_MIN_M_KIB, KDF_MAX_M_KIB = 1 << 20, 4 << 20   # 1 GiB .. 4 GiB
+
+
 def derive_subkeys_from_vk(vk: bytes) -> Dict[str, bytes]:
     """
-    Subkeys from VK (SPEC 3):
-    - "ndes/v1/wrap" -> K_wrap
-    - "ndes/v1/inbox-x25519" -> inbox X25519 private key (clamped)
-    - "ndes/v1/inbox-auth" -> K_auth
+    Subkeys from VK (SPEC 3), each HKDF-SHA256(ikm=VK, salt=empty, info):
+    - "ndes/v4/wrap"         -> K_wrap
+    - "ndes/v4/state"        -> K_state
+    - "ndes/v4/inbox-x25519" -> inbox X25519 private key (clamped)
     - inbox_pub = X25519(inbox private key, base point 9)
+    Per-device keys (sender_key) and ingest ids (ingest_id) take a salt.
     """
-    k_wrap = hkdf_sha256(ikm=vk, salt=b"", info=b"ndes/v1/wrap", length=32)
-    inbox_priv_raw = hkdf_sha256(ikm=vk, salt=b"", info=b"ndes/v1/inbox-x25519", length=32)
+    k_wrap = hkdf_sha256(ikm=vk, salt=b"", info=V + b"wrap")
+    k_state = hkdf_sha256(ikm=vk, salt=b"", info=V + b"state")
+    inbox_priv_raw = hkdf_sha256(ikm=vk, salt=b"", info=V + b"inbox-x25519")
     inbox_priv_clamped = clamp_x25519_private_key(inbox_priv_raw)
-    k_auth = hkdf_sha256(ikm=vk, salt=b"", info=b"ndes/v1/inbox-auth", length=32)
-
-    priv_key = X25519PrivateKey.from_private_bytes(inbox_priv_clamped)
-    inbox_pub = priv_key.public_key().public_bytes_raw()
-
+    inbox_pub = X25519PrivateKey.from_private_bytes(inbox_priv_clamped).public_key().public_bytes_raw()
     return {
+        "vk": vk,
         "k_wrap": k_wrap,
+        "k_state": k_state,
         "inbox_priv_raw": inbox_priv_raw,
         "inbox_priv": inbox_priv_clamped,
-        "k_auth": k_auth,
         "inbox_pub": inbox_pub,
     }
 
 
+def sender_key(vk: bytes, device_id: bytes) -> bytes:
+    """K_auth_d = HKDF(ikm=VK, salt=device_id, info="ndes/v4/inbox-auth")."""
+    return hkdf_sha256(ikm=vk, salt=device_id, info=V + b"inbox-auth")
+
+
+def ingest_id(vk: bytes, inbox_file_id: bytes) -> bytes:
+    """Object id of an ingested inbox file: HKDF(VK, salt=inbox file_id, "ndes/v4/ingest-id")[:16]."""
+    return hkdf_sha256(ikm=vk, salt=inbox_file_id, info=V + b"ingest-id")[:16]
+
+
 def derive_subkeys_from_fk(fk: bytes) -> Tuple[bytes, bytes]:
     """Subkeys from FK (SPEC 3): K_content and K_meta."""
-    k_content = hkdf_sha256(ikm=fk, salt=b"", info=b"ndes/v1/content", length=32)
-    k_meta = hkdf_sha256(ikm=fk, salt=b"", info=b"ndes/v1/meta", length=32)
-    return k_content, k_meta
+    return hkdf_sha256(ikm=fk, salt=b"", info=V + b"content"), hkdf_sha256(ikm=fk, salt=b"", info=V + b"meta")
 
 
 def compute_recovery_checksum(vk: bytes) -> bytes:
-    """First 3 bytes of SHA-256('ndes/v1/recovery-checksum' | VK)."""
-    h = hashlib.sha256(b"ndes/v1/recovery-checksum" + vk).digest()
-    return h[:3]
+    """First 3 bytes of SHA-256('ndes/v4/recovery-checksum' | VK)."""
+    return hashlib.sha256(V + b"recovery-checksum" + vk).digest()[:3]
 
 
 def format_recovery_key(vk: bytes) -> str:
     """Format 35 bytes (VK | checksum) into 56 chars base32, 14 groups of 4 separated by '-'."""
-    chk = compute_recovery_checksum(vk)
-    raw = vk + chk
-    b32 = base64.b32encode(raw).decode('ascii')
+    b32 = base64.b32encode(vk + compute_recovery_checksum(vk)).decode('ascii')
     return '-'.join(b32[i:i+4] for i in range(0, len(b32), 4))
 
 
 def decode_recovery_key(key_str: str) -> bytes:
     """
-    Decodes recovery key per SPEC 3:
-    Ignore spaces and hyphens. ASCII letters are uppercased (no other case mapping).
-    Must be exactly 56 base32 characters.
-    Checksum must match.
+    Decodes a recovery key (SPEC 3): spaces and hyphens are ignored, ASCII
+    letters uppercased, exactly 56 base32 characters, checksum must match.
     """
     cleaned = key_str.replace(" ", "").replace("-", "")
-    # ASCII letters are uppercased (no other case mapping, SPEC 3)
-    ascii_trans = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-    cleaned_upper = cleaned.translate(ascii_trans)
+    cleaned_upper = cleaned.translate(str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
     if len(cleaned_upper) != 56:
         raise NdesError("malformed", f"Recovery key length is {len(cleaned_upper)}, expected 56 characters")
-    
-    # Check RFC 4648 Base32 alphabet: A-Z, 2-7
-    b32_alphabet = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
-    for c in cleaned_upper:
-        if c not in b32_alphabet:
-            raise NdesError("malformed", f"Invalid base32 character in recovery key: {c}")
-
-    try:
-        raw = base64.b32decode(cleaned_upper)
-    except Exception as e:
-        raise NdesError("malformed", f"Base32 decode failure: {e}")
-
-    if len(raw) != 35:
-        raise NdesError("malformed", f"Decoded recovery key length is {len(raw)}, expected 35 bytes")
-
+    if any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" for c in cleaned_upper):
+        raise NdesError("malformed", "Invalid base32 character in recovery key")
+    raw = base64.b32decode(cleaned_upper)
     vk = raw[:32]
-    expected_chk = compute_recovery_checksum(vk)
-    given_chk = raw[32:]
-
-    # Constant time comparison
-    if not (math.isclose(0, 0) and hashlib.sha256(given_chk).digest() == hashlib.sha256(expected_chk).digest() and given_chk == expected_chk):
+    if not hmac.compare_digest(raw[32:], compute_recovery_checksum(vk)):
         raise NdesError("recovery_typo", "Recovery key checksum mismatch")
-
     return vk
 
 
-def build_config_aad(alg: str, salt: bytes, t: int, m_kib: int, p: int, inbox_pub: bytes) -> bytes:
+def bind_kid(device_secret: bytes) -> bytes:
+    """kid = HKDF(ikm=device secret, salt=empty, info="ndes/v4/bind-kid")[:16]."""
+    return hkdf_sha256(ikm=device_secret, salt=b"", info=V + b"bind-kid")[:16]
+
+
+def build_config_aad(t: int, m_kib: int, p: int, salt: bytes, kid: Optional[bytes]) -> bytes:
     """
     config_aad (SPEC 4.2):
-    "ndes-config-v1"   14 ASCII bytes
-    u8 len(alg)         = 8
-    alg                 "argon2id"
-    salt                16 raw bytes
-    u32 t               big-endian
-    u32 m_kib           big-endian
-    u32 p               big-endian
-    inbox_pub           32 raw bytes
-    Total: 83 bytes.
+      "ndes-config-v4"  14 ASCII bytes
+      u8 len(alg) = 8, "argon2id"
+      u32be t, u32be m_kib, u32be p
+      salt              16 bytes
+      u8 bound          0 or 1
+      kid               16 bytes, only when bound
+    52 bytes unbound, 68 bound.
     """
-    alg_bytes = alg.encode('ascii')
-    aad = (
-        b"ndes-config-v1" +
-        bytes([len(alg_bytes)]) +
-        alg_bytes +
-        salt +
-        t.to_bytes(4, 'big') +
-        m_kib.to_bytes(4, 'big') +
-        p.to_bytes(4, 'big') +
-        inbox_pub
-    )
-    return aad
+    aad = b"ndes-config-v4" + bytes([8]) + b"argon2id"
+    aad += t.to_bytes(4, 'big') + m_kib.to_bytes(4, 'big') + p.to_bytes(4, 'big') + salt
+    return aad + (b"\x01" + kid if kid is not None else b"\x00")
 
 
-def serialize_canonical_vault_json(v_dict: dict) -> bytes:
-    """
-    Writers produce exactly these bytes (SPEC 4.2):
-    LF line endings, two-space indent, the `kdf` object on one line with the spacing shown, and one trailing LF.
-    """
-    kdf = v_dict["kdf"]
-    line_kdf = f'  "kdf": {{ "alg": "{kdf["alg"]}", "salt": "{kdf["salt"]}", "t": {kdf["t"]}, "m_kib": {kdf["m_kib"]}, "p": {kdf["p"]} }}'
-    lines = [
-        '{',
-        f'  "v": {v_dict["v"]},',
-        f'{line_kdf},',
-        f'  "wrapped_vk": "{v_dict["wrapped_vk"]}",',
-        f'  "inbox_pub": "{v_dict["inbox_pub"]}"',
-        '}\n'
-    ]
-    return '\n'.join(lines).encode('utf-8')
+def serialize_canonical_vault_json(t: int, m_kib: int, salt_b64: str, kid_b64: Optional[str], wrapped_b64: str) -> bytes:
+    """The exact bytes a writer produces (SPEC 4.2)."""
+    out = '{\n  "v": 4,\n'
+    out += f'  "kdf": {{ "alg": "argon2id", "t": {t}, "m_kib": {m_kib}, "p": 1 }},\n'
+    out += f'  "salt": "{salt_b64}",\n'
+    if kid_b64 is not None:
+        out += f'  "bind": {{ "kid": "{kid_b64}" }},\n'
+    out += f'  "wrapped_vk": "{wrapped_b64}"\n}}\n'
+    return out.encode('utf-8')
 
 
-def unlock_vault_json(vault_json_bytes: bytes, passphrase: str) -> Tuple[bytes, Dict[str, Any]]:
-    """
-    Unlocks vault.json per SPEC 4.2 and 4.3.
-    Returns (VK, subkeys_dict).
-    """
+def _strict_int(x: Any) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def _decode_b64(field_name: str, s: Any, expected_len: int) -> bytes:
+    if not isinstance(s, str):
+        raise NdesError("malformed", f"{field_name} must be a string")
+    try:
+        raw = base64.b64decode(s, validate=True)
+    except Exception as e:
+        raise NdesError("malformed", f"Invalid base64 in {field_name}: {e}")
+    if len(raw) != expected_len or base64.b64encode(raw).decode('ascii') != s:
+        raise NdesError("malformed", f"{field_name} is not {expected_len} bytes of canonical base64")
+    return raw
+
+
+def parse_vault_json(vault_json_bytes: bytes) -> Dict[str, Any]:
+    """Parses and checks vault.json (SPEC 4.2) without running the KDF."""
     if len(vault_json_bytes) > 4096:
         raise NdesError("malformed", "vault.json larger than 4096 bytes")
 
-    # Passphrase encoding check (SPEC 3)
+    def no_dupes(pairs):
+        d = {}
+        for k, v in pairs:
+            if k in d:
+                raise NdesError("malformed", f"duplicate key {k}")
+            d[k] = v
+        return d
     try:
-        passphrase_bytes = passphrase.encode('utf-8')
-    except UnicodeEncodeError:
-        raise NdesError("malformed", "Passphrase is not valid UTF-8")
-    
-    # NFC normalization
-    passphrase_nfc = unicodedata.normalize('NFC', passphrase)
-    passphrase_nfc_bytes = passphrase_nfc.encode('utf-8')
-
-    # Parse JSON
-    try:
-        vault_data = json.loads(vault_json_bytes.decode('utf-8'))
+        vault_data = json.loads(vault_json_bytes.decode('utf-8'), object_pairs_hook=no_dupes)
+    except NdesError:
+        raise
     except Exception as e:
         raise NdesError("malformed", f"JSON parse error: {e}")
+    if not isinstance(vault_data, dict) or "v" not in vault_data:
+        raise NdesError("malformed", "missing v")
+    # The version is looked at first: another version is "unsupported" whatever else it carries.
+    if not _strict_int(vault_data["v"]):
+        raise NdesError("malformed", "v is not an integer")
+    if vault_data["v"] != 4:
+        raise NdesError("unsupported", f"Unsupported vault.json version {vault_data['v']}")
 
-    # Check keys
-    expected_top_keys = {"v", "kdf", "wrapped_vk", "inbox_pub"}
-    if set(vault_data.keys()) != expected_top_keys:
-        raise NdesError("malformed", f"Top-level keys mismatch or extra/missing keys: {list(vault_data.keys())}")
-
-    kdf = vault_data.get("kdf")
+    allowed = {"v", "kdf", "salt", "bind", "wrapped_vk"}
+    if not set(vault_data) <= allowed:
+        raise NdesError("malformed", f"unknown keys: {sorted(set(vault_data) - allowed)}")
+    for k in ("kdf", "salt", "wrapped_vk"):
+        if k not in vault_data:
+            raise NdesError("malformed", f"missing {k}")
+    kdf = vault_data["kdf"]
     if not isinstance(kdf, dict):
         raise NdesError("malformed", "kdf is not an object")
+    if set(kdf) != {"alg", "t", "m_kib", "p"}:
+        raise NdesError("malformed", f"kdf keys: {sorted(kdf)}")
+    if not isinstance(kdf["alg"], str) or not all(_strict_int(kdf[k]) for k in ("t", "m_kib", "p")):
+        raise NdesError("malformed", "kdf field types")
+    if kdf["alg"] != "argon2id" or kdf["p"] != 1:
+        raise NdesError("unsupported", "KDF parameters")
+    if not (KDF_MIN_T <= kdf["t"] <= KDF_MAX_T and KDF_MIN_M_KIB <= kdf["m_kib"] <= KDF_MAX_M_KIB):
+        raise NdesError("unsupported", "KDF parameters out of bounds")
 
-    expected_kdf_keys = {"alg", "salt", "t", "m_kib", "p"}
-    if set(kdf.keys()) != expected_kdf_keys:
-        raise NdesError("malformed", f"kdf keys mismatch: {list(kdf.keys())}")
+    salt = _decode_b64("salt", vault_data["salt"], 16)
+    kid = None
+    if "bind" in vault_data:
+        bind = vault_data["bind"]
+        if not isinstance(bind, dict) or set(bind) != {"kid"}:
+            raise NdesError("malformed", "bind must be exactly {kid}")
+        kid = _decode_b64("bind.kid", bind["kid"], 16)
+    wrapped_vk = _decode_b64("wrapped_vk", vault_data["wrapped_vk"], 60)
 
-    # Version and KDF parameter support check (unsupported)
-    if vault_data.get("v") != 1:
-        raise NdesError("unsupported", f"Unsupported format version {vault_data.get('v')}")
+    canonical = serialize_canonical_vault_json(
+        kdf["t"], kdf["m_kib"], vault_data["salt"],
+        vault_data["bind"]["kid"] if kid is not None else None, vault_data["wrapped_vk"])
+    if canonical != vault_json_bytes:
+        raise NdesError("malformed", "vault.json is not in canonical form")
+    return {"t": kdf["t"], "m_kib": kdf["m_kib"], "p": 1, "salt": salt, "kid": kid, "wrapped_vk": wrapped_vk}
 
-    if kdf.get("alg") != "argon2id" or kdf.get("t") != 3 or kdf.get("m_kib") != 65536 or kdf.get("p") != 1:
-        raise NdesError("unsupported", f"Unsupported KDF parameters: {kdf}")
 
-    # Base64 validation (malformed)
-    def decode_b64(field_name: str, s: str, expected_len: int) -> bytes:
-        if not isinstance(s, str):
-            raise NdesError("malformed", f"{field_name} must be a string")
-        # Check canonical padding: length % 4 == 0, standard b64 alphabet
-        try:
-            raw = base64.b64decode(s, validate=True)
-        except Exception as e:
-            raise NdesError("malformed", f"Invalid base64 in {field_name}: {e}")
-        if len(raw) != expected_len:
-            raise NdesError("malformed", f"{field_name} decoded to {len(raw)} bytes, expected {expected_len}")
-        # Re-encode to verify canonical form
-        re_encoded = base64.b64encode(raw).decode('ascii')
-        if re_encoded != s:
-            raise NdesError("malformed", f"{field_name} is not canonical base64")
-        return raw
-
-    salt = decode_b64("salt", kdf.get("salt"), 16)
-    wrapped_vk = decode_b64("wrapped_vk", vault_data.get("wrapped_vk"), 60)
-    inbox_pub = decode_b64("inbox_pub", vault_data.get("inbox_pub"), 32)
-
-    # Re-serialization check (SPEC 4.2)
-    canonical_bytes = serialize_canonical_vault_json(vault_data)
-    if canonical_bytes != vault_json_bytes:
-        raise NdesError("malformed", "vault.json does not match canonical writer formatting byte-for-byte")
-
-    # Compute KEK using Argon2id
-    kek = argon2_ll.hash_secret_raw(
-        secret=passphrase_nfc_bytes,
-        salt=salt,
-        time_cost=kdf["t"],
-        memory_cost=kdf["m_kib"],
-        parallelism=kdf["p"],
-        hash_len=32,
-        type=argon2_ll.Type.ID
-    )
-
-    # Unwrap VK
-    config_aad = build_config_aad(kdf["alg"], salt, kdf["t"], kdf["m_kib"], kdf["p"], inbox_pub)
-    wrap_nonce = wrapped_vk[:12]
-    wrapped_ct_and_tag = wrapped_vk[12:]  # 32 ct + 16 tag = 48 bytes
-
-    aead = ChaCha20Poly1305(kek)
+def unlock_vault_json(vault_json_bytes: bytes, passphrase: str, device_secret: Optional[bytes] = None) -> Tuple[bytes, Dict[str, Any]]:
+    """
+    Unlocks vault.json (SPEC 4.2, 4.3, 4.7). Returns (VK, subkeys).
+    A bound vault needs the device secret whose kid bind.kid names; that is
+    checked before the KDF. Success of the AEAD unwrap is the only check
+    that the passphrase is right.
+    """
+    cfg = parse_vault_json(vault_json_bytes)
+    if cfg["kid"] is not None:
+        if device_secret is None or not hmac.compare_digest(bind_kid(device_secret), cfg["kid"]):
+            raise NdesError("device_bound", "vault is bound to another device secret (or none was given)")
+    passphrase_nfc = unicodedata.normalize('NFC', passphrase).encode('utf-8')
+    argon_out = argon2_ll.hash_secret_raw(
+        secret=passphrase_nfc, salt=cfg["salt"], time_cost=cfg["t"], memory_cost=cfg["m_kib"],
+        parallelism=1, hash_len=32, type=argon2_ll.Type.ID)
+    kek = argon_out
+    if cfg["kid"] is not None:
+        kek = hkdf_sha256(ikm=argon_out, salt=device_secret, info=V + b"kek-device-bound")
+    aad = build_config_aad(cfg["t"], cfg["m_kib"], 1, cfg["salt"], cfg["kid"])
     try:
-        vk = aead.decrypt(wrap_nonce, wrapped_ct_and_tag, config_aad)
+        vk = ChaCha20Poly1305(kek).decrypt(cfg["wrapped_vk"][:12], cfg["wrapped_vk"][12:], aad)
     except InvalidTag:
         raise NdesError("wrong_passphrase", "wrong passphrase or altered vault.json")
-
-    # Subkeys from VK
     subkeys = derive_subkeys_from_vk(vk)
-
-    # Compare derived inbox_pub with vault.json inbox_pub in constant time
-    if subkeys["inbox_pub"] != inbox_pub:
-        raise NdesError("inbox_key_mismatch", "derived inbox_pub does not match inbox_pub in vault.json")
-
-    subkeys["vk"] = vk
     subkeys["kek"] = kek
+    subkeys["argon2id_out"] = argon_out
+    subkeys["config_aad"] = aad
     return vk, subkeys
 
 
-def validate_path(path: str, expected_kind: int, header_file_id: bytes) -> str:
+HEX32 = re.compile(r"[0-9a-f]{32}")
+
+
+def validate_path(path: str, expected_kind: int, header_file_id: Optional[bytes] = None) -> bytes:
     """
-    Validates path per SPEC 4.1.
-    Object: objects/<xx>/<32 lowercase hex>.obj
-    Inbox: inbox/<32 lowercase hex>.inb
-    Raises NdesError("path", ...) on any mismatch.
-    Returns expected file_id hex string.
+    Checks a file's vault path (SPEC 4.1) and returns the file_id it names:
+      object:  objects/<first 2 hex>/<32 lowercase hex>.obj
+      inbox:   <32 lowercase hex>.inb (in the inbox dir; a leading dir is ignored)
+      record:  state/<32 lowercase hex>.rec
+    With header_file_id, the name must match it ("path" otherwise).
     """
-    # Normalize separators
-    norm_path = path.replace("\\", "/")
-    if expected_kind == 0x01:
-        idx = norm_path.rfind("objects/")
-        rel = norm_path[idx:] if idx != -1 else norm_path
-    elif expected_kind == 0x02:
-        idx = norm_path.rfind("inbox/")
-        rel = norm_path[idx:] if idx != -1 else norm_path
+    norm = path.replace("\\", "/")
+    if expected_kind == KIND_OBJECT:
+        idx = norm.rfind("objects/")
+        parts = (norm[idx:] if idx != -1 else norm).split("/")
+        if len(parts) != 3 or parts[0] != "objects" or not parts[2].endswith(".obj"):
+            raise NdesError("path", f"Invalid object path: {path}")
+        stem = parts[2][:-4]
+        if not HEX32.fullmatch(stem) or parts[1] != stem[:2]:
+            raise NdesError("path", f"Invalid object path: {path}")
+    elif expected_kind == KIND_INBOX:
+        name = norm.rsplit("/", 1)[-1]
+        if not name.endswith(".inb") or not HEX32.fullmatch(name[:-4]):
+            raise NdesError("path", f"Invalid inbox name: {path}")
+        stem = name[:-4]
+    elif expected_kind == KIND_RECORD:
+        idx = norm.rfind("state/")
+        parts = (norm[idx:] if idx != -1 else norm).split("/")
+        if len(parts) != 2 or parts[0] != "state" or not parts[1].endswith(".rec") or not HEX32.fullmatch(parts[1][:-4]):
+            raise NdesError("path", f"Invalid state record path: {path}")
+        stem = parts[1][:-4]
     else:
-        rel = norm_path
-    parts = rel.split("/")
+        raise NdesError("malformed", f"Unknown kind: {expected_kind}")
+    file_id = bytes.fromhex(stem)
+    if header_file_id is not None and header_file_id != file_id:
+        raise NdesError("path", "header file_id differs from the name")
+    return file_id
 
-    hex_alphabet = set("0123456789abcdef")
 
-    if expected_kind == 0x01:
-        if len(parts) != 3 or parts[0] != "objects":
-            raise NdesError("path", f"Invalid object path structure: {path}")
-        prefix_dir = parts[1]
-        filename = parts[2]
-        if not filename.endswith(".obj"):
-            raise NdesError("path", f"Object filename must end with .obj: {filename}")
-        file_id_str = filename[:-4]
-        if len(file_id_str) != 32 or any(c not in hex_alphabet for c in file_id_str):
-            raise NdesError("path", f"Object file_id must be 32 lowercase hex chars: {file_id_str}")
-        if len(prefix_dir) != 2 or prefix_dir != file_id_str[:2]:
-            raise NdesError("path", f"Prefix dir '{prefix_dir}' does not match file_id prefix '{file_id_str[:2]}'")
-    elif expected_kind == 0x02:
-        if len(parts) != 2 or parts[0] != "inbox":
-            raise NdesError("path", f"Invalid inbox path structure: {path}")
-        filename = parts[1]
-        if not filename.endswith(".inb"):
-            raise NdesError("path", f"Inbox filename must end with .inb: {filename}")
-        file_id_str = filename[:-4]
-        if len(file_id_str) != 32 or any(c not in hex_alphabet for c in file_id_str):
-            raise NdesError("path", f"Inbox file_id must be 32 lowercase hex chars: {file_id_str}")
-    else:
-        raise NdesError("malformed", f"Unknown expected kind: {expected_kind}")
-
-    header_file_id_hex = header_file_id.hex()
-    if file_id_str != header_file_id_hex:
-        raise NdesError("path", f"Path file_id '{file_id_str}' does not match header file_id '{header_file_id_hex}'")
-
-    return file_id_str
+def check_prefix(data: bytes, kind: int) -> bytes:
+    """Checks magic | version | kind (in that order) and returns the header file_id."""
+    if data[:4] != b"NDES":
+        raise NdesError("malformed", "bad magic")
+    if data[4] != FORMAT_VERSION:
+        raise NdesError("unsupported", f"version {data[4]}")
+    if data[5] != kind:
+        raise NdesError("malformed", f"kind {data[5]}, want {kind}")
+    return data[6:22]
 
 
 def parse_and_validate_canonical_metadata(raw_padded_meta: bytes) -> Dict[str, Any]:
@@ -565,239 +544,262 @@ def unpad(meta: Dict[str, Any], content: bytes) -> bytes:
     return content[:size]
 
 
+def _check_meta_len(meta_len: int) -> None:
+    if meta_len < 540 or meta_len > 65564 or (meta_len - 28) % 512 != 0:
+        raise NdesError("malformed", f"Invalid meta_len: {meta_len}")
+
+
+def _decrypt_meta(meta_blob: bytes, k_meta: bytes, prefix: bytes) -> Dict[str, Any]:
+    """meta_blob = nonce(12) | ct | tag(16); AAD = header bytes 0..22 (magic|version|kind|file_id)."""
+    try:
+        raw = ChaCha20Poly1305(k_meta).decrypt(meta_blob[:12], meta_blob[12:], prefix)
+    except InvalidTag:
+        raise NdesError("auth", "meta_blob authentication failed")
+    return parse_and_validate_canonical_metadata(raw)
+
+
+def _decrypt_chunks(data: bytes, offset: int, num_chunks: int, k_content: bytes, file_id: bytes) -> bytes:
+    """Chunk i: nonce = u64be(i) | 00 00 00 | final flag; AAD = file_id."""
+    aead = ChaCha20Poly1305(k_content)
+    out = []
+    for i in range(num_chunks):
+        last = i == num_chunks - 1
+        nonce = i.to_bytes(8, 'big') + b"\x00\x00\x00" + (b"\x01" if last else b"\x00")
+        n = (len(data) - offset) if last else 65552
+        try:
+            out.append(aead.decrypt(nonce, data[offset:offset + n], file_id))
+        except InvalidTag:
+            raise NdesError("auth", f"chunk {i} authentication failed")
+        offset += n
+    return b"".join(out)
+
+
 def decrypt_object_bytes(data: bytes, path: Optional[str], k_wrap: bytes) -> Tuple[Dict[str, Any], bytes]:
     """
-    Decrypts an object file (kind 0x01, format version 0x02) per SPEC 5.
-    Returns (metadata_dict, content_plaintext).
+    Decrypts an object file (SPEC 5). Header (86 bytes + meta_blob):
+      [0:4] "NDES" [4] 0x03 [5] 0x01 [6:22] file_id
+      [22:34] wrap_nonce [34:82] wrapped_fk (FK sealed under K_wrap, AAD = bytes 0..22)
+      [82:86] u32be meta_len, then meta_blob, then the chunks.
     """
+    expected = validate_path(path, KIND_OBJECT) if path is not None else None
     if len(data) < 86:
         raise NdesError("malformed", f"Object file too short ({len(data)} bytes < 86)")
-
-    magic = data[:4]
-    version = data[4]
-    kind = data[5]
-    file_id = data[6:22]
-    wrap_nonce = data[22:34]
-    wrapped_fk = data[34:82]
+    file_id = check_prefix(data, KIND_OBJECT)
+    if expected is not None and expected != file_id:
+        raise NdesError("path", "header file_id differs from the name")
     meta_len = int.from_bytes(data[82:86], 'big')
-
-    if path is not None:
-        validate_path(path, 0x01, file_id)
-
-    if magic != b"NDES":
-        raise NdesError("malformed", f"Invalid magic: {magic!r}")
-    if version != 0x02:
-        raise NdesError("unsupported", f"Unsupported version: {version}")
-    if kind != 0x01:
-        raise NdesError("malformed", f"Invalid object kind: {kind}")
-
-    # meta_len bounds: 540 <= meta_len <= 65564 and (meta_len - 28) % 512 == 0
-    if meta_len < 540 or meta_len > 65564 or (meta_len - 28) % 512 != 0:
-        raise NdesError("malformed", f"Invalid meta_len: {meta_len}")
-
+    _check_meta_len(meta_len)
     header_len = 86 + meta_len
     if len(data) < header_len:
-        raise NdesError("malformed", f"File shorter than header length ({len(data)} < {header_len})")
-
-    meta_blob = data[86:header_len]
-    ct_total = len(data) - header_len
-
-    # Structural check on chunks
-    num_chunks, stored_len = structural_check(ct_total)
-
-    # Decrypt wrapped_fk
-    wrap_aad = data[:22]  # magic, version, kind, file_id
-    aead_wrap = ChaCha20Poly1305(k_wrap)
+        raise NdesError("malformed", "file shorter than its header")
+    num_chunks, stored_len = structural_check(len(data) - header_len)
+    prefix = data[:22]
     try:
-        fk = aead_wrap.decrypt(wrap_nonce, wrapped_fk, wrap_aad)
+        fk = ChaCha20Poly1305(k_wrap).decrypt(data[22:34], data[34:82], prefix)
     except InvalidTag:
-        raise NdesError("auth", "wrapped_fk tag verification failed")
-
-    # Derive subkeys from FK
+        raise NdesError("auth", "wrapped_fk authentication failed")
     k_content, k_meta = derive_subkeys_from_fk(fk)
+    meta = _decrypt_meta(data[86:header_len], k_meta, prefix)
+    check_size(meta, stored_len)
+    return meta, unpad(meta, _decrypt_chunks(data, header_len, num_chunks, k_content, file_id))
 
-    # Decrypt meta_blob
-    meta_nonce = meta_blob[:12]
-    meta_ct_and_tag = meta_blob[12:]
-    meta_aad = magic + bytes([version]) + file_id  # 21 bytes, kind not included
-    aead_meta = ChaCha20Poly1305(k_meta)
+
+# ---- State records (SPEC 4.8) ----
+
+LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+RECORD_FILE_SIZE = 22 + 12 + 64 + 16  # 114
+
+
+def open_record(data: bytes, path: str, k_state: bytes) -> Dict[str, Any]:
+    """
+    A record file is 114 bytes: prefix(22: "NDES"|0x03|0x03|record_id) |
+    nonce(12) | ChaCha20-Poly1305(K_state, nonce, plaintext(64), AAD = prefix).
+    Plaintext: type(1) then
+      0x01 device:    device_id(16) | i64be created | u8 label_len | label
+      0x02 revoke:    device_id(16)
+      0x03 tombstone: object_id(16)
+    and zero bytes to 64.
+    """
+    expected = validate_path(path, KIND_RECORD)
+    if len(data) != RECORD_FILE_SIZE:
+        raise NdesError("malformed", f"a state record is {RECORD_FILE_SIZE} bytes")
+    rid = check_prefix(data, KIND_RECORD)
+    if rid != expected:
+        raise NdesError("path", "header record id differs from the name")
     try:
-        raw_padded_meta = aead_meta.decrypt(meta_nonce, meta_ct_and_tag, meta_aad)
+        plain = ChaCha20Poly1305(k_state).decrypt(data[22:34], data[34:], data[:22])
     except InvalidTag:
-        raise NdesError("auth", "meta_blob tag verification failed")
-
-    # Validate metadata
-    meta_dict = parse_and_validate_canonical_metadata(raw_padded_meta)
-    check_size(meta_dict, stored_len)
-
-    # Decrypt content chunks
-    aead_content = ChaCha20Poly1305(k_content)
-    chunk_aad = file_id
-    content_chunks = []
-    chunk_offset = header_len
-
-    for i in range(num_chunks):
-        is_last = (i == num_chunks - 1)
-        final_flag = 0x01 if is_last else 0x00
-        nonce = i.to_bytes(8, 'big') + b"\x00\x00\x00" + bytes([final_flag])
-        
-        chunk_len = (len(data) - chunk_offset) if is_last else 65552
-        chunk_ct_and_tag = data[chunk_offset:chunk_offset + chunk_len]
-        chunk_offset += chunk_len
-
+        raise NdesError("auth", "state record authentication failed")
+    t = plain[0]
+    used = 17
+    rec: Dict[str, Any] = {"record_id": rid}
+    if t == 0x01:
+        n = plain[25]
+        if n == 0 or n > 32:
+            raise NdesError("malformed", "device label length")
         try:
-            pt = aead_content.decrypt(nonce, chunk_ct_and_tag, chunk_aad)
-        except InvalidTag:
-            raise NdesError("auth", f"Chunk {i} authentication failed")
-        content_chunks.append(pt)
+            label = plain[26:26 + n].decode("ascii")
+        except UnicodeDecodeError:
+            raise NdesError("malformed", "device label")
+        if not LABEL_RE.fullmatch(label):
+            raise NdesError("malformed", "device label")
+        rec.update(type="device", device_id=plain[1:17], created=int.from_bytes(plain[17:25], 'big', signed=True), label=label)
+        used = 26 + n
+    elif t == 0x02:
+        rec.update(type="revoke", device_id=plain[1:17])
+    elif t == 0x03:
+        rec.update(type="tombstone", object_id=plain[1:17])
+    else:
+        raise NdesError("malformed", f"unknown record type {t}")
+    if plain[used:].strip(b"\x00"):
+        raise NdesError("malformed", "record padding is not zero")
+    return rec
 
-    full_content = unpad(meta_dict, b"".join(content_chunks))
-    return meta_dict, full_content
+
+class VaultState:
+    """The vault state: devices (the lowest record id wins for a device_id), revocations, tombstones."""
+
+    def __init__(self):
+        self.devices: Dict[bytes, Tuple[bytes, Dict[str, Any]]] = {}
+        self.revoked = set()
+        self.tombstones = set()
+
+    def add(self, rec: Dict[str, Any]) -> None:
+        if rec["type"] == "device":
+            old = self.devices.get(rec["device_id"])
+            if old is None or rec["record_id"] < old[0]:
+                self.devices[rec["device_id"]] = (rec["record_id"], rec)
+        elif rec["type"] == "revoke":
+            self.revoked.add(rec["device_id"])
+        else:
+            self.tombstones.add(rec["object_id"])
+
+    def sender(self, device_id: bytes) -> Dict[str, Any]:
+        if device_id in self.revoked:
+            raise NdesError("revoked_device", f"device {device_id.hex()} is revoked")
+        if device_id not in self.devices:
+            raise NdesError("unknown_device", f"no device record for {device_id.hex()}")
+        return self.devices[device_id][1]
 
 
-def decrypt_inbox_bytes(data: bytes, path: Optional[str], inbox_priv: bytes, k_auth: bytes, inbox_pub: bytes) -> Tuple[Dict[str, Any], bytes]:
+def load_state(vault_dir: str, k_state: bytes) -> VaultState:
+    st = VaultState()
+    d = os.path.join(vault_dir, "state")
+    if os.path.isdir(d):
+        for name in sorted(os.listdir(d)):
+            with open(os.path.join(d, name), "rb") as f:
+                st.add(open_record(f.read(), "state/" + name, k_state))
+    return st
+
+
+def ingested_meta(meta: Dict[str, Any], label: str) -> Dict[str, Any]:
+    """An ingested object's metadata: dir moves under Inbox/<label>/, rev becomes 1."""
+    m = dict(meta)
+    m["dir"] = f"Inbox/{label}" + (f"/{meta['dir']}" if meta["dir"] else "")
+    m["rev"] = 1
+    return m
+
+
+def decrypt_inbox_bytes(data: bytes, path: Optional[str], subkeys: Dict[str, bytes], state: Optional[VaultState],
+                        check_tombstone: bool = True) -> Tuple[Dict[str, Any], bytes, Dict[str, Any]]:
     """
-    Decrypts an inbox file (kind 0x02) per SPEC 6.
-    Returns (metadata_dict, content_plaintext).
+    Opens an inbox file as ingest does (SPEC 6.3). Header (74 bytes + meta_blob):
+      [0:4] "NDES" [4] 0x03 [5] 0x02 [6:22] file_id [22:38] device_id
+      [38:70] eph_pub [70:74] u32be meta_len, then meta_blob, then the chunks.
+    The sender must be a known, unrevoked device (checked before any DH).
+    FK = HKDF(ikm = DH | K_auth_d, salt = eph_pub | inbox_pub | device_id, info = "ndes/v4/inbox-fk").
+    With check_tombstone, an inbox file whose ingest id is tombstoned is
+    refused ("tombstoned") once its metadata authenticated.
+    Returns (sender metadata, content, sender device record).
     """
-    if len(data) < 58:
-        raise NdesError("malformed", f"Inbox file too short ({len(data)} < 58)")
-
-    magic = data[:4]
-    version = data[4]
-    kind = data[5]
-    file_id = data[6:22]
-    eph_pub = data[22:54]
-    meta_len = int.from_bytes(data[54:58], 'big')
-
-    if path is not None:
-        validate_path(path, 0x02, file_id)
-
-    if magic != b"NDES":
-        raise NdesError("malformed", f"Invalid magic: {magic!r}")
-    if version != 0x02:
-        raise NdesError("unsupported", f"Unsupported version: {version}")
-    if kind != 0x02:
-        raise NdesError("malformed", f"Invalid inbox kind: {kind}")
-
-    # meta_len bounds
-    if meta_len < 540 or meta_len > 65564 or (meta_len - 28) % 512 != 0:
-        raise NdesError("malformed", f"Invalid meta_len: {meta_len}")
-
-    header_len = 58 + meta_len
+    expected = validate_path(path, KIND_INBOX) if path is not None else None
+    if len(data) < 74:
+        raise NdesError("malformed", f"Inbox file too short ({len(data)} < 74)")
+    file_id = check_prefix(data, KIND_INBOX)
+    device_id, eph_pub = data[22:38], data[38:70]
+    meta_len = int.from_bytes(data[70:74], 'big')
+    _check_meta_len(meta_len)
+    if expected is not None and expected != file_id:
+        raise NdesError("path", "header file_id differs from the name")
+    header_len = 74 + meta_len
     if len(data) < header_len:
-        raise NdesError("malformed", f"File shorter than header length ({len(data)} < {header_len})")
-
-    meta_blob = data[58:header_len]
-    ct_total = len(data) - header_len
-
-    # Structural check on chunks
-    num_chunks, stored_len = structural_check(ct_total)
-
-    # Key agreement: X25519(inbox_priv, eph_pub)
-    priv_key = X25519PrivateKey.from_private_bytes(inbox_priv)
+        raise NdesError("malformed", "file shorter than its header")
+    num_chunks, stored_len = structural_check(len(data) - header_len)
+    if state is None:
+        raise NdesError("unknown_device", "no vault state given")
+    sender = state.sender(device_id)
     try:
-        eph_pub_key = X25519PublicKey.from_public_bytes(eph_pub)
-        dh = priv_key.exchange(eph_pub_key)
+        dh = X25519PrivateKey.from_private_bytes(subkeys["inbox_priv"]).exchange(X25519PublicKey.from_public_bytes(eph_pub))
     except Exception as e:
-        raise NdesError("malformed", f"X25519 exchange error: {e}")
-
-    # Reject all-zero DH
-    if dh == b"\x00" * 32:
+        raise NdesError("malformed", f"X25519: {e}")
+    if dh == bytes(32):
         raise NdesError("malformed", "DH result is all-zero")
-
-    # FK derivation
-    ikm = dh + k_auth
-    salt = eph_pub + inbox_pub
-    fk = hkdf_sha256(ikm=ikm, salt=salt, info=b"ndes/v1/inbox-fk", length=32)
-
+    k_auth = sender_key(subkeys["vk"], device_id)
+    fk = hkdf_sha256(ikm=dh + k_auth, salt=eph_pub + subkeys["inbox_pub"] + device_id, info=V + b"inbox-fk")
     k_content, k_meta = derive_subkeys_from_fk(fk)
+    meta = _decrypt_meta(data[74:header_len], k_meta, data[:22])
+    check_size(meta, stored_len)
+    if check_tombstone and ingest_id(subkeys["vk"], file_id) in state.tombstones:
+        raise NdesError("tombstoned", "the ingest id of this inbox file is tombstoned (a replay)")
+    return meta, unpad(meta, _decrypt_chunks(data, header_len, num_chunks, k_content, file_id)), sender
 
-    # Decrypt meta_blob
-    meta_nonce = meta_blob[:12]
-    meta_ct_and_tag = meta_blob[12:]
-    meta_aad = magic + bytes([version]) + file_id
-    aead_meta = ChaCha20Poly1305(k_meta)
-    try:
-        raw_padded_meta = aead_meta.decrypt(meta_nonce, meta_ct_and_tag, meta_aad)
-    except InvalidTag:
-        raise NdesError("auth", "Inbox meta_blob authentication failed (wrong k_auth or corrupted)")
 
-    meta_dict = parse_and_validate_canonical_metadata(raw_padded_meta)
-    check_size(meta_dict, stored_len)
-
-    # Decrypt content chunks
-    aead_content = ChaCha20Poly1305(k_content)
-    chunk_aad = file_id
-    content_chunks = []
-    chunk_offset = header_len
-
-    for i in range(num_chunks):
-        is_last = (i == num_chunks - 1)
-        final_flag = 0x01 if is_last else 0x00
-        nonce = i.to_bytes(8, 'big') + b"\x00\x00\x00" + bytes([final_flag])
-        
-        chunk_len = (len(data) - chunk_offset) if is_last else 65552
-        chunk_ct_and_tag = data[chunk_offset:chunk_offset + chunk_len]
-        chunk_offset += chunk_len
-
-        try:
-            pt = aead_content.decrypt(nonce, chunk_ct_and_tag, chunk_aad)
-        except InvalidTag:
-            raise NdesError("auth", f"Inbox chunk {i} authentication failed")
-        content_chunks.append(pt)
-
-    full_content = unpad(meta_dict, b"".join(content_chunks))
-    return meta_dict, full_content
+def _write_outputs(args, meta: Dict[str, Any], payload: bytes) -> None:
+    meta_json = json.dumps(meta, indent=2, ensure_ascii=False)
+    if args.meta_out:
+        with open(args.meta_out, "w", encoding="utf-8") as f:
+            f.write(meta_json + "\n")
+    else:
+        sys.stderr.write(f"Metadata:\n{meta_json}\n")
+    if args.out:
+        with open(args.out, "wb") as f:
+            f.write(payload)
+        sys.stderr.write(f"Decrypted {len(payload)} bytes to {args.out}\n")
+    elif not sys.stdout.isatty():
+        sys.stdout.buffer.write(payload)
+    else:
+        sys.stderr.write(f"Decrypted {len(payload)} bytes. Specify --out to save it.\n")
 
 
 def main():
     import argparse
     import getpass
 
-    parser = argparse.ArgumentParser(
-        description="Independent Decryptor and Validator for Ndes v1 format."
-    )
-    subparsers = parser.add_subparsers(dest="subcommand", required=True)
+    parser = argparse.ArgumentParser(description="Independent decryptor and validator for the Ndes v4 format.")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    # Subcommand: unlock
-    p_unlock = subparsers.add_parser("unlock", help="Unlock vault.json with passphrase")
-    p_unlock.add_argument("vault_file", help="Path to vault.json")
-    p_unlock.add_argument("--passphrase", help="Passphrase string")
-    p_unlock.add_argument("--passphrase-stdin", action="store_true", help="Read passphrase from stdin")
+    p = sub.add_parser("unlock", help="Unlock vault.json with a passphrase")
+    p.add_argument("vault_file")
+    p.add_argument("--passphrase")
+    p.add_argument("--passphrase-stdin", action="store_true")
+    p.add_argument("--device-secret-hex", help="device secret of a bound vault (64 hex)")
 
-    # Subcommand: decrypt-object
-    p_obj = subparsers.add_parser("decrypt-object", help="Decrypt an object file (.obj)")
-    p_obj.add_argument("object_file", help="Path to .obj file")
-    p_obj.add_argument("--vk-hex", help="Vault Key (VK) in hex (64 hex characters)")
-    p_obj.add_argument("--k-wrap-hex", help="K_wrap in hex (64 hex characters)")
-    p_obj.add_argument("--no-path-check", action="store_true", help="Skip path and filename validation against header file_id")
-    p_obj.add_argument("--vault-path", help="Relative vault path to validate against (defaults to object_file)")
-    p_obj.add_argument("--out", "-o", help="Output file path for decrypted payload")
-    p_obj.add_argument("--meta-out", help="Output file path for metadata JSON")
+    p = sub.add_parser("decrypt-object", help="Decrypt an object file (.obj)")
+    p.add_argument("object_file")
+    p.add_argument("--vk-hex", required=True)
+    p.add_argument("--no-path-check", action="store_true")
+    p.add_argument("--vault-path", help="vault-relative path to check (defaults to object_file)")
+    p.add_argument("--out", "-o")
+    p.add_argument("--meta-out")
 
-    # Subcommand: decrypt-inbox
-    p_inb = subparsers.add_parser("decrypt-inbox", help="Decrypt an inbox file (.inb)")
-    p_inb.add_argument("inbox_file", help="Path to .inb file")
-    p_inb.add_argument("--vk-hex", help="Vault Key (VK) in hex (64 hex characters)")
-    p_inb.add_argument("--inbox-priv-hex", help="Inbox private key in hex (64 hex characters)")
-    p_inb.add_argument("--k-auth-hex", help="K_auth in hex (64 hex characters)")
-    p_inb.add_argument("--inbox-pub-hex", help="Inbox public key in hex (64 hex characters)")
-    p_inb.add_argument("--no-path-check", action="store_true", help="Skip path and filename validation against header file_id")
-    p_inb.add_argument("--vault-path", help="Relative vault path to validate against (defaults to inbox_file)")
-    p_inb.add_argument("--out", "-o", help="Output file path for decrypted payload")
-    p_inb.add_argument("--meta-out", help="Output file path for metadata JSON")
+    p = sub.add_parser("decrypt-inbox", help="Open an inbox file (.inb) as ingest would")
+    p.add_argument("inbox_file")
+    p.add_argument("--vk-hex", required=True)
+    p.add_argument("--vault", required=True, help="vault directory, for its state/ records")
+    p.add_argument("--no-tombstone-check", action="store_true")
+    p.add_argument("--out", "-o")
+    p.add_argument("--meta-out", help="writes the metadata the ingested object gets")
 
-    # Subcommand: decode-recovery-key
-    p_reckey = subparsers.add_parser("decode-recovery-key", help="Decode and verify a recovery key")
-    p_reckey.add_argument("key", help="Formatted recovery key (56 base32 characters)")
+    p = sub.add_parser("list-state", help="Authenticate and list the vault's state records")
+    p.add_argument("vault")
+    p.add_argument("--vk-hex", required=True)
 
-    # Subcommand: format-recovery-key
-    p_fmtkey = subparsers.add_parser("format-recovery-key", help="Format a VK into a recovery key")
-    p_fmtkey.add_argument("vk_hex", help="Vault Key (VK) in hex (64 hex characters)")
+    p = sub.add_parser("decode-recovery-key")
+    p.add_argument("key")
+    p = sub.add_parser("format-recovery-key")
+    p.add_argument("vk_hex")
 
     args = parser.parse_args()
-
     try:
         if args.subcommand == "unlock":
             with open(args.vault_file, "rb") as f:
@@ -805,107 +807,39 @@ def main():
             if args.passphrase is not None:
                 passphrase = args.passphrase
             elif args.passphrase_stdin:
-                passphrase = sys.stdin.read().rstrip("\r\n")
+                passphrase = sys.stdin.readline().rstrip("\r\n")
             else:
-                passphrase = getpass.getpass("Enter passphrase: ")
-
-            vk, subkeys = unlock_vault_json(vault_bytes, passphrase)
-            out = {
-                "vk": vk.hex(),
-                "kek": subkeys["kek"].hex(),
-                "k_wrap": subkeys["k_wrap"].hex(),
-                "k_auth": subkeys["k_auth"].hex(),
-                "inbox_pub": subkeys["inbox_pub"].hex(),
-                "inbox_priv": subkeys["inbox_priv"].hex(),
-            }
-            print(json.dumps(out, indent=2))
-
+                passphrase = getpass.getpass("Passphrase: ")
+            secret = bytes.fromhex(args.device_secret_hex) if args.device_secret_hex else None
+            vk, k = unlock_vault_json(vault_bytes, passphrase, secret)
+            print(json.dumps({n: k[n].hex() for n in ("vk", "kek", "k_wrap", "k_state", "inbox_pub", "inbox_priv")}, indent=2))
         elif args.subcommand == "decrypt-object":
-            if args.k_wrap_hex:
-                k_wrap = bytes.fromhex(args.k_wrap_hex)
-            elif args.vk_hex:
-                vk = bytes.fromhex(args.vk_hex)
-                k_wrap = derive_subkeys_from_vk(vk)["k_wrap"]
-            else:
-                parser.error("Either --vk-hex or --k-wrap-hex must be provided.")
-
+            k_wrap = derive_subkeys_from_vk(bytes.fromhex(args.vk_hex))["k_wrap"]
             with open(args.object_file, "rb") as f:
                 data = f.read()
-
-            target_path = None if args.no_path_check else (args.vault_path or args.object_file)
-            meta, payload = decrypt_object_bytes(data, path=target_path, k_wrap=k_wrap)
-            meta_json = json.dumps(meta, indent=2)
-            if args.meta_out:
-                with open(args.meta_out, "w", encoding="utf-8") as f:
-                    f.write(meta_json + "\n")
-            else:
-                sys.stderr.write(f"Metadata:\n{meta_json}\n")
-
-            if args.out:
-                with open(args.out, "wb") as f:
-                    f.write(payload)
-                sys.stderr.write(f"Decrypted {len(payload)} bytes to {args.out}\n")
-            else:
-                if not sys.stdout.isatty():
-                    sys.stdout.buffer.write(payload)
-                else:
-                    sys.stderr.write(
-                        f"Decrypted {len(payload)} bytes successfully. Specify --out to save payload.\n"
-                    )
-
+            path = None if args.no_path_check else (args.vault_path or args.object_file)
+            meta, payload = decrypt_object_bytes(data, path, k_wrap)
+            _write_outputs(args, meta, payload)
         elif args.subcommand == "decrypt-inbox":
-            if args.vk_hex:
-                vk = bytes.fromhex(args.vk_hex)
-                subkeys = derive_subkeys_from_vk(vk)
-                inbox_priv = subkeys["inbox_priv"]
-                k_auth = subkeys["k_auth"]
-                inbox_pub = subkeys["inbox_pub"]
-            elif args.inbox_priv_hex and args.k_auth_hex and args.inbox_pub_hex:
-                inbox_priv = bytes.fromhex(args.inbox_priv_hex)
-                k_auth = bytes.fromhex(args.k_auth_hex)
-                inbox_pub = bytes.fromhex(args.inbox_pub_hex)
-            else:
-                parser.error("Must provide either --vk-hex or all three (--inbox-priv-hex, --k-auth-hex, --inbox-pub-hex).")
-
+            k = derive_subkeys_from_vk(bytes.fromhex(args.vk_hex))
+            st = load_state(args.vault, k["k_state"])
             with open(args.inbox_file, "rb") as f:
                 data = f.read()
-
-            target_path = None if args.no_path_check else (args.vault_path or args.inbox_file)
-            meta, payload = decrypt_inbox_bytes(
-                data,
-                path=target_path,
-                inbox_priv=inbox_priv,
-                k_auth=k_auth,
-                inbox_pub=inbox_pub,
-            )
-            meta_json = json.dumps(meta, indent=2)
-            if args.meta_out:
-                with open(args.meta_out, "w", encoding="utf-8") as f:
-                    f.write(meta_json + "\n")
-            else:
-                sys.stderr.write(f"Metadata:\n{meta_json}\n")
-
-            if args.out:
-                with open(args.out, "wb") as f:
-                    f.write(payload)
-                sys.stderr.write(f"Decrypted {len(payload)} bytes to {args.out}\n")
-            else:
-                if not sys.stdout.isatty():
-                    sys.stdout.buffer.write(payload)
-                else:
-                    sys.stderr.write(
-                        f"Decrypted {len(payload)} bytes successfully. Specify --out to save payload.\n"
-                    )
-
+            meta, payload, sender = decrypt_inbox_bytes(data, args.inbox_file, k, st, not args.no_tombstone_check)
+            fid = validate_path(args.inbox_file, KIND_INBOX)
+            sys.stderr.write(f"Sender: {sender['label']} ({sender['device_id'].hex()}); ingest id {ingest_id(k['vk'], fid).hex()}\n")
+            _write_outputs(args, ingested_meta(meta, sender["label"]), payload)
+        elif args.subcommand == "list-state":
+            k = derive_subkeys_from_vk(bytes.fromhex(args.vk_hex))
+            st = load_state(args.vault, k["k_state"])
+            for did, (_, rec) in sorted(st.devices.items(), key=lambda x: x[1][1]["label"]):
+                print(f"device {did.hex()} {rec['label']}{' (revoked)' if did in st.revoked else ''}")
+            for oid in sorted(st.tombstones):
+                print(f"tombstone {oid.hex()}")
         elif args.subcommand == "decode-recovery-key":
-            vk = decode_recovery_key(args.key)
-            print(vk.hex())
-
+            print(decode_recovery_key(args.key).hex())
         elif args.subcommand == "format-recovery-key":
-            vk = bytes.fromhex(args.vk_hex)
-            key_str = format_recovery_key(vk)
-            print(key_str)
-
+            print(format_recovery_key(bytes.fromhex(args.vk_hex)))
     except NdesError as e:
         sys.stderr.write(f"Error [{e.err_class}]: {e}\n")
         sys.exit(1)
