@@ -225,3 +225,26 @@ func boundUnlocksTo(t *testing.T, dir, pass string, s *core.DeviceSecret, vk [co
 		t.Fatal("vault.json unlocks to another VK")
 	}
 }
+
+// Review follow-ups: an interactive upgrade-kdf on a bound vault without
+// the device key refuses before prompting; a malformed recovery key in bind
+// is reported as wrong-recovery-key.
+func TestBoundReviewFollowUps(t *testing.T) {
+	v, s := boundVault(t)
+	term := &fakeTerminal{answers: []string{strings.TrimSuffix(pw, "\n")}}
+	var out, errb bytes.Buffer
+	a := &app{stdin: strings.NewReader(""), stdout: &out, stderr: &errb, term: term}
+	if code := a.run([]string{"upgrade-kdf", "--vault", v.dir}); code == 0 {
+		t.Fatal("upgrade-kdf without the device key succeeded")
+	}
+	if len(term.answers) != 1 {
+		t.Fatal("upgrade-kdf asked for the passphrase before refusing")
+	}
+	if !strings.Contains(errb.String(), "bound to a Mac") {
+		t.Fatalf("message: %s", errb.String())
+	}
+	r := fails(t, v.bind(s, "NOT-A-RECOVERY-KEY", "--json"))
+	if !strings.Contains(r.stdout, `"code":"wrong-recovery-key"`) {
+		t.Fatalf("malformed key: %s", r.stdout)
+	}
+}

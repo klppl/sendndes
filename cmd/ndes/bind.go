@@ -14,13 +14,17 @@ import (
 // another vault.
 var errRecoveryKeyNotThisVault = errors.New("that recovery key does not belong to this vault")
 
+// errNotARecoveryKey: bind was given something that does not decode as a
+// recovery key at all (wrong length or characters).
+var errNotARecoveryKey = errors.New("that is not a recovery key (56 letters and digits in groups of four)")
+
 // errBoundElsewhere: bind found vault.json already bound to another device key.
 var errBoundElsewhere = errors.New("vault.json is already bound to another device key")
 
 // bindErrCode is upgradeErrCode plus bind's own failures.
 func bindErrCode(err error) string {
 	switch {
-	case errors.Is(err, errRecoveryKeyNotThisVault):
+	case errors.Is(err, errRecoveryKeyNotThisVault), errors.Is(err, errNotARecoveryKey):
 		return "wrong-recovery-key"
 	case errors.Is(err, core.ErrRecoveryKeyTypo):
 		return "recovery-typo"
@@ -100,8 +104,11 @@ func (a *app) cmdBind(args []string) (retErr error) {
 		return err
 	}
 	vk, err := core.DecodeRecoveryKey(rk)
-	if err != nil {
+	if errors.Is(err, core.ErrRecoveryKeyTypo) {
 		return err
+	}
+	if err != nil {
+		return fmt.Errorf("%w; nothing written", errNotARecoveryKey)
 	}
 	defer clear(vk[:])
 	c, data, err := readLockedConfig(v)

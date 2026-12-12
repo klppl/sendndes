@@ -108,6 +108,14 @@ func (a *app) cmdUpgradeKDF(args []string) (retErr error) {
 	if err := a.readDeviceSecret(); err != nil {
 		return err
 	}
+	// A bound vault without its device key: refuse before asking for a
+	// passphrase that cannot work on its own (the locked re-read below
+	// decides for real).
+	if data, err := v.readConfig(); err == nil {
+		if c, err := core.ParseConfig(data); err == nil && c.Bound() && a.deviceSecret == nil {
+			return errBoundHint(core.ErrDeviceBound)
+		}
+	}
 	pass, err := a.readSecret("Passphrase: ")
 	if err != nil {
 		return err
