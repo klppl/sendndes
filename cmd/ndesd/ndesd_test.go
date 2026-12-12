@@ -63,13 +63,21 @@ func (l *pipeListener) dial() (net.Conn, error) {
 	}
 	c1, c2 := net.Pipe()
 	select {
-	case l.ch <- c1:
+	case l.ch <- loopbackConn{c1}:
 		return c2, nil
 	case <-l.closed:
 		_ = c1.Close()
 		_ = c2.Close()
 		return nil, net.ErrClosed
 	}
+}
+
+// loopbackConn makes a pipe look like a connection from 127.0.0.1, so the server sees the peer a local client
+// would have (the owner's routes are served only to peers on the owner's networks, R4-X-01).
+type loopbackConn struct{ net.Conn }
+
+func (loopbackConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 40000}
 }
 
 type testServerEnv struct {

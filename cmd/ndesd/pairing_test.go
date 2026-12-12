@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -205,32 +206,69 @@ func TestPairingWindowRole(t *testing.T) {
 	}
 }
 
+// R4-X-03: a label is never renamed. Approving a request whose label is already paired is refused with 409, the
+// request stays pending (the owner revokes the old device and approves again, or denies it), and a label taken
+// between approval and collection makes the collection fail with 409 and the label, without a token.
 func TestPairingBothRoleAndLabelCollisions(t *testing.T) {
 	r := newPairRig(t)
 	r.pair.open(time.Hour, roleBoth)
-	var labels []string
-	for i, secret := range []string{"a", "b"} {
-		_, rr, _ := r.request("macbook", "both", secret)
-		if err := r.pair.approve(rr.ID); err != nil {
-			t.Fatal(err)
-		}
-		_, st := r.status(rr.ID, secret)
-		labels = append(labels, st.Label)
-		if i == 0 && st.Role != "both" {
-			t.Fatalf("role %s", st.Role)
-		}
-		if c, _ := r.owner("GET", "/v1/pair/pending", nil); c != 200 {
-			t.Fatal("owner")
-		}
+	_, first, _ := r.request("macbook", "both", "a")
+	if c, out := r.owner("POST", "/v1/pair/"+first.ID+"/approve", nil); c != 200 {
+		t.Fatalf("approve: %d %s", c, out)
 	}
-	if labels[0] != "macbook" || labels[1] != "macbook-2" {
-		t.Fatalf("labels %v", labels)
+	c, st := r.status(first.ID, "a")
+	if c != 200 || st.Label != "macbook" || st.Role != "both" || st.Token == "" {
+		t.Fatalf("collect: %d %+v", c, st)
 	}
+
+	// The same label again: refused at approval, nothing minted, the request still pending.
+	_, second, _ := r.request("macbook", "both", "b")
+	if c, out := r.owner("POST", "/v1/pair/"+second.ID+"/approve", nil); c != 409 || !strings.Contains(out, "label in use") {
+		t.Fatalf("approve of a label in use: %d %s", c, out)
+	}
+	if c, st := r.status(second.ID, "b"); c != 200 || st.State != pairPending || st.Token != "" {
+		t.Fatalf("after a refused approval: %d %+v", c, st)
+	}
+	// Revoking the old device frees the label; approving again works under the very same label.
+	if c, _ := r.owner("DELETE", "/v1/devices/macbook", nil); c != 200 {
+		t.Fatal("revoke")
+	}
+	if err := r.pair.approve(second.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Two approvals of one label cannot both be waiting for collection.
+	_, third, _ := r.request("macbook", "both", "c")
+	if err := r.pair.approve(third.ID); !errors.Is(err, errLabelInUse) {
+		t.Fatalf("second approval of a label waiting for collection: %v", err)
+	}
+	c, mac := r.status(second.ID, "b")
+	if c != 200 || mac.Label != "macbook" || mac.Token == "" {
+		t.Fatalf("collect after revoke: %d %+v", c, mac)
+	}
+
+	// Taken between approval and collection (an install from elsewhere): 409 with the label, no token, and
+	// the tokens file keeps only the first line of that label.
+	_, fourth, _ := r.request("ipad", "both", "d")
+	if err := r.pair.approve(fourth.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.pair.store.add(roleUpload, "ipad", sha256.Sum256([]byte("other"))); err != nil {
+		t.Fatal(err)
+	}
+	code, out := r.env.call("GET", "/v1/pair/status/"+fourth.ID, "", nil, map[string]string{"X-Pair-Secret": "d"})
+	if code != 409 || !strings.Contains(out, `"label":"ipad"`) || strings.Contains(out, "token") {
+		t.Fatalf("collision at collection: %d %s", code, out)
+	}
+	data, _ := os.ReadFile(r.path)
+	if n := strings.Count(string(data), " ipad "); n != 1 {
+		t.Fatalf("tokens file has %d lines for ipad:\n%s", n, data)
+	}
+	if err := r.pair.store.add(roleUpload, "ipad", sha256.Sum256([]byte("again"))); !errors.Is(err, errLabelInUse) {
+		t.Fatalf("store.add of a label in use: %v", err)
+	}
+
 	// A "both" token can pull and reach the owner endpoints.
-	_, rr, _ := r.request("mac3", "both", "c")
-	r.pair.approve(rr.ID)
-	_, st := r.status(rr.ID, "c")
-	if c, _ := r.env.call("GET", "/inbox", st.Token, nil, nil); c != 200 {
+	if c, _ := r.env.call("GET", "/inbox", mac.Token, nil, nil); c != 200 {
 		t.Fatalf("both token cannot list: %d", c)
 	}
 }

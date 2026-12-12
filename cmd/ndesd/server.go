@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -73,6 +74,9 @@ type serverOpts struct {
 	trustedProxies proxySet
 	// ownerViaProxy lets the owner's calls through a proxy that reports a public client (M4). Off by default.
 	ownerViaProxy bool
+	// ownerPublic lets the owner's calls in from any address, a public TCP peer included (R4-X-01). Off by
+	// default: with it, the bearer token is the only guard on those routes.
+	ownerPublic bool
 }
 
 func defaultServerOpts() serverOpts {
@@ -233,12 +237,11 @@ func (s *inboxServer) serve(w http.ResponseWriter, r *http.Request, releaseSlot 
 	if s.pair != nil && s.servePairPublic(w, r, key) {
 		return
 	}
-	// M4: what only the owner's Mac calls (pairing approval, devices, listing, fetching, deleting and waiting)
-	// is not served through a public proxy or tunnel unless the owner said so. Checked before the token is
-	// looked at, so a token seen at the edge gets nothing there.
-	if ownerPath(r.URL.Path, r.Method) && !s.opts.ownerViaProxy && viaPublicProxy(r) {
-		httpError(w, http.StatusForbidden, "the owner's calls are not accepted through a public proxy or tunnel; "+
-			"connect over Tailscale or the local network (or set NDESD_OWNER_VIA_PROXY=1 behind an access policy)")
+	// M4, R4-X-01: what only the owner's Mac calls (pairing approval, devices, listing, fetching, deleting and
+	// waiting) is served only to a client on the owner's networks, unless the owner said otherwise. Checked
+	// before the token is looked at, so a token seen at the edge or on the internet gets nothing there.
+	if ownerPath(r.URL.Path, r.Method) && !s.ownerIngress(r) {
+		ownerRefused(w)
 		return
 	}
 	role, label, ok := s.authenticate(r)
@@ -361,9 +364,46 @@ func clientKeyFor(r *http.Request, trusted proxySet) string {
 	return limiterKey(clientIP(r.RemoteAddr))
 }
 
+// ownerIngress reports whether r may reach an owner route (R4-X-01). It fails closed: the client must be on the
+// owner's networks, that is the TCP peer (or, when the peer is one of --trusted-proxies, the client it names)
+// is a loopback, private, link-local or Tailscale address (100.64.0.0/10, fd7a:115c:a1e0::/48), and the
+// request must not come through a public proxy (viaPublicProxy: Cf-Connecting-Ip from cloudflared on loopback
+// is refused). A peer address that cannot be read is refused.
+//
+// --owner-via-proxy (NDESD_OWNER_VIA_PROXY=1) lets through a request a proxy forwards for a public client,
+// as long as the TCP peer itself is on the owner's networks or a trusted proxy. --owner-public
+// (NDESD_OWNER_PUBLIC=1) lets everything through, a direct public peer included.
+func (s *inboxServer) ownerIngress(r *http.Request) bool {
+	if s.opts.ownerPublic {
+		return true
+	}
+	ap, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	peer := ap.Addr().Unmap()
+	if !privateAddr(peer) && !s.opts.trustedProxies.contains(peer) {
+		return false // a direct connection from the internet
+	}
+	if s.opts.ownerViaProxy {
+		return true
+	}
+	if !privateAddr(realClient(r, s.opts.trustedProxies)) {
+		return false
+	}
+	return !viaPublicProxy(r)
+}
+
+func ownerRefused(w http.ResponseWriter) {
+	httpError(w, http.StatusForbidden, "the owner's calls are accepted only from the local network or Tailscale, "+
+		"not through a public proxy or tunnel or from the internet (set NDESD_OWNER_VIA_PROXY=1 behind an access "+
+		"policy, or NDESD_OWNER_PUBLIC=1 for a public bind)")
+}
+
 // ownerPath reports whether a request is one only the owner's Mac (a token of role both or pull) makes:
 // pairing administration, the device list, and listing, fetching, deleting and waiting on the inbox. Device
-// uploads (PUT /inbox/{id}), ping and the phone's pairing request and status are not.
+// uploads (PUT /inbox/{id}), ping and the pairing request and status are not; servePairPublic applies the
+// owner rule to a pairing request or status of role both itself (R4-X-02).
 func ownerPath(path, method string) bool {
 	switch {
 	case path == "/v1/pair/request" || strings.HasPrefix(path, "/v1/pair/status/"):
@@ -1031,6 +1071,11 @@ func (s *inboxServer) servePairPublic(w http.ResponseWriter, r *http.Request, ke
 		if !readJSON(w, r, &req) {
 			return true
 		}
+		// R4-X-02: enrolling an owner device (role both) is an owner path; only upload pairing is public.
+		if req.Role == "both" && !s.ownerIngress(r) {
+			ownerRefused(w)
+			return true
+		}
 		id, code, err := s.pair.request(req.Label, req.Role, req.SecretHash, key)
 		switch {
 		case errors.Is(err, errPairClosed):
@@ -1060,7 +1105,15 @@ func (s *inboxServer) servePairPublic(w http.ResponseWriter, r *http.Request, ke
 			httpError(w, http.StatusNotFound, "not found")
 			return true
 		}
-		st, err := s.pair.status(id, r.Header.Get("X-Pair-Secret"))
+		st, err := s.pair.status(id, r.Header.Get("X-Pair-Secret"), s.ownerIngress(r))
+		if errors.Is(err, errPairIngress) {
+			ownerRefused(w)
+			return true
+		}
+		if errors.Is(err, errLabelInUse) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": labelInUseMsg, "state": string(st.State), "label": st.Label})
+			return true
+		}
 		if errors.Is(err, errPairSave) {
 			apiErr(w, http.StatusInternalServerError, "the server could not save the new device; ask again")
 			return true
@@ -1120,6 +1173,8 @@ func (s *inboxServer) servePairOwner(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, errPairUnknown):
 			apiErr(w, http.StatusNotFound, "that request is gone (it may have expired)")
+		case errors.Is(err, errLabelInUse):
+			apiErr(w, http.StatusConflict, labelInUseMsg)
 		case err != nil:
 			apiErr(w, http.StatusInternalServerError, "could not save the new device")
 		default:

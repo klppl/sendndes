@@ -160,7 +160,7 @@ func (e *adminEnv) pairMac(label string) string {
 	if err := e.m.pair.approve(id); err != nil {
 		e.t.Fatal(err)
 	}
-	st, err := e.m.pair.status(id, "s-"+label)
+	st, err := e.m.pair.status(id, "s-"+label, true)
 	if err != nil || st.Token == "" {
 		e.t.Fatalf("collect: %+v %v", st, err)
 	}
@@ -413,6 +413,13 @@ func TestAdminKeylessServerPairsADevice(t *testing.T) {
 	resp.Body.Close()
 	if ps.State != pairApproved || len(ps.Token) != 43 {
 		t.Fatalf("status: %+v", ps)
+	}
+	// R4-X-03: a second "mac" is refused at approval on the admin page, not renamed.
+	_, data = post("/v1/pair/request", "", map[string]string{"label": "mac", "role": "both", "secret_hash": secretHash("s2")})
+	var rr2 reqResp
+	json.Unmarshal(data, &rr2)
+	if w := e.do("POST", "/api/pairing/"+rr2.ID+"/approve", "127.0.0.1:1", nil, nil); w.Code != 409 || !strings.Contains(w.Body.String(), "label in use") {
+		t.Fatalf("approve of a label in use: %d %s", w.Code, w.Body)
 	}
 	ping := func(tok string) int {
 		rq, _ := http.NewRequest("GET", base+"/v1/ping", nil)

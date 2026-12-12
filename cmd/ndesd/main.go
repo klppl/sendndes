@@ -76,9 +76,12 @@ Both modes:
   --trusted-proxies <cidrs>        reverse proxies or tunnels in front of ndesd, comma-separated ($NDESD_TRUSTED_PROXIES):
                                    only their forwarding headers name the client for the rate limits (default: none,
                                    every limit counts the TCP peer)
-  --owner-via-proxy                accept the owner's calls (approve devices, list, fetch, delete, wait) through a
-                                   proxy that reports a public client ($NDESD_OWNER_VIA_PROXY=1). Off by default: use
-                                   Tailscale, or put Cloudflare Access (mTLS or a service token) in front first
+  --owner-via-proxy                accept the owner's calls (approve devices, list, fetch, delete, wait, pair the
+                                   Mac) through a proxy that reports a public client ($NDESD_OWNER_VIA_PROXY=1). Off by
+                                   default: use Tailscale, or put Cloudflare Access (mTLS or a service token) in front
+  --owner-public                   accept the owner's calls from any address, a direct public connection included
+                                   ($NDESD_OWNER_PUBLIC=1); the bearer token is then their only guard. Off by default:
+                                   owner calls are served only to loopback, private and Tailscale addresses
 
 ndesd never seals files itself: there is no PUT /inbox, and it holds no vault keys.
 `
@@ -118,6 +121,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		maxAgeDays     int
 		trustedFlag    string
 		ownerViaProxy  bool
+		ownerPublic    bool
 		dataDir        string
 		adminListen    string
 		adminPublic    bool
@@ -143,6 +147,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.IntVar(&maxAgeDays, "max-inbox-age-days", -1, "days an inbox file may wait")
 	fs.StringVar(&trustedFlag, "trusted-proxies", os.Getenv("NDESD_TRUSTED_PROXIES"), "trusted reverse proxies (CIDRs)")
 	fs.BoolVar(&ownerViaProxy, "owner-via-proxy", os.Getenv("NDESD_OWNER_VIA_PROXY") == "1", "accept owner calls through a public proxy")
+	fs.BoolVar(&ownerPublic, "owner-public", os.Getenv("NDESD_OWNER_PUBLIC") == "1", "accept owner calls from any address")
 
 	fs.StringVar(&dataDir, "data", os.Getenv("NDESD_DATA"), "data directory (managed mode)")
 	fs.StringVar(&adminListen, "admin-listen", os.Getenv("NDESD_ADMIN_LISTEN"), "separate web GUI address (default: /admin on the sync port)")
@@ -166,6 +171,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "ndesd: NDESD_OWNER_VIA_PROXY must be 1 (allow owner calls through a public proxy) or 0")
 		return 1
 	}
+	if v := os.Getenv("NDESD_OWNER_PUBLIC"); v != "" && v != "0" && v != "1" {
+		fmt.Fprintln(stderr, "ndesd: NDESD_OWNER_PUBLIC must be 1 (allow owner calls from any address) or 0")
+		return 1
+	}
 	maxAge, err := inboxMaxAge(maxAgeDays)
 	if err != nil {
 		fmt.Fprintf(stderr, "ndesd: %v\n", err)
@@ -183,7 +192,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runManaged(managedOpts{
 			dataDir: dataDir, adminListen: adminListen, allowPublic: adminPublic, behindProxy: adminProxy,
 			syncListen: syncListen, maxInboxAge: explicitAge(maxAgeDays, maxAge), trustedEnv: trustedFlag != "", trusted: trusted,
-			ownerViaProxy: ownerViaProxy,
+			ownerViaProxy: ownerViaProxy, ownerPublic: ownerPublic,
 		}, stderr)
 	}
 	if inboxPath == "" || tokensPath == "" {
@@ -267,6 +276,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		maxInboxAge:       maxAge,
 		trustedProxies:    trusted,
 		ownerViaProxy:     ownerViaProxy,
+		ownerPublic:       ownerPublic,
 	}
 	srvHandler := newInboxServer(ctx, dir, reg, opts)
 	defer func() { cancel(); srvHandler.waitExpiry() }() // before dir.Close
@@ -318,6 +328,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if ownerViaProxy {
 		fmt.Fprintln(stderr, "ndesd: warning: the owner's calls are accepted through public proxies (--owner-via-proxy); keep an access policy in front")
+	}
+	if ownerPublic {
+		fmt.Fprintln(stderr, "ndesd: warning: the owner's calls are accepted from any address (--owner-public); the bearer token is their only guard")
 	}
 	fmt.Fprintf(stderr, "ndesd: listening on %s\n", ln.Addr())
 

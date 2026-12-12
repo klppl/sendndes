@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,6 +84,12 @@ func TestOwnerViaProxyFlag(t *testing.T) {
 	os.WriteFile(tok, []byte("both owner "+hashHex(testBearerToken)+"\n"), 0o600)
 	if code := run([]string{"--tokens-file", tok, "--inbox", dir, "--listen", "127.0.0.1:0"}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "NDESD_OWNER_VIA_PROXY") {
 		t.Fatalf("a vague NDESD_OWNER_VIA_PROXY must be refused: %d %q", code, errb.String())
+	}
+	t.Setenv("NDESD_OWNER_VIA_PROXY", "")
+	t.Setenv("NDESD_OWNER_PUBLIC", "true")
+	errb.Reset()
+	if code := run([]string{"--tokens-file", tok, "--inbox", dir, "--listen", "127.0.0.1:0"}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "NDESD_OWNER_PUBLIC") {
+		t.Fatalf("a vague NDESD_OWNER_PUBLIC must be refused: %d %q", code, errb.String())
 	}
 }
 
@@ -181,5 +189,153 @@ func TestManagedKeepsAFreeSpaceMargin(t *testing.T) {
 	e.ok("POST", "/api/server/start", nil)
 	if h := e.m.handler.Load(); h == nil || h.opts.minFreeBytes != defaultMinFreeBytes || h.bytes.minFree != defaultMinFreeBytes {
 		t.Fatalf("managed mode free-space margin: %+v", h)
+	}
+}
+
+// ownerDirect serves one request straight to the handler with the given TCP peer, so the decision rests on the
+// peer address alone (no forwarding header is set unless hdr says so).
+func ownerDirect(env *testServerEnv, method, path, token, peer string, hdr map[string]string, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.RemoteAddr = peer
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	for k, v := range hdr {
+		r.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	env.srv.ServeHTTP(w, r)
+	return w
+}
+
+// R4-X-01: the owner routes fail closed. Without any forwarding header, a direct connection from a public
+// address (a public bind) is refused, and so is a peer address that cannot be read; loopback, private,
+// link-local and Tailscale peers are served. NDESD_OWNER_PUBLIC=1 opens them to every address.
+func TestOwnerRoutesNeedAPeerOnTheOwnersNetworks(t *testing.T) {
+	env := sealedEnv(t, nil)
+	served := []string{"127.0.0.1:1", "[::1]:1", "192.168.1.9:1", "10.0.0.2:1", "172.16.5.5:1", "100.101.102.103:1",
+		"[fd7a:115c:a1e0::1]:1", "[fe80::1]:1", "[::ffff:192.168.1.9]:1"}
+	refused := []string{"8.8.8.8:1", "[2001:4860:4860::8888]:1", "100.128.0.1:1", "[::ffff:8.8.8.8]:1", "pipe", "", "8.8.8.8"}
+	for _, peer := range served {
+		if w := ownerDirect(env, "GET", "/inbox", pullToken, peer, nil, ""); w.Code != 200 {
+			t.Errorf("owner call from %q: %d %s", peer, w.Code, w.Body)
+		}
+	}
+	for _, peer := range refused {
+		w := ownerDirect(env, "GET", "/inbox", pullToken, peer, nil, "")
+		if w.Code != 403 || !strings.Contains(w.Body.String(), "NDESD_OWNER_PUBLIC") {
+			t.Errorf("owner call from %q: %d %s", peer, w.Code, w.Body)
+		}
+		// A device upload and ping stay public.
+		if w := ownerDirect(env, "GET", "/v1/ping", uploadToken, peer, nil, ""); peer != "" && w.Code != 204 {
+			t.Errorf("ping from %q: %d", peer, w.Code)
+		}
+	}
+	id, data := env.sealedFile(10)
+	r := httptest.NewRequest("PUT", "/inbox/"+id.String(), strings.NewReader(string(data)))
+	r.RemoteAddr = "8.8.8.8:1"
+	r.Header.Set("Authorization", "Bearer "+uploadToken)
+	w := httptest.NewRecorder()
+	env.srv.ServeHTTP(w, r)
+	if w.Code != 201 {
+		t.Errorf("upload from a public peer: %d %s", w.Code, w.Body)
+	}
+
+	// --owner-via-proxy alone does not open a direct public bind.
+	via := sealedEnv(t, func(o *serverOpts) { o.ownerViaProxy = true })
+	if w := ownerDirect(via, "GET", "/inbox", pullToken, "8.8.8.8:1", nil, ""); w.Code != 403 {
+		t.Errorf("direct public peer with owner-via-proxy: %d", w.Code)
+	}
+	if w := ownerDirect(via, "GET", "/inbox", pullToken, "127.0.0.1:1", map[string]string{"Cf-Connecting-Ip": "8.8.8.8"}, ""); w.Code != 200 {
+		t.Errorf("cloudflared with owner-via-proxy: %d", w.Code)
+	}
+	// --owner-public opens everything.
+	pub := sealedEnv(t, func(o *serverOpts) { o.ownerPublic = true })
+	if w := ownerDirect(pub, "GET", "/inbox", pullToken, "8.8.8.8:1", nil, ""); w.Code != 200 {
+		t.Errorf("public peer with owner-public: %d", w.Code)
+	}
+}
+
+// R4-X-01: behind a --trusted-proxies peer, the client it names must be on the owner's networks; the same
+// header from an untrusted public peer counts for nothing, and cloudflared on loopback stays refused.
+func TestOwnerRoutesJudgeTheClientATrustedProxyNames(t *testing.T) {
+	env := sealedEnv(t, func(o *serverOpts) { o.trustedProxies, _ = parseProxySet("203.0.113.0/24, 127.0.0.1") })
+	cases := []struct {
+		peer, xff string
+		want      int
+	}{
+		{"203.0.113.5:1", "192.168.1.20", 200},  // a trusted proxy (public address) for a LAN client
+		{"203.0.113.5:1", "8.8.8.8", 403},       // the same proxy for an internet client
+		{"203.0.113.5:1", "", 403},              // the proxy itself, naming nobody: its address is public
+		{"198.51.100.7:1", "192.168.1.20", 403}, // an untrusted public peer cannot name a LAN client
+		{"127.0.0.1:1", "100.100.1.2", 200},     // tailscale serve on loopback
+	}
+	for _, c := range cases {
+		var hdr map[string]string
+		if c.xff != "" {
+			hdr = map[string]string{"X-Forwarded-For": c.xff}
+		}
+		if w := ownerDirect(env, "GET", "/inbox", pullToken, c.peer, hdr, ""); w.Code != c.want {
+			t.Errorf("peer %s xff %q: %d, want %d", c.peer, c.xff, w.Code, c.want)
+		}
+	}
+	if w := ownerDirect(env, "GET", "/inbox", pullToken, "127.0.0.1:1", map[string]string{"Cf-Connecting-Ip": "192.168.1.20"}, ""); w.Code != 403 {
+		t.Errorf("cloudflared on loopback: %d", w.Code)
+	}
+}
+
+// R4-X-02: pairing an owner device (role both) is an owner path: neither the request nor the status that carries
+// the token is served through a public proxy or to a public peer. Upload pairing stays public.
+func TestBothRolePairingNeedsOwnerIngress(t *testing.T) {
+	r := newPairRig(t)
+	r.pair.open(time.Hour, roleBoth)
+	cloudflare := map[string]string{"Cf-Connecting-Ip": "8.8.8.8"}
+	body := func(label, secret string) string {
+		return `{"label":"` + label + `","role":"both","secret_hash":"` + secretHash(secret) + `"}`
+	}
+	if w := ownerDirect(r.env, "POST", "/v1/pair/request", "", "127.0.0.1:1", cloudflare, body("mac", "s")); w.Code != 403 {
+		t.Fatalf("both request through cloudflare: %d %s", w.Code, w.Body)
+	}
+	if w := ownerDirect(r.env, "POST", "/v1/pair/request", "", "8.8.8.8:1", nil, body("mac", "s")); w.Code != 403 {
+		t.Fatalf("both request from a public peer: %d %s", w.Code, w.Body)
+	}
+	// Asked from the LAN and approved; then the status is fetched through the tunnel: no token.
+	_, rr, _ := r.request("mac", "both", "s")
+	if err := r.pair.approve(rr.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, via := range []struct {
+		peer string
+		hdr  map[string]string
+	}{{"127.0.0.1:1", cloudflare}, {"127.0.0.1:1", map[string]string{"X-Forwarded-For": "8.8.8.8"}}, {"8.8.8.8:1", nil}} {
+		hdr := map[string]string{"X-Pair-Secret": "s"}
+		for k, v := range via.hdr {
+			hdr[k] = v
+		}
+		w := ownerDirect(r.env, "GET", "/v1/pair/status/"+rr.ID, "", via.peer, hdr, "")
+		if w.Code != 403 || strings.Contains(w.Body.String(), "token") {
+			t.Fatalf("both status via %s %v: %d %s", via.peer, via.hdr, w.Code, w.Body)
+		}
+	}
+	// The refusal did not use up the approval: the owner's own network still collects it.
+	if c, st := r.status(rr.ID, "s"); c != 200 || st.Token == "" {
+		t.Fatalf("collect on the LAN: %d %+v", c, st)
+	}
+
+	// Upload pairing through the tunnel works end to end.
+	r.pair.open(time.Hour, roleUpload)
+	w := ownerDirect(r.env, "POST", "/v1/pair/request", "", "127.0.0.1:1", cloudflare,
+		`{"label":"phone","role":"upload","secret_hash":"`+secretHash("p")+`"}`)
+	if w.Code != 201 {
+		t.Fatalf("upload request through cloudflare: %d %s", w.Code, w.Body)
+	}
+	var up reqResp
+	json.Unmarshal(w.Body.Bytes(), &up)
+	if err := r.pair.approve(up.ID); err != nil {
+		t.Fatal(err)
+	}
+	w = ownerDirect(r.env, "GET", "/v1/pair/status/"+up.ID, "", "127.0.0.1:1", map[string]string{"X-Pair-Secret": "p", "Cf-Connecting-Ip": "8.8.8.8"}, "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"token"`) {
+		t.Fatalf("upload status through cloudflare: %d %s", w.Code, w.Body)
 	}
 }

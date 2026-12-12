@@ -312,6 +312,9 @@ func (a *adminServer) routeAuthed(w http.ResponseWriter, r *http.Request, p, met
 		if errors.Is(err, errPairUnknown) {
 			apiErr(w, http.StatusNotFound, "that request is gone (it may have expired)")
 			return
+		} else if errors.Is(err, errLabelInUse) {
+			apiErr(w, http.StatusConflict, labelInUseMsg)
+			return
 		} else if err != nil {
 			apiErr(w, http.StatusInternalServerError, "could not save the new device")
 			return

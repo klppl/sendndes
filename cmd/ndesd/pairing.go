@@ -44,7 +44,14 @@ var (
 	errPairUnknown = errors.New("unknown pairing request")
 	errPairRole    = errors.New("the pairing window is open for another role")
 	errPairSave    = errors.New("the new device could not be saved")
+	// errPairIngress: the token of an owner device (role both) is not handed out off the owner's networks.
+	errPairIngress = errors.New("owner pairing is not served on this connection")
+	// errLabelInUse: a device of that label is already in the tokens file (or approved and waiting to be
+	// collected). Labels are never renamed behind the owner's back (R4-X-03).
+	errLabelInUse = errors.New("label in use")
 )
+
+const labelInUseMsg = "label in use: a device with this name is already paired; pick another name, or revoke that device first"
 
 type pairState string
 
@@ -144,41 +151,51 @@ func (t *tokenStore) writeLocked(data []byte) error {
 	return nil
 }
 
-// add appends a token line, making the label unique, and returns the label that was used.
-func (t *tokenStore) add(role tokenRole, label string, hash [32]byte) (string, error) {
+// hasLabel reports whether the tokens file holds a device of this label.
+func (t *tokenStore) hasLabel(label string) (bool, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	data, err := t.readRaw()
 	if err != nil {
-		return "", err
+		return false, err
 	}
 	file, err := parseTokensFile(data, true)
 	if err != nil {
-		return "", err
+		return false, err
 	}
-	taken := map[string]bool{}
 	for _, e := range file.entries {
-		taken[e.label] = true
-	}
-	final := label
-	for n := 2; taken[final]; n++ {
-		suffix := fmt.Sprintf("-%d", n)
-		base := label
-		if len(base)+len(suffix) > maxTokenLabelLen {
-			base = base[:maxTokenLabelLen-len(suffix)]
+		if e.label == label {
+			return true, nil
 		}
-		final = base + suffix
+	}
+	return false, nil
+}
+
+// add appends a token line under exactly this label. A label already in the file is refused with
+// errLabelInUse: it is never renamed, so the owner revokes by the label they approved (R4-X-03).
+func (t *tokenStore) add(role tokenRole, label string, hash [32]byte) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	data, err := t.readRaw()
+	if err != nil {
+		return err
+	}
+	file, err := parseTokensFile(data, true)
+	if err != nil {
+		return err
+	}
+	for _, e := range file.entries {
+		if e.label == label {
+			return errLabelInUse
+		}
 	}
 	roleName := map[tokenRole]string{roleUpload: "upload", rolePull: "pull", roleBoth: "both"}[role]
 	out := string(data)
 	if out != "" && !strings.HasSuffix(out, "\n") {
 		out += "\n"
 	}
-	out += roleName + " " + final + " " + hex.EncodeToString(hash[:]) + "\n"
-	if err := t.writeLocked([]byte(out)); err != nil {
-		return "", err
-	}
-	return final, nil
+	out += roleName + " " + label + " " + hex.EncodeToString(hash[:]) + "\n"
+	return t.writeLocked([]byte(out))
 }
 
 // remove deletes the line of a device (revoking its token).
@@ -400,8 +417,10 @@ type pairStatus struct {
 }
 
 // status is what the device sees. The token is released exactly once, to the holder of the secret, and only
-// then written to the tokens file (with a label made unique there).
-func (p *pairing) status(id, secret string) (pairStatus, error) {
+// then written to the tokens file under the label the owner approved. ownerIngress says whether the caller is
+// on the owner's networks: the token of a request of role both is released only then (R4-X-02). If the label
+// was taken since the approval, the token is wiped and errLabelInUse returned (with the label in the status).
+func (p *pairing) status(id, secret string, ownerIngress bool) (pairStatus, error) {
 	h := sha256.Sum256([]byte(secret))
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -410,18 +429,25 @@ func (p *pairing) status(id, secret string) (pairStatus, error) {
 	if r == nil || subtle.ConstantTimeCompare(h[:], r.secretHash[:]) != 1 {
 		return pairStatus{}, errPairUnknown
 	}
+	if r.role == roleBoth && !ownerIngress {
+		return pairStatus{}, errPairIngress
+	}
 	switch r.state {
 	case pairApproved:
 		token := string(r.token)
-		final, err := p.store.add(r.role, r.label, sha256.Sum256(r.token))
+		err := p.store.add(r.role, r.label, sha256.Sum256(r.token))
 		clear(r.token)
 		r.token = nil
+		if errors.Is(err, errLabelInUse) {
+			r.state = pairExpired
+			return pairStatus{State: pairExpired, Label: r.label}, errLabelInUse
+		}
 		if err != nil {
 			r.state = pairExpired
 			return pairStatus{}, errPairSave
 		}
 		r.state = pairDone
-		return pairStatus{State: pairApproved, Token: token, Role: roleString(r.role), Label: final}, nil
+		return pairStatus{State: pairApproved, Token: token, Role: roleString(r.role), Label: r.label}, nil
 	default:
 		return pairStatus{State: r.state}, nil
 	}
@@ -460,7 +486,9 @@ func (p *pairing) pending() []pendingInfo {
 }
 
 // approve mints the token. It waits in memory for the device to fetch it (status), and only then is its hash
-// written to the tokens file; a timer wipes it after pairRequestTTL.
+// written to the tokens file; a timer wipes it after pairRequestTTL. A label already in the tokens file, or
+// held by another approved request still waiting to be collected, is refused with errLabelInUse (R4-X-03);
+// the request stays pending, so the owner can revoke the old device and approve again, or deny it.
 func (p *pairing) approve(id string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -468,6 +496,16 @@ func (p *pairing) approve(id string) error {
 	r := p.reqs[id]
 	if r == nil || r.state != pairPending {
 		return errPairUnknown
+	}
+	for _, o := range p.reqs {
+		if o != r && o.state == pairApproved && o.label == r.label {
+			return errLabelInUse
+		}
+	}
+	if taken, err := p.store.hasLabel(r.label); err != nil {
+		return err
+	} else if taken {
+		return errLabelInUse
 	}
 	tok := make([]byte, 32)
 	if _, err := rand.Read(tok); err != nil {
