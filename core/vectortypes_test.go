@@ -34,6 +34,7 @@ type vectorFile struct {
 	RecoveryKeys []recoveryVector `json:"recovery_keys"`
 	Format       string           `json:"format"`
 	Vault        vaultVector      `json:"vault"`
+	VaultV2      vaultV2Vector    `json:"vault_v2"`
 	Objects      []objectVector   `json:"objects"`
 	Inbox        []inboxVector    `json:"inbox"`
 	Metadata     []metadataVector `json:"metadata"`
@@ -67,6 +68,24 @@ type vaultVector struct {
 		NFC hexBytes `json:"nfc_hex"`
 		KEK hexBytes `json:"kek"`
 	} `json:"passphrase_normalization"`
+}
+
+// vaultV2Vector is a version 2 vault.json (SPEC 4.2) for the same VK as the
+// v1 vault, with KDF parameters other than the v1 ones.
+type vaultV2Vector struct {
+	File         string   `json:"file"`
+	Passphrase   string   `json:"passphrase"`
+	Salt         hexBytes `json:"salt"`
+	T            int      `json:"t"`
+	MKiB         int      `json:"m_kib"`
+	P            int      `json:"p"`
+	KEK          hexBytes `json:"kek"`
+	VK           hexBytes `json:"vk"`
+	WrapNonce    hexBytes `json:"wrap_nonce"`
+	ConfigAAD    hexBytes `json:"config_aad"`
+	WrappedVK    hexBytes `json:"wrapped_vk"`
+	InboxPub     hexBytes `json:"inbox_pub"`
+	VaultJSONHex hexBytes `json:"vault_json_hex"`
 }
 
 // metaFields gives metadata values: strings as UTF-8 hex, integers as

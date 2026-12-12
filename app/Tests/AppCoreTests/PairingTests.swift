@@ -85,7 +85,7 @@ final class PairingTests: XCTestCase {
 
     func testNothingSecretOnTheCommandLine() async {
         let args = AppModel.senderConfigArguments(vault: "/v", server: "https://inbox.example.com", label: "iphone")
-        XCTAssertEqual(args, ["sender-config", "--json", "--passphrase-stdin", "--pair", "--vault=/v", "--server=https://inbox.example.com", "--label=iphone"])
+        XCTAssertEqual(args, ["sender-config", "--json", "--vault-key-stdin", "--pair", "--vault=/v", "--server=https://inbox.example.com", "--label=iphone"])
         await env.unlock()
         _ = await env.model.createPairing(label: "iphone", serverURL: "https://inbox.example.com")
         let secret = String(env.model.pairing?.payload.dropFirst(13) ?? "")

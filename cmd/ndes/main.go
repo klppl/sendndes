@@ -21,6 +21,8 @@
 // command line or the environment can reach them):
 //
 //	initTestHook          commands.go  runs inside init after vault.json is written (failure injection)
+//	newVaultKDF           upgrade.go   the Argon2id cost of new and upgraded vault.json files (tests lower it)
+//	upgradeTestHook       upgrade.go   runs inside the KDF upgrade just before the rename (failure injection)
 //	pullTestTransport     pull.go      replaces the HTTP transport of `ndes pull` with an in-process handler
 //	routeInterfaceLookup  route.go     replaces the OS route lookup of the Tailscale check (H1)
 package main
@@ -32,6 +34,8 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"github.com/klppl/sendndes/core"
 )
 
 const usage = `usage: ndes <command> [arguments]
@@ -48,6 +52,8 @@ commands:
   recover <vault-dir> [--force] [--unverified-key]
                                          rebuild vault.json from the recovery key
   recovery-key                           print the recovery key (needs the passphrase)
+  upgrade-kdf                            raise vault.json's passphrase protection to
+                                         Argon2id 1 GiB (older ndes versions can't read it)
   server-config                          print the inbox server's inbox_pub and K_auth
   sender-config --server <https-url> --label <name> [--json]
                                          pair a phone: print a QR payload and the server tokens-file line
@@ -61,6 +67,8 @@ has been authenticated. It never writes inside the vault directory.
 common flags:
   --vault <dir>             vault directory (default $NDES_VAULT, then .)
   --passphrase-stdin        read passphrases from stdin, one per line
+  --vault-key-stdin         read the vault key (recovery-key form) from stdin
+                            instead of the passphrase; no KDF runs (Mac app)
   --generate-passphrase    generate and show a new passphrase once (init, passwd, recover)
   --allow-weak-passphrase   bypass the strength check for a new passphrase (tests)
 `
@@ -80,6 +88,12 @@ type app struct {
 	allowWeak          bool
 	generatePassphrase bool
 	lines              *lineReader
+	// --vault-key-stdin: the first stdin line is the vault key (recovery-key
+	// form) instead of the passphrase, so no KDF runs (the Mac app's session).
+	vaultKeyStdin bool
+	// What unlock read and parsed.
+	config      *core.Config
+	configBytes []byte
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -106,6 +120,7 @@ func (a *app) run(args []string) int {
 		"passwd":        a.cmdPasswd,
 		"recover":       a.cmdRecover,
 		"recovery-key":  a.cmdRecoveryKey,
+		"upgrade-kdf":   a.cmdUpgradeKDF,
 		"server-config": a.cmdServerConfig,
 		"sender-config": a.cmdSenderConfig,
 	}
@@ -144,6 +159,7 @@ func (a *app) flags(name string, withVault, newPass bool) *flag.FlagSet {
 	fs.SetOutput(io.Discard)
 	if withVault {
 		fs.StringVar(&a.vault, "vault", "", "vault directory")
+		fs.BoolVar(&a.vaultKeyStdin, "vault-key-stdin", false, "read the vault key instead of the passphrase from stdin")
 	}
 	fs.BoolVar(&a.passStdin, "passphrase-stdin", false, "read passphrases from stdin")
 	if newPass {

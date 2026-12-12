@@ -12,15 +12,46 @@ enum Label {
     static let meta = Array("ndes/v1/meta".utf8)
     static let inboxFK = Array("ndes/v1/inbox-fk".utf8)
     static let recoveryChecksum = Array("ndes/v1/recovery-checksum".utf8)
-    static let configAAD = Array("ndes-config-v1".utf8)
+    /// The config_aad label names the vault.json version (SPEC 4.2), so a file
+    /// relabelled from one version to the other no longer unwraps.
+    static func configAAD(version: Int) -> [UInt8] {
+        Array((version == 1 ? "ndes-config-v1" : "ndes-config-v2").utf8)
+    }
 }
 
-enum KDFParams {
+/// Argon2id cost of a vault.json (SPEC 4.2). p is always 1.
+public struct KDFParams: Equatable, Sendable {
+    public let t: UInt32
+    public let mKiB: UInt32
+
+    public init(t: UInt32, mKiB: UInt32) {
+        self.t = t
+        self.mKiB = mKiB
+    }
+
     static let alg = "argon2id"
-    static let t: UInt32 = 3
-    static let mKiB: UInt32 = 65536
     static let p: UInt32 = 1
     static let saltBytes = 16
+
+    static let minT: UInt32 = 3
+    static let maxT: UInt32 = 10
+    static let minMKiB: UInt32 = 65536     // 64 MiB
+    static let maxMKiB: UInt32 = 4194304   // 4 GiB
+
+    /// The only cost a v1 vault.json may carry.
+    static let v1 = KDFParams(t: 3, mKiB: 65536)
+    /// The cheapest legal v2 cost (tests).
+    public static let minimum = KDFParams(t: minT, mKiB: minMKiB)
+    /// What new vaults get (SPEC 4.2): t=3, 1 GiB.
+    public static let `default` = KDFParams(t: 3, mKiB: 1048576)
+
+    /// Within the v2 bounds.
+    public var isValid: Bool { (Self.minT...Self.maxT).contains(t) && (Self.minMKiB...Self.maxMKiB).contains(mKiB) }
+
+    /// SPEC 4.6: each of t and m_kib raised to at least `target`, never lowered.
+    public func raised(to target: KDFParams) -> KDFParams {
+        KDFParams(t: max(t, target.t), mKiB: max(mKiB, target.mKiB))
+    }
 }
 
 /// HKDF-SHA256 with L = 32 (SPEC 3). `salt` is empty for every derivation
@@ -94,13 +125,16 @@ enum AEAD {
 // MARK: - Argon2id (libsodium, used for nothing else)
 
 enum Argon2id {
-    /// KEK = Argon2id(passphrase, salt, t=3, m=65536 KiB, p=1) -> 32 bytes.
+    /// KEK = Argon2id(passphrase, salt, t, m KiB, p=1) -> 32 bytes.
     /// libsodium's crypto_pwhash with ALG_ARGON2ID13 always uses one lane (p=1).
-    static func deriveKEK(passphraseUTF8 pw: [UInt8], salt: [UInt8]) throws -> SymmetricKey {
+    /// The cost must be within the v2 bounds (or the v1 value, which is); a
+    /// parsed VaultConfig guarantees that before anything runs here.
+    static func deriveKEK(passphraseUTF8 pw: [UInt8], salt: [UInt8], params: KDFParams) throws -> SymmetricKey {
         precondition(salt.count == KDFParams.saltBytes)
+        guard params.isValid else { throw NdesError.unsupported("KDF parameters") }
         guard sodium_init() >= 0 else { throw NdesError.io("libsodium failed to initialize") }
-        let opslimit = UInt64(KDFParams.t)
-        let memlimit = Int(KDFParams.mKiB) * 1024  // 64 MiB in bytes
+        let opslimit = UInt64(params.t)
+        let memlimit = Int(params.mKiB) * 1024
         var out = [UInt8](repeating: 0, count: 32)
         var empty: CChar = 0  // crypto_pwhash wants a non-null pointer even for length 0
         let rc: Int32 = out.withUnsafeMutableBufferPointer { o in

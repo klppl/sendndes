@@ -81,7 +81,9 @@ func jsonErrCode(err error) string {
 	case errors.Is(err, core.ErrMetadata):
 		return "bad-name"
 	case errors.Is(err, core.ErrMalformed), errors.Is(err, core.ErrUnsupported),
-		errors.Is(err, core.ErrInboxKeyMismatch):
+		errors.Is(err, core.ErrInboxKeyMismatch),
+		// --vault-key-stdin: vault.json no longer matches the session's key.
+		errors.Is(err, core.ErrWrongRecoveryKey), errors.Is(err, core.ErrVaultAltered):
 		return "vault-unreadable"
 	case errors.As(err, &hs):
 		switch hs.status {

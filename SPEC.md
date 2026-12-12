@@ -1,7 +1,7 @@
 # Ndes: Format and Architecture Spec, v1 (DRAFT; object and inbox files at format version 2)
 
 Personal, single-user, open-source encrypted vault. Own format, not compatible with anything else.
-Status: object and inbox files are at format version 0x02 (content padding, section 5.3; owner decision D-P1). vault.json is unchanged and keeps `"v": 1`. v1 object and inbox files are not readable by design. The v1 format was re-baselined earlier (Valv renamed to ndes; owner decision R1). Freeze rules apply again from the new tag. Made by AI for one person: the design has had model-assisted review and three independent implementations that agree, and no human review, none planned (owner decision D-NR1). It exists to satisfy its creator. Keep plaintext backups of anything important; entropy wins in the end.
+Status: object and inbox files are at format version 0x02 (content padding, section 5.3; owner decision D-P1). vault.json is at `"v": 2` (KDF cost read from the file within bounds, sections 4.2 and 4.6); `"v": 1` files are still read, and are upgraded only when the user confirms it (owner decision D-K2). v1 object and inbox files are not readable by design. The v1 format was re-baselined earlier (Valv renamed to ndes; owner decision R1). Freeze rules apply again from the new tag. Made by AI for one person: the design has had model-assisted review and three independent implementations that agree, and no human review, none planned (owner decision D-NR1). It exists to satisfy its creator. Keep plaintext backups of anything important; entropy wins in the end.
 
 You (the AI implementing this) are building a tool for exactly one user. Prefer simple and correct over flexible. Anything not specified here is a question for the human, not a decision for you.
 
@@ -24,7 +24,7 @@ Non-goals
 
 | Purpose | Choice |
 |---|---|
-| Password KDF | Argon2id, m=64 MiB, t=3, p=1 |
+| Password KDF | Argon2id, p=1; t and m from vault.json within bounds (section 4.2), new vaults t=3, m=1 GiB |
 | AEAD | ChaCha20-Poly1305 (RFC 8439): 32-byte key, 12-byte nonce, 16-byte tag |
 | Key derivation | HKDF-SHA256 (RFC 5869) |
 | Inbox key agreement | X25519 (RFC 7748) |
@@ -38,7 +38,7 @@ Non-goals
 ## 3. Keys
 
 - **VK**: 32 random bytes, the vault master key. Generated once at `init`.
-- **KEK** = Argon2id(passphrase, salt, t=3, m=65536 KiB, p=1) -> 32 bytes. Its only job is to wrap VK (section 4.2).
+- **KEK** = Argon2id(passphrase, salt, t, m_kib KiB, p=1) -> 32 bytes, with `t` and `m_kib` from vault.json (section 4.2). Its only job is to wrap VK.
 - **Passphrase encoding.** Reject a passphrase that is not valid UTF-8 as malformed, normalize it to NFC, and pass its UTF-8 bytes to Argon2. No trimming, no case folding. The core library takes the passphrase as a string and does this itself, so callers cannot skip it. Unicode normalization can differ between Unicode versions, so a passphrase with unusual characters could normalize differently on another platform or OS version. A mostly ASCII or word-based passphrase is safest. Both implementations normalize with the Unicode data of their platform (Go: the pinned `golang.org/x/text` version; Swift: the operating system's), so a passphrase that contains characters added or changed in a newer Unicode version can fail to unlock on a device with older data, with no way to tell it from a wrong passphrase. The recovery key (below) does not depend on normalization and is the only fallback in that case; for a vault you cannot afford to lose, use an ASCII or word-based passphrase and keep the recovery key.
 - **New passphrases.** `init`, `passwd` and `recover` require at least 12 Unicode code points after NFC and a strength estimate of at least 60 bits. Go and Swift use the same common-password, EFF and Swedish dictionaries and discount predictable patterns, including product names, repetitions, sequences, dates and common letter substitutions. The estimator lowercases with shared Unicode 17 tables. Unfamiliar letters normally get three bits each. Unmatched characters in a run containing at least three of uppercase letters, lowercase letters, digits and symbols get four bits each. Four or more distinct EFF words separated by spaces, hyphens or underscores also qualify. Four independently sampled words give about 52 bits. The CLI's `--allow-weak-passphrase` override is intended for tests. The policy applies only when setting a passphrase, so existing vaults still unlock with their original passphrases.
 - **Generated passphrases.** The Mac app defaults to generating a passphrase and the CLI offers `--generate-passphrase`. The generator samples six independent words uniformly from 7,772 EFF entries via the system CSPRNG and rejection sampling. ASCII hyphens separate the words. Four entries that contain hyphens are excluded so each phrase has exactly six word positions. This gives about 77.5 bits of entropy. The CLI displays the generated phrase once, before writing the new vault configuration.
@@ -77,19 +77,22 @@ vault/
 
 ### 4.2 vault.json (plaintext, public)
 
-Writers produce exactly these bytes: LF line endings, two-space indent, the `kdf` object on one line with the spacing shown, and one trailing LF.
+Writers produce exactly these bytes: LF line endings, two-space indent, the `kdf` object on one line with the spacing shown, and one trailing LF. Integers are written in decimal without leading zeros.
 
 ```json
 {
-  "v": 1,
-  "kdf": { "alg": "argon2id", "salt": "<b64, 16 bytes>", "t": 3, "m_kib": 65536, "p": 1 },
+  "v": 2,
+  "kdf": { "alg": "argon2id", "salt": "<b64, 16 bytes>", "t": 3, "m_kib": 1048576, "p": 1 },
   "wrapped_vk": "<b64: nonce(12) | ct(32) | tag(16)>",
   "inbox_pub": "<b64, 32 bytes>"
 }
 ```
 
-- `v` must be 1.
-- `kdf` must be exactly `alg` = `"argon2id"`, `t` = 3, `m_kib` = 65536, `p` = 1, and `salt` must decode to exactly 16 bytes. Anything else is rejected before the KDF runs. Changing the parameters requires a new format version.
+- `v` must be 1 or 2. Writers write 2. Version 1 is still read, and is replaced by a version 2 file after a passphrase unlock (section 4.6).
+- In both versions `alg` must be `"argon2id"`, `p` must be 1, and `salt` must decode to exactly 16 bytes.
+- Version 1: `t` must be exactly 3 and `m_kib` exactly 65536.
+- Version 2: `t` must be in 3..10 and `m_kib` in 65536..4194304 (64 MiB to 4 GiB), both inclusive. The bounds are checked on the integers as written, before any conversion to a 32-bit type, so no value can wrap into range. New vaults get `t` = 3, `m_kib` = 1048576 (1 GiB): about 2.5 s and 1 GiB of memory per passphrase unlock on an M1 Pro.
+- Anything else is rejected as unsupported before the KDF runs. The floor keeps a host from cheapening a file (unwrap would fail anyway, but only after the KDF). The ceiling keeps a crafted vault.json from making a reader allocate more than 4 GiB or run for minutes.
 - `wrapped_vk` decodes to exactly 60 bytes, `inbox_pub` to exactly 32.
 - Base64 is RFC 4648 standard alphabet with padding, canonical (unused trailing bits zero). Any Base64 or decoded-length error in `salt`, `wrapped_vk`, or `inbox_pub` is rejected as malformed (`unsupported` is only for `v`, `alg`, `t`, `m_kib`, and `p`).
 - Readers refuse a vault.json larger than 4096 bytes before parsing it.
@@ -98,7 +101,7 @@ Writers produce exactly these bytes: LF line endings, two-space indent, the `kdf
 `wrapped_vk` = ChaCha20-Poly1305 under KEK with a random nonce, plaintext VK, AAD = `config_aad`:
 
 ```
-"ndes-config-v1"   14 ASCII bytes
+label               14 ASCII bytes: "ndes-config-v1" for v = 1, "ndes-config-v2" for v = 2
 u8 len(alg)         = 8
 alg                 "argon2id"
 salt                16 raw bytes
@@ -108,14 +111,17 @@ u32 p               big-endian
 inbox_pub           32 raw bytes
 ```
 
-That is 83 bytes. Binding the parameters and `inbox_pub` into the AAD means any change to them makes the unwrap fail.
+That is 83 bytes in both versions. Binding the parameters, the version and `inbox_pub` into the AAD means any change to them makes the unwrap fail.
+
+Why `v` is in `config_aad` (through the label). A version 2 file at `t` = 3, `m_kib` = 65536 carries exactly the parameters a version 1 file must have. If both versions used the same label, a host could change its `"v": 2` to `"v": 1` and the file would still unwrap. That costs nothing in KDF strength (the parameters are the same), but it would let a host change which version's rules a reader applies without being noticed, and anything a later version adds could be stripped the same way. With the label, a file relabelled from either version to the other fails as "wrong passphrase or altered vault.json". A version 2 file cannot be turned into a cheaper version 1 file at all: version 1 accepts only 3 and 65536, and changing `t` or `m_kib` changes both `config_aad` and the KEK. What a host can still do is put back an older vault.json as a whole (rollback, section 7): an old version 1 file opens with the passphrase it was made with, and the next passphrase unlock upgrades it again. This is the same exposure as an old vault.json after a passphrase change (section 4.4).
 
 ### 4.3 Unlocking
 
 Passphrase unlock:
-1. Parse and check vault.json (section 4.2), including `v` and the KDF parameters, before running the KDF.
-2. Compute KEK and open `wrapped_vk` with `config_aad`. On failure report "wrong passphrase or altered vault.json".
+1. Parse and check vault.json (section 4.2), including `v` and the bounds of the KDF parameters, before running the KDF.
+2. Compute KEK with the file's `t` and `m_kib` and open `wrapped_vk` with `config_aad`. On failure report "wrong passphrase or altered vault.json".
 3. Derive the inbox key pair from VK and compare the derived public key with `inbox_pub` in constant time. On mismatch, refuse to continue.
+4. Nothing is written: an unlock never changes vault.json. If the file is version 1 or below the client's current cost, the client may tell the user that an upgrade is available (section 4.6).
 
 `init`:
 1. Generate VK, salt and nonce, and build vault.json in memory.
@@ -132,11 +138,11 @@ Failing is the default. Rebuilding vault.json from the recovery key is a separat
 
 ### 4.4 Changing the passphrase
 
-The new passphrase follows the policy in section 3. The current passphrase is used to unlock the vault.
+The new passphrase follows the policy in section 3. The current passphrase is used to unlock the vault (a client holding a session key, section 4.6, may unlock with that instead after checking the current passphrase itself).
 
-Every passphrase change generates a fresh random 16-byte salt and a fresh random wrap nonce. The KDF parameters stay as section 4.2 requires. `config_aad` is recomputed (it includes the new salt). VK and all objects are unchanged.
+Every passphrase change generates a fresh random 16-byte salt and a fresh random wrap nonce. The new file keeps the old file's version, `t` and `m_kib` (a version 1 vault stays version 1, so older tools still open it; raising the cost is section 4.6's separate, confirmed step). `config_aad` is recomputed (it includes the new salt). VK and all objects are unchanged.
 
-Replacing vault.json (here and in section 4.5): write the new file to a temp file (section 8), read it back and unlock it with the new passphrase, then rename it over vault.json. No backup copy is kept: old wrapped keys would linger on the host. On storage whose rename is not atomic, a crash can leave vault.json missing; the recovery key and section 4.5 are the fallback.
+Replacing vault.json (here, in section 4.5 and in section 4.6): write the new file to a temp file (section 8), read it back and unlock it with the new passphrase, then rename it over vault.json. No backup copy is kept: old wrapped keys would linger on the host. On storage whose rename is not atomic, a crash can leave vault.json missing; the recovery key and section 4.5 are the fallback. The CLI holds an advisory lock (`flock`) on the vault directory handle while it replaces vault.json, and just before the rename it reads vault.json again and gives up if it is no longer the file it unlocked, so a `passwd` and an upgrade on the same machine never undo each other (`passwd` then fails and changes nothing). Across machines that share the vault through a sync service there is no lock; see section 4.6.
 
 Changing the passphrase does not rotate VK. It does not help if the old passphrase and an old copy of vault.json are both compromised. VK rotation is out of scope for v1.
 
@@ -152,7 +158,22 @@ Objects need only VK, so the recovery key must work even when vault.json is miss
    4. Nothing to check against (there are no object files and no inbox files at all): only the checksum vouches for the key; warn the user.
 
    In cases 3 (with the override) and 4, an interactive user must retype the recovery key, which must decode to the same VK, before anything is written.
-3. Take a new passphrase and write a new vault.json: fresh random salt, fresh random wrap nonce, `inbox_pub` derived from VK, replaced as in section 4.4.
+3. Take a new passphrase and write a new vault.json (version 2 at the writer's current cost, like a new vault: there may be no old file to take the cost from): fresh random salt, fresh random wrap nonce, `inbox_pub` derived from VK, replaced as in section 4.4.
+
+### 4.6 Raising the KDF cost, and unlocking once per session
+
+Upgrade (owner decision D-K2: never silent). Raising the cost is a separate step that the user asks for: `ndes upgrade-kdf`, or "Upgrade" in the Mac app's "Upgrade vault protection" sheet. No unlock, `passwd` or other command raises it on its own, because a raised file cannot be opened by older tools (send n*des 0.1.5 and earlier, older `ndes` builds), and every Mac that opens the vault must be updated first. The writer takes the vault lock, reads vault.json, unlocks it with the passphrase (section 4.3, steps 1 to 3) and compares it with its current cost (`ndes`: `t` = 3, `m_kib` = 1048576). If the file is version 1, or its `t` or `m_kib` is lower, the writer re-wraps VK under the same passphrase as a version 2 file with each of `t` and `m_kib` raised to at least the current cost (never lowered), a fresh random salt and a fresh random wrap nonce, checks in memory that the new bytes open with the new KEK to the same VK and `inbox_pub`, and only then replaces vault.json as in section 4.4: temp file in the vault directory, fsync, read back through the directory handle and compare byte for byte with the checked bytes, re-read vault.json and check it is still the file that was unlocked, one rename, fsync of the directory. VK, `inbox_pub`, K_auth, the recovery key and every object stay as they are. Otherwise nothing is written; running it again is harmless.
+
+- Telling the user. An interactive passphrase unlock in `ndes` of a file below the current cost prints one line on stderr that points at `ndes upgrade-kdf`. `ndes recovery-key --json` (the Mac app's unlock) reports `"kdf_upgrade_available": true` or `false`. The Mac app then offers the upgrade in a sheet ("Upgrade", "Not now", "Don't ask again for this vault", stored per vault path); Settings > Security shows the level and opens the same sheet.
+- Failures: the command fails and vault.json is unchanged. A read-only vault (the temp file cannot be created) fails before any KDF runs, as `read-only`. A vault.json that changed between the read and the rename (another machine, through a sync service) fails as `changed`; run it again. Concurrent `upgrade-kdf` or `passwd` runs on one machine take turns on the lock; a later `upgrade-kdf` finds the file already raised.
+- Interruption, including the Mac app locking (which stops the helper) during the upgrade: Argon2id runs before the temp file exists, so a kill during it (including an out-of-memory kill) leaves nothing. A handled signal later removes the temp file; SIGKILL or a power loss during the short write can leave one `.ndes-*.part` file, which readers skip and `verify` reports, and which the next `upgrade-kdf` or `passwd` removes once it is older than 10 minutes and nobody holds it open. vault.json is at every moment either the old file or the new one, and both open with the same passphrase to the same VK, so no interruption makes the vault unreadable (on storage with an atomic rename; otherwise section 4.4's caveat applies).
+- Sync folders (iCloud Drive, Dropbox, Google Drive): the upgrade leaves nothing behind but the new vault.json; the temp file is in the vault root and is renamed, not copied. Two machines that upgrade the same vault at about the same time each write a valid file (same VK, same passphrase); whichever the sync service keeps works. A "conflicted copy" of vault.json that a sync service may add is harmless and can be deleted.
+- Cost: the upgrade runs Argon2id twice (unlock at the old cost, wrap at the new one): about 3 s at 1 GiB on an M1 Pro. Afterwards every passphrase unlock costs about 2.5 to 3.5 s and needs about 1 GiB of free memory, on every machine that opens the vault with the passphrase. A machine without that much memory cannot open a 1 GiB vault with the passphrase (the recovery key still works, with no KDF); do not upgrade a vault that such a machine must open.
+
+Unlocking once per session. A client that runs a separate process per job (the Mac app runs `ndes` for every listing, export, add and pull) must not pay the KDF per job. It unlocks once with the passphrase (`ndes recovery-key --json --passphrase-stdin`, which also reports `kdf_upgrade_available`) and gets VK back in recovery-key form. It keeps that string in memory only, never on disk, in arguments or in the environment, overwrites it when it locks, and passes it to every later job on stdin with `--vault-key-stdin`. That is the recovery-key unlock of section 4.3 (the derived `inbox_pub` must match vault.json, no KDF). Trade-offs:
+- While unlocked, the client holds VK, and still the passphrase for its own checks (confirming the current passphrase, Touch ID). Anyone who can read the client's memory already got VK from the passphrase and the public vault.json, so this exposes nothing new. A leaked VK cannot be fixed with `passwd` (no VK rotation, section 4.4), but neither can a leaked passphrase once the host has a copy of the old vault.json.
+- A passphrase change made on another device does not end a running session (VK has not changed). If vault.json is replaced by one for another VK, every later job fails until the next unlock.
+- Per job: no Argon2id, no 1 GiB allocation, no 2.5 s wait.
 
 ## 5. Object file (kind 0x01)
 
@@ -403,7 +424,7 @@ A log of what was decided after the first draft and where each rule now lives. T
 | 9 | Ingest authenticates every chunk; discard `.part` on failure | 6.3 |
 | 10 | Reader length rules (refined by D) | 5.3 |
 | 11 | Unlock checks `inbox_pub`; server gets it from its own config | 3, 4.3 |
-| 12 | Strict KDF parameters and `v == 1` | 4.2 |
+| 12 | Strict KDF parameters and `v == 1` (superseded by K2 for version 2) | 4.2 |
 | A | Old "exists and verifies" ingest rule removed | 6.3 |
 | B | Inbox files are kept on any ingest failure | 6.3 |
 | C | Word-list recovery key option removed | 3 |
@@ -462,6 +483,9 @@ A log of what was decided after the first draft and where each rule now lives. T
 | S-Q4 | Ingest idempotency check runs only after the inbox file's `meta_blob` and chunks authenticate; unauthenticated inbox files are kept even if a matching object exists | 6.3 |
 | S-Q5 | Object path is `objects/<xx>/<file_id>.obj` (3 components) and inbox path is `inbox/<file_id>.inb` (2 components) | 4.1 |
 | S-Q6 | Accept/reject is normative for all inputs; error class is normative only for single-fault inputs | 10 |
+| K2 | vault.json version 2: `t` in 3..10 and `m_kib` in 64 MiB..4 GiB read from the file, checked before the KDF; new vaults t=3, 1 GiB; `v` bound into `config_aad` through the label | 4.2 |
+| K2-U | Upgrade only when confirmed (`ndes upgrade-kdf`, the app's sheet; owner decision D-K2): re-wrap only, verified atomic replace, lock and re-read before the rename; unlock reports `kdf_upgrade_available`; passwd keeps the cost | 4.3, 4.4, 4.6 |
+| K2-S | Session unlock: KDF once, VK on stdin (`--vault-key-stdin`) for every later job; wiped on lock | 4.6 |
 
 ## 14. Changelog from the original draft
 
@@ -555,6 +579,12 @@ Content padding (owner decision D-P1):
 - Section 6.2: server-sealed uploads need a declared length; chunked uploads are refused.
 - Section 7: the host learns a padded length, not the exact one. Section 12: padding removed from the open questions.
 
+vault.json version 2 (configurable Argon2id cost, K2):
+- Section 4.2: `"v": 2` reads `t` and `m_kib` from the file within bounds (t 3..10, m_kib 65536..4194304), `p` = 1; checked before the KDF. The `config_aad` label names the version (`ndes-config-v2`), so relabelling a file between versions fails unwrap; the layout is otherwise unchanged (83 bytes). Version 1 is read as before. New vaults: t = 3, m_kib = 1048576.
+- Section 4.3: unlock uses the file's parameters and never writes. Section 4.4: passwd keeps the file's version and cost; flock and re-read before the rename. Section 4.5: recovery writes version 2. Section 4.6 added: the upgrade, only when the user confirms it (`ndes upgrade-kdf`, the Mac app's sheet; owner decision D-K2, 2026-12-12), and the once-per-session unlock with `--vault-key-stdin`.
+- Sections 2 and 3: KDF cost from vault.json.
+- Vectors: new positive `vault/vault_v2.json` (same VK, t = 4, m_kib = 98304) and negative cases for v2 (out of bounds, values that wrap at 32 bits, p, alg, tampered t and m_kib, relabelled versions in both directions, non-canonical). `negative/vault_version.json` now carries `"v": 3` (it was `"v": 2`, which is now a valid version; those bytes are kept as `vault_v1_relabelled_v2`, expected `wrong_passphrase`). Every other committed vector is byte-identical.
+
 Pre-release re-baseline (owner decision R1):
 - Pre-release re-baseline: Valv renamed to ndes, constants changed, version byte unchanged, old test vaults unreadable by design (owner decision R1). The freeze rules apply again from the new tag.
 - Wire constants updated: magic "VALV" -> "NDES", HKDF labels "valv/v1/*" -> "ndes/v1/*", config AAD prefix "valv-config-v1" -> "ndes-config-v1", recovery checksum label "valv/v1/recovery-checksum" -> "ndes/v1/recovery-checksum". Temp file prefix `.valv-*.part` -> `.ndes-*.part`. Test vector build tag `valv_testvectors` -> `ndes_testvectors`.
@@ -563,6 +593,7 @@ Pre-release re-baseline (owner decision R1):
 
 - **Pre-release re-baseline: Valv renamed to ndes, constants changed, version byte unchanged, old test vaults unreadable by design (owner decision R1).** The freeze rules apply again from the new tag.
 - **Content padding (owner decision D-P1).** The padded format is version 0x02 for object and inbox files, with v1 object and inbox files unsupported by design (pre-release, so no compatibility reader). vault.json is untouched. The freeze rules apply again from the tag that carries it.
+- **vault.json version 2 (K2; owner decision D-K2, approved 2026-12-12).** A format change by the rules below: new accepted inputs (version 2), a new `config_aad` label, and one negative vector whose bytes changed (`vault_version`). The owner approved it with one condition: no silent upgrade anywhere. Version 1 vault.json files keep working unchanged and are upgraded in place only when the user confirms it (section 4.6); new vaults are created at version 2 directly. Object and inbox files are unaffected. The freeze rules apply again from the tag that carries it.
 - **Format changes.** A format change is any change that alters the bytes of a committed vector, changes which inputs a reader accepts or rejects, or changes a derivation, label, AAD, field, or layout. Every format change requires a new format version byte (0x02) and a new spec section. v1 readers must keep working. A v1 file is never silently reinterpreted.
 - **Clarifications.** A clarification that changes no behaviour (wording, examples, an added vector that both implementations already agree on) is allowed. It must be listed in the changelog (section 14) and checked against every implementation.
 - **Tool fixes.** Bugs in CLI plumbing (path handling, signals, messages, commands) are normal fixes. They must not touch `testvectors/`.

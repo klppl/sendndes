@@ -311,8 +311,11 @@ func TestPaddingRejected(t *testing.T) {
 	}
 }
 
+// testKDF is the cheapest legal v2 cost, so tests stay fast.
+var testKDF = KDFParams{T: KDFMinT, MKiB: KDFMinMKiB}
+
 func TestCreateUnlockChangePassphrase(t *testing.T) {
-	data, keys, rk, err := CreateVault("first")
+	data, keys, rk, err := CreateVault("first", testKDF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +331,7 @@ func TestCreateUnlockChangePassphrase(t *testing.T) {
 		t.Fatalf("recovery key: %v", err)
 	}
 
-	newData, err := ChangePassphrase(keys, "second")
+	newData, err := WrapVaultKey(keys, "second", testKDF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,11 +590,11 @@ func TestPassphraseNormalization(t *testing.T) {
 	if _, err := Unlock(&Config{}, "bad\xff"); !errors.Is(err, ErrMalformed) {
 		t.Fatalf("invalid UTF-8 passphrase: %v", err)
 	}
-	if _, _, _, err := CreateVault("bad\xff"); !errors.Is(err, ErrMalformed) {
+	if _, _, _, err := CreateVault("bad\xff", testKDF); !errors.Is(err, ErrMalformed) {
 		t.Fatalf("CreateVault with invalid UTF-8: %v", err)
 	}
 	// NFD at create, NFC at unlock. Spaces are kept, case matters.
-	data, _, _, err := CreateVault(" Ko\u0308k ")
+	data, _, _, err := CreateVault(" Ko\u0308k ", testKDF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -609,7 +612,7 @@ func TestPassphraseNormalization(t *testing.T) {
 }
 
 func TestRecoverVault(t *testing.T) {
-	_, keys, rk, err := CreateVault("old")
+	_, keys, rk, err := CreateVault("old", testKDF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -641,7 +644,7 @@ func TestRecoverVault(t *testing.T) {
 	garbage := InboxSample{Prefix: randomContent(300), Size: 300, ID: garbageID}
 
 	// A wrong but valid key: another vault's recovery key.
-	_, _, otherRK, err := CreateVault("other")
+	_, _, otherRK, err := CreateVault("other", testKDF)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -677,12 +680,12 @@ func TestRecoverVault(t *testing.T) {
 		if errors.Is(err, ErrWrongRecoveryKey) {
 			t.Errorf("%s: a plantable file made the key \"wrong\"", c.name)
 		}
-		data, rc2, err := RecoverVault(c.key, "new", c.s, false)
+		data, rc2, err := RecoverVault(c.key, "new", testKDF, c.s, false)
 		if c.unverifiable != (err != nil) || (err != nil && data != nil) {
 			t.Errorf("%s: RecoverVault without override: %v", c.name, err)
 		}
 		// Every case can be written with the override.
-		data, rc2, err = RecoverVault(c.key, "new", c.s, true)
+		data, rc2, err = RecoverVault(c.key, "new", testKDF, c.s, true)
 		if err != nil || data == nil || rc2.How != c.want {
 			t.Errorf("%s: RecoverVault with override: %+v, %v", c.name, rc2, err)
 			continue
@@ -696,7 +699,7 @@ func TestRecoverVault(t *testing.T) {
 	// Review H4: a key with a typo is refused even on an empty vault.
 	flat := strings.ReplaceAll(rk, "-", "")
 	typo := flat[:5] + map[bool]string{true: "B", false: "A"}[flat[5] == 'A'] + flat[6:]
-	if out, _, err := RecoverVault(typo, "new", RecoverySamples{}, true); !errors.Is(err, ErrRecoveryKeyTypo) || out != nil {
+	if out, _, err := RecoverVault(typo, "new", testKDF, RecoverySamples{}, true); !errors.Is(err, ErrRecoveryKeyTypo) || out != nil {
 		t.Fatalf("typo on an empty vault: %v", err)
 	}
 }

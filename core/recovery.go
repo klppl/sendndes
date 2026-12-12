@@ -216,11 +216,11 @@ func (s *InboxSample) authenticates(keys *VaultKeys) bool {
 	return err == nil
 }
 
-// RecoverVault rebuilds vault.json from the recovery key and a new passphrase
-// (SPEC 4.5). It runs CheckRecoveryKey first and writes nothing on an error;
+// RecoverVault rebuilds vault.json from the recovery key and a new passphrase,
+// with KDF parameters p (SPEC 4.5). It runs CheckRecoveryKey first and writes nothing on an error;
 // case 3 is accepted only if allowUnverified is set. The interactive retype
 // SPEC 4.5 asks for in cases 3 and 4 is the caller's job.
-func RecoverVault(recoveryKey, newPassphrase string, s RecoverySamples, allowUnverified bool) ([]byte, RecoveryCheck, error) {
+func RecoverVault(recoveryKey, newPassphrase string, p KDFParams, s RecoverySamples, allowUnverified bool) ([]byte, RecoveryCheck, error) {
 	v, err := CheckRecoveryKey(recoveryKey, s)
 	if errors.Is(err, ErrKeyUnverifiable) && allowUnverified {
 		err = nil
@@ -235,11 +235,7 @@ func RecoverVault(recoveryKey, newPassphrase string, s RecoverySamples, allowUnv
 		return nil, v, err
 	}
 	defer keys.Wipe()
-	salt := make([]byte, SaltSize)
-	nonce := make([]byte, NonceSize)
-	randomBytes(salt)
-	randomBytes(nonce)
-	data, err := writeAndVerifyConfig(newPassphrase, &keys.VK, salt, nonce, &keys.InboxPub)
+	data, err := WrapVaultKey(keys, newPassphrase, p)
 	return data, v, err
 }
 

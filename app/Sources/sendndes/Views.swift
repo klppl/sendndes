@@ -137,6 +137,10 @@ struct ContentView: View {
             RecoveryKeyView(model: model).interactiveDismissDisabled()
         }
         .sheet(isPresented: $showCreate) { CreateVaultView(model: model, close: { showCreate = false }) }
+        .sheet(isPresented: Binding(get: { model.kdfUpgrade != .hidden && !model.kdfUpgradeFromSettings && model.recoveryKey == nil },
+                                    set: { _ in })) {
+            KDFUpgradeView(model: model)
+        }
         .onAppear { RecentVaults.note(model.vaultPath) }
         .onChange(of: model.vaultPath) { _, new in RecentVaults.note(new) }
     }

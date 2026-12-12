@@ -13,9 +13,10 @@ import (
 const (
 	Magic         = "NDES"
 	FormatVersion = 2 // object and inbox files (SPEC 5.1, 6.1)
-	// VaultConfigVersion is the "v" of vault.json. It did not change with the
-	// padded object format: nothing in vault.json depends on it.
-	VaultConfigVersion = 1
+	// VaultConfigVersion is the "v" that new vault.json files get (SPEC 4.2).
+	// Version 1 (fixed KDF parameters) is still read and is upgraded to this
+	// version after a passphrase unlock (SPEC 4.6).
+	VaultConfigVersion = 2
 	KindObject         = 0x01
 	KindInbox          = 0x02
 	FileIDSize         = 16

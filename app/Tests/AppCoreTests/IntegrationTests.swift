@@ -358,7 +358,8 @@ final class IntegrationTests: XCTestCase {
         await env.unlock()
         await env.model.pull()
         XCTAssertEqual(env.model.pullSummary?.hasPrefix("1 added"), true, env.model.pullMessage ?? "")
-        XCTAssertEqual(box.snaps.count, 2)
+        // Unlock runs the KDF once (recovery-key), then ls; the pull gets the session's vault key.
+        XCTAssertEqual(box.snaps.count, 3)
         for (ps, lsof) in box.snaps {
             XCTAssertFalse(ps.contains(passphrase), "passphrase in argv/env")
             XCTAssertFalse(ps.contains(goodToken), "token in argv/env")
@@ -376,8 +377,11 @@ final class IntegrationTests: XCTestCase {
                 }
             }
         }
-        XCTAssertTrue(box.snaps[1].0.contains("--token-file="))
-        XCTAssertTrue(box.snaps[1].0.contains("--passphrase-stdin"))
+        XCTAssertTrue(box.snaps[0].0.contains(" recovery-key --json --passphrase-stdin"))
+        XCTAssertTrue(box.snaps[1].0.contains(" ls --json --vault-key-stdin"))
+        XCTAssertTrue(box.snaps[2].0.contains("--token-file="))
+        XCTAssertTrue(box.snaps[2].0.contains("--vault-key-stdin"))
+        XCTAssertFalse(box.snaps[2].0.contains("--passphrase-stdin"))
     }
 
     func testHelperIntegrityChecks() async throws {

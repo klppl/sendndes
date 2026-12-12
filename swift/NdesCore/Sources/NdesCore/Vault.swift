@@ -86,7 +86,7 @@ public final class Vault: Sendable {
     }
 
     static func unlock(config: VaultConfig, normalizedPassphrase pw: [UInt8]) throws -> Vault {
-        let kek = try Argon2id.deriveKEK(passphraseUTF8: pw, salt: config.salt)
+        let kek = try Argon2id.deriveKEK(passphraseUTF8: pw, salt: config.salt, params: config.kdf)
         let nonce = config.wrappedVK.copy(from: 0, count: 12)
         let sealed = config.wrappedVK.copy(from: 12, count: 48)
         var vkData: Data
@@ -111,8 +111,9 @@ public final class Vault: Sendable {
         public let recoveryKey: String
     }
 
-    /// Generates VK, salt and nonce and builds vault.json in memory (SPEC 4.3 init step 1).
-    public static func create(passphrase: String, allowWeakPassphrase: Bool = false) throws -> Created {
+    /// Generates VK, salt and nonce and builds vault.json in memory (SPEC 4.3 init step 1),
+    /// version 2 with KDF cost `kdf`.
+    public static func create(passphrase: String, allowWeakPassphrase: Bool = false, kdf: KDFParams = .default) throws -> Created {
         if !allowWeakPassphrase, let refusal = PassphrasePolicy.assess(passphrase).refusal {
             throw NdesError.weakPassphrase(refusal)
         }
@@ -120,29 +121,33 @@ public final class Vault: Sendable {
         defer { wipe(&pw) }
         var vkRaw = Random.bytes(32, for: .vk)
         let vault = try Vault(vkKey: takeKey(&vkRaw))
-        let json = try vault.wrap(normalizedPassphrase: pw)
+        let json = try vault.wrap(normalizedPassphrase: pw, kdf: kdf)
         return Created(vault: vault, vaultJSON: json, recoveryKey: vault.recoveryKey)
     }
 
-    /// A new vault.json for this VK under a new passphrase, with a fresh
-    /// random salt and wrap nonce (SPEC 4.4, 4.5 step 3).
-    public func makeVaultJSON(passphrase: String, allowWeakPassphrase: Bool = false) throws -> Data {
+    /// A new vault.json (version 2, KDF cost `kdf`) for this VK under a
+    /// passphrase, with a fresh random salt and wrap nonce (SPEC 4.4, 4.5
+    /// step 3, 4.6).
+    public func makeVaultJSON(passphrase: String, allowWeakPassphrase: Bool = false, kdf: KDFParams = .default) throws -> Data {
         if !allowWeakPassphrase, let refusal = PassphrasePolicy.assess(passphrase).refusal {
             throw NdesError.weakPassphrase(refusal)
         }
         var pw = Passphrase.normalizedUTF8(passphrase)
         defer { wipe(&pw) }
-        return try wrap(normalizedPassphrase: pw)
+        return try wrap(normalizedPassphrase: pw, kdf: kdf)
     }
 
-    private func wrap(normalizedPassphrase pw: [UInt8]) throws -> Data {
+    private func wrap(normalizedPassphrase pw: [UInt8], kdf: KDFParams) throws -> Data {
+        guard kdf.isValid else { throw NdesError.unsupported("KDF parameters out of bounds") }
+        let v = VaultConfig.currentVersion
         let salt = Random.bytes(KDFParams.saltBytes, for: .kdfSalt)
         let nonce = Random.bytes(12, for: .vkWrapNonce)
         // config_aad needs inbox_pub and the salt; the ciphertext is filled in below.
-        let draft = VaultConfig(salt: salt, wrappedVK: [UInt8](repeating: 0, count: 60), inboxPublicKey: inboxPublicKey)
-        let kek = try Argon2id.deriveKEK(passphraseUTF8: pw, salt: salt)
+        let draft = VaultConfig(version: v, kdf: kdf, salt: salt, wrappedVK: [UInt8](repeating: 0, count: 60),
+                                inboxPublicKey: inboxPublicKey)
+        let kek = try Argon2id.deriveKEK(passphraseUTF8: pw, salt: salt, params: kdf)
         let sealed = vk.withUnsafeBytes { AEAD.seal($0, key: kek, nonce: nonce, aad: draft.configAAD) }
-        let config = VaultConfig(salt: salt, wrappedVK: nonce + sealed, inboxPublicKey: inboxPublicKey)
+        let config = VaultConfig(version: v, kdf: kdf, salt: salt, wrappedVK: nonce + sealed, inboxPublicKey: inboxPublicKey)
         return config.serialized()
     }
 }
