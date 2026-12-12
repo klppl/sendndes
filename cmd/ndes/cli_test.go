@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -27,16 +28,6 @@ func TestMain(m *testing.M) {
 		newVaultKDF = testKDF
 		if m, err := strconv.ParseUint(os.Getenv("NDES_TEST_KDF_MKIB"), 10, 32); err == nil {
 			newVaultKDF.MKiB = uint32(m)
-		}
-		// Kill the upgrade just before its rename (TestUpgradeInterrupted).
-		switch os.Getenv("NDES_TEST_UPGRADE_SIGNAL") {
-		case "KILL":
-			upgradeTestHook = func() error { return syscall.Kill(os.Getpid(), syscall.SIGKILL) }
-		case "TERM":
-			upgradeTestHook = func() error {
-				syscall.Kill(os.Getpid(), syscall.SIGTERM)
-				select {} // the signal handler cleans up and exits
-			}
 		}
 		main()
 		return
@@ -57,8 +48,9 @@ func inDir(dir string) runOpt { return func(c *exec.Cmd) { c.Dir = dir } }
 // withEnv adds environment variables (after the NDES_* filter).
 func withEnv(kv ...string) runOpt { return func(c *exec.Cmd) { c.Env = append(c.Env, kv...) } }
 
-// testKDF is the cheapest legal v2 cost (SPEC 4.2).
-var testKDF = core.KDFParams{T: core.KDFMinT, MKiB: core.KDFMinMKiB}
+// testKDF is the cheapest cost the test floor allows (SPEC 4.2): go test
+// binaries lower core's floor, release builds never do.
+var testKDF = core.KDFParams{T: core.KDFMinT, MKiB: core.KDFTestMinMKiB}
 
 // ndesIn runs the CLI with stdin as its standard input.
 func ndesIn(t *testing.T, stdin string, opts []runOpt, args ...string) result {
@@ -166,15 +158,26 @@ type testVault struct {
 	t           *testing.T
 	tmp, dir    string
 	work        string
+	inbox       string // a directory of inbox files for ndes ingest --inbox
 	recoveryKey string
 	pass        string
+	phone       *testSender
+}
+
+// testSender is a paired sender device, from its ndes-sender3 payload.
+type testSender struct {
+	inboxPub [core.KeySize]byte
+	device   core.DeviceID
+	kAuth    [core.KeySize]byte
+	label    string
 }
 
 func newVault(t *testing.T) *testVault {
 	t.Helper()
 	tmp := t.TempDir()
-	v := &testVault{t: t, tmp: tmp, dir: filepath.Join(tmp, "vault"), work: filepath.Join(tmp, "work"), pass: pw}
+	v := &testVault{t: t, tmp: tmp, dir: filepath.Join(tmp, "vault"), work: filepath.Join(tmp, "work"), inbox: filepath.Join(tmp, "inbox"), pass: pw}
 	os.Mkdir(v.work, 0o700)
+	os.Mkdir(v.inbox, 0o700)
 	r := ok(t, ndes(t, pw, "init", "--passphrase-stdin", v.dir))
 	v.recoveryKey = recoveryKeyRE.FindString(r.stdout)
 	if v.recoveryKey == "" {
@@ -183,9 +186,18 @@ func newVault(t *testing.T) *testVault {
 	return v
 }
 
-// args puts the common flags after the command name.
+// args puts the common flags after the command name. ingest gets the
+// test inbox directory unless the caller names one.
 func (v *testVault) args(args ...string) []string {
-	return append([]string{args[0], "--vault", v.dir, "--passphrase-stdin"}, args[1:]...)
+	cmd := args[:1]
+	if args[0] == "device" {
+		cmd, args = args[:2], args[1:]
+	}
+	out := append(append(slices.Clone(cmd), "--vault", v.dir, "--passphrase-stdin"), args[1:]...)
+	if args[0] == "ingest" && !slices.Contains(args, "--inbox") {
+		out = append(out, "--inbox", v.inbox)
+	}
+	return out
 }
 
 func (v *testVault) run(args ...string) result {
@@ -211,59 +223,109 @@ func (v *testVault) objectPath(id string) string {
 	return filepath.Join(v.dir, filepath.FromSlash(core.ObjectPath(mustID(v.t, id))))
 }
 
-// serverConfig runs server-config and parses inbox_pub and K_auth.
+// pair runs device add and decodes the device's ndes-sender3 payload.
+func (v *testVault) pair(label string) *testSender {
+	v.t.Helper()
+	r := ok(v.t, v.run("device", "add", "--label", label, "--server", "https://inbox.example.com"))
+	if !strings.Contains(r.stderr, "secret") {
+		v.t.Fatalf("device add gave no warning: %s", r.stderr)
+	}
+	payload, _, _ := strings.Cut(strings.TrimPrefix(r.stdout, "payload: "), "\n")
+	return decodePayload(v.t, payload)
+}
+
+func decodePayload(t *testing.T, payload string) *testSender {
+	t.Helper()
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(payload, "ndes-sender3:"))
+	if err != nil || !strings.HasPrefix(payload, "ndes-sender3:") {
+		t.Fatalf("payload %q: %v", payload, err)
+	}
+	var p struct {
+		V        int    `json:"v"`
+		URL      string `json:"url"`
+		InboxPub []byte `json:"inbox_pub"`
+		DeviceID string `json:"device_id"`
+		KAuth    []byte `json:"k_auth"`
+		Label    string `json:"label"`
+		FP       string `json:"fp"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&p); err != nil || p.V != 3 || len(p.InboxPub) != 32 || len(p.KAuth) != 32 {
+		t.Fatalf("payload %s: %v", raw, err)
+	}
+	d, err := core.ParseDeviceID(p.DeviceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &testSender{device: d, label: p.Label}
+	copy(s.inboxPub[:], p.InboxPub)
+	copy(s.kAuth[:], p.KAuth)
+	if p.FP != senderFingerprint(p.URL, s.inboxPub, d, s.kAuth, p.Label) {
+		t.Fatalf("fp %s", p.FP)
+	}
+	return s
+}
+
+// serverConfig returns the inbox_pub and K_auth_d of the vault's "phone"
+// sender, pairing it on first use.
 func (v *testVault) serverConfig() (inboxPub, kAuth [core.KeySize]byte) {
 	v.t.Helper()
-	r := ok(v.t, v.run("server-config"))
-	if !strings.Contains(r.stderr, "secret") {
-		v.t.Fatalf("server-config gave no warning: %s", r.stderr)
+	if v.phone == nil {
+		v.phone = v.pair("phone")
 	}
-	for _, line := range strings.Split(strings.TrimSpace(r.stdout), "\n") {
-		k, val, _ := strings.Cut(line, ": ")
-		b, err := base64.StdEncoding.DecodeString(val)
-		if err != nil || len(b) != core.KeySize {
-			v.t.Fatalf("server-config line %q", line)
-		}
-		switch k {
-		case "inbox_pub":
-			copy(inboxPub[:], b)
-		case "k_auth":
-			copy(kAuth[:], b)
-		default:
-			v.t.Fatalf("server-config line %q", line)
-		}
+	return v.phone.inboxPub, v.phone.kAuth
+}
+
+// keys derives the vault's keys from its recovery key.
+func (v *testVault) keys() *core.VaultKeys {
+	v.t.Helper()
+	vk, err := core.DecodeRecoveryKey(v.recoveryKey)
+	if err != nil {
+		v.t.Fatal(err)
 	}
-	return
+	k, err := core.DeriveVaultKeys(vk)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	return k
 }
 
 // sealSized is core.SealInbox for a reader of unknown length: it reads all of
 // content to set the size that the padded format needs in the metadata.
-func sealSized(w io.Writer, inboxPub, kAuth [core.KeySize]byte, meta core.Metadata, content io.Reader) (core.FileID, error) {
+func sealSized(w io.Writer, inboxPub [core.KeySize]byte, device core.DeviceID, kAuth [core.KeySize]byte, meta core.Metadata, content io.Reader) (core.FileID, error) {
 	data, err := io.ReadAll(content)
 	if err != nil {
 		return core.FileID{}, err
 	}
 	meta.Size = int64(len(data))
-	return core.SealInbox(w, inboxPub, kAuth, meta, bytes.NewReader(data))
+	return core.SealInbox(w, inboxPub, device, kAuth, meta, bytes.NewReader(data))
 }
 
-// seal writes an inbox file into the vault's inbox, sealed with kAuth.
+// seal writes an inbox file from the "phone" sender, sealed with kAuth,
+// into the test inbox directory. It returns the id of the object ingest
+// makes of it and the inbox file's path.
 func (v *testVault) seal(kAuth [core.KeySize]byte, meta core.Metadata, data []byte) (core.FileID, string) {
 	v.t.Helper()
 	inboxPub, _ := v.serverConfig()
+	return v.sealFrom(v.phone.device, inboxPub, kAuth, meta, data)
+}
+
+func (v *testVault) sealFrom(device core.DeviceID, inboxPub, kAuth [core.KeySize]byte, meta core.Metadata, data []byte) (core.FileID, string) {
+	v.t.Helper()
 	var buf bytes.Buffer
-	id, err := sealSized(&buf, inboxPub, kAuth, meta, bytes.NewReader(data))
+	id, err := sealSized(&buf, inboxPub, device, kAuth, meta, bytes.NewReader(data))
 	if err != nil {
 		v.t.Fatal(err)
 	}
-	p := filepath.Join(v.dir, "inbox", core.InboxName(id))
+	p := filepath.Join(v.inbox, core.InboxName(id))
 	os.WriteFile(p, buf.Bytes(), 0o600)
-	return id, p
+	return v.keys().IngestID(id), p
 }
 
 func TestCLIEndToEnd(t *testing.T) {
 	v := newVault(t)
-	for _, p := range []string{"vault.json", "objects", "inbox"} {
+	for _, p := range []string{"vault.json", "objects", "state"} {
 		if _, err := os.Stat(filepath.Join(v.dir, p)); err != nil {
 			t.Fatal(err)
 		}
@@ -382,10 +444,6 @@ func TestCLIEndToEnd(t *testing.T) {
 		t.Fatal("damaged inbox file was deleted")
 	}
 	notExist(t, v.objectPath(badID.String()))
-	r = fails(t, v.run("verify"))
-	if !strings.Contains(r.stdout, core.InboxName(badID)) {
-		t.Fatalf("verify did not name the bad inbox file:\n%s", r.stdout)
-	}
 	os.Remove(badInbox)
 
 	// verify: good vault, then a flipped byte
@@ -497,10 +555,6 @@ func TestReviewH2ForgedInboxRejected(t *testing.T) {
 		t.Fatal("forged inbox file was deleted")
 	}
 	notExist(t, v.objectPath(id.String()))
-	r = fails(t, v.run("verify"))
-	if !strings.Contains(r.stdout, "not authentic") {
-		t.Fatalf("verify: %s", r.stdout)
-	}
 	noTemps(t, v.tmp)
 }
 
@@ -569,6 +623,7 @@ func TestReviewH4RecoverChecksum(t *testing.T) {
 	v := newVault(t)
 	cfg := filepath.Join(v.dir, "vault.json")
 	os.Remove(cfg)
+	os.RemoveAll(filepath.Join(v.dir, "state")) // an empty vault: nothing to check against
 	flat := strings.ReplaceAll(v.recoveryKey, "-", "")
 	c := byte('A')
 	if flat[7] == 'A' {
@@ -639,7 +694,8 @@ func TestReviewM6HostNamesQuoted(t *testing.T) {
 	v := newVault(t)
 	evil := filepath.Join(v.dir, "objects", "\x1b]0;pwned\x07.obj")
 	os.WriteFile(evil, []byte("x"), 0o600)
-	evilInbox := filepath.Join(v.dir, "inbox", "\x1b[2Jclear.inb")
+	os.WriteFile(filepath.Join(v.dir, "state", "\x1b]0;pwned\x07.rec"), []byte("x"), 0o600)
+	evilInbox := filepath.Join(v.inbox, "\x1b[2Jclear.inb")
 	os.WriteFile(evilInbox, []byte("x"), 0o600)
 	for _, r := range []result{fails(t, v.run("verify")), fails(t, v.run("ls")), fails(t, v.run("ingest"))} {
 		if strings.Contains(r.stdout+r.stderr, "\x1b") || strings.Contains(r.stdout+r.stderr, "\x07") {
@@ -729,7 +785,7 @@ func TestGenerateAndChangePassphrases(t *testing.T) {
 
 	result = ok(t, ndes(t, "", "init", "--generate-passphrase", "--json", dir))
 	recs := parseJSONLines(t, result.stdout)
-	if len(recs) != 3 || recs[0]["type"] != "generated-passphrase" || recs[1]["type"] != "recovery-key" || recs[2]["type"] != "end" {
+	if len(recs) != 4 || recs[0]["type"] != "generated-passphrase" || recs[1]["type"] != "recovery-key" || recs[2]["type"] != "device" || recs[3]["type"] != "end" {
 		t.Fatal("init did not show one generated passphrase and one recovery key")
 	}
 	old := recs[0]["passphrase"].(string) + "\n"
@@ -761,8 +817,8 @@ func TestGenerateAndChangePassphrases(t *testing.T) {
 func TestReviewS2NonNFCAccepted(t *testing.T) {
 	tmp := t.TempDir()
 	dir := filepath.Join(tmp, "vault")
-	os.MkdirAll(filepath.Join(dir, "inbox"), 0o700)
 	vectors := "../../testvectors"
+	os.MkdirAll(dir, 0o700)
 	os.WriteFile(filepath.Join(dir, "vault.json"), mustRead(t, filepath.Join(vectors, "vault/vault.json")), 0o600)
 	obj := mustRead(t, filepath.Join(vectors, "objects/nfd_name.obj"))
 	var id core.FileID
@@ -770,9 +826,19 @@ func TestReviewS2NonNFCAccepted(t *testing.T) {
 	p := filepath.Join(dir, filepath.FromSlash(core.ObjectPath(id)))
 	os.MkdirAll(filepath.Dir(p), 0o700)
 	os.WriteFile(p, obj, 0o600)
-	pass := "correct horse battery staple\n"
+	// The vault key (the vector vault.json costs 1 GiB per unlock); the
+	// object confirms it.
+	var vf struct {
+		Vault struct {
+			RecoveryKey string `json:"recovery_key"`
+		} `json:"vault"`
+	}
+	if err := json.Unmarshal(mustRead(t, filepath.Join(vectors, "vectors.json")), &vf); err != nil {
+		t.Fatal(err)
+	}
+	pass := vf.Vault.RecoveryKey + "\n"
 	args := func(a ...string) []string {
-		return append([]string{a[0], "--vault", dir, "--passphrase-stdin"}, a[1:]...)
+		return append([]string{a[0], "--vault", dir, "--vault-key-stdin"}, a[1:]...)
 	}
 	r := ok(t, ndes(t, pass, args("verify")...))
 	if !strings.Contains(r.stdout, "warn") || !strings.Contains(r.stdout, "not NFC") {

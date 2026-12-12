@@ -118,7 +118,7 @@ func display(p string) string {
 	return p
 }
 
-// vaultFile is an object or inbox file found in the vault.
+// vaultFile is an object, state record or inbox file.
 type vaultFile struct {
 	rel  string // "/"-separated path relative to the scanned root (for reports and openFileRel)
 	name string // final component
@@ -128,11 +128,12 @@ type vaultFile struct {
 // scan is the result of walking a vault directory (SPEC 4.1, 8).
 type scan struct {
 	objects     []vaultFile
-	inbox       []vaultFile
-	partial     []string // displayable paths of *.part files: incomplete writes
-	junk        []string // displayable paths of OS junk (SPEC 8): notes only
-	unexpected  []string // "displayable path: reason"
-	symlinkDirs []string // "displayable path: symlinked directory in vault"
+	records     []vaultFile // state/<id>.rec (SPEC 4.8)
+	inbox       []vaultFile // scanInboxDir only: inbox files are not part of a vault
+	partial     []string    // displayable paths of *.part files: incomplete writes
+	junk        []string    // displayable paths of OS junk (SPEC 8): notes only
+	unexpected  []string    // "displayable path: reason"
+	symlinkDirs []string    // "displayable path: symlinked directory in vault"
 }
 
 // junkNames are the OS junk names of SPEC 8, plus the "._" prefix.
@@ -151,12 +152,12 @@ func isJunk(e os.DirEntry) bool {
 
 const symlinkedDir = "symlinked directory in vault"
 
-// dirProblems lists symlinked (or non-directory) objects/, inbox/ and
+// dirProblems lists symlinked (or non-directory) objects/, state/ and
 // objects/xx/ entries under the vault handle, checked without following
 // symlinks (SPEC 8).
 func dirProblems(v *dirHandle) []string {
 	var probs []string
-	for _, name := range []string{core.ObjectsDir, core.InboxDir} {
+	for _, name := range []string{core.ObjectsDir, core.StateDir} {
 		st, err := v.lstat(name)
 		switch {
 		case err != nil:
@@ -205,26 +206,16 @@ func scanVault(v *dirHandle) (*scan, error) {
 		symlink := e.Type()&os.ModeSymlink != 0
 		switch {
 		case name == core.ConfigFile && e.Type().IsRegular():
-		case (name == core.ObjectsDir || name == core.InboxDir) && symlink:
+		case (name == core.ObjectsDir || name == core.StateDir) && symlink:
 			// reported by dirProblems
 		case name == core.ObjectsDir && e.IsDir():
 			if err := s.scanObjects(v); err != nil {
 				return nil, err
 			}
-		case name == core.InboxDir && e.IsDir():
-			in, err := v.openSub(core.InboxDir)
-			if err != nil {
+		case name == core.StateDir && e.IsDir():
+			if err := s.scanState(v); err != nil {
 				return nil, err
 			}
-			files, err := scanInboxDir(in, core.InboxDir)
-			in.Close()
-			if err != nil {
-				return nil, err
-			}
-			s.inbox = files.inbox
-			s.partial = append(s.partial, files.partial...)
-			s.junk = append(s.junk, files.junk...)
-			s.unexpected = append(s.unexpected, files.unexpected...)
 		case isJunk(e):
 			s.junk = append(s.junk, display(name))
 		default:
@@ -232,8 +223,39 @@ func scanVault(v *dirHandle) (*scan, error) {
 		}
 	}
 	sort.Slice(s.objects, func(i, j int) bool { return s.objects[i].rel < s.objects[j].rel })
-	sort.Slice(s.inbox, func(i, j int) bool { return s.inbox[i].rel < s.inbox[j].rel })
+	sort.Slice(s.records, func(i, j int) bool { return s.records[i].rel < s.records[j].rel })
 	return s, nil
+}
+
+// scanState lists the state records (SPEC 4.8).
+func (s *scan) scanState(v *dirHandle) error {
+	d, err := v.openSub(core.StateDir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	entries, err := d.list()
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		rel := path.Join(core.StateDir, e.Name())
+		if isJunk(e) {
+			s.junk = append(s.junk, display(rel))
+			continue
+		}
+		if !e.Type().IsRegular() || strings.HasSuffix(e.Name(), core.PartSuffix) {
+			s.classifyOther(rel, e)
+			continue
+		}
+		id, err := core.ParseRecordName(e.Name())
+		if err != nil {
+			s.unexpected = append(s.unexpected, display(rel)+": "+err.Error())
+			continue
+		}
+		s.records = append(s.records, vaultFile{rel, e.Name(), id})
+	}
+	return nil
 }
 
 func (s *scan) classifyOther(rel string, e os.DirEntry) {
@@ -309,6 +331,7 @@ func scanInboxDir(d *dirHandle, relPrefix string) (*scan, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer sort.Slice(s.inbox, func(i, j int) bool { return s.inbox[i].rel < s.inbox[j].rel })
 	for _, e := range entries {
 		rel := path.Join(relPrefix, e.Name())
 		if isJunk(e) {

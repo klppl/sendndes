@@ -1,0 +1,7 @@
+{
+  "v": 4,
+  "kdf": { "alg": "argon2id", "t": 3, "m_kib": 1048576, "p": 1 },
+  "salt": "t4XkennLyTKPwyoaEaBeFw==",
+  "bind": { "kid": "VNq7rIB1pGe7P1C9tH8o1Q==" },
+  "wrapped_vk": "5MW8XrbfxGag3CMP6WOa1Da18sqc2EBusZzyo7g3J9/KlqkhxZ2ylOO7d3LJ05S+OayXLbDMx9a47+jk"
+}

@@ -1,148 +1,94 @@
 # Independent Ndes Decryptor & Validator
 
-This directory contains a clean-room, independent Python 3 implementation of the **Ndes wire format (object and inbox format version 0x02)** decoder, validator, and decryptor. It was developed independently against `SPEC.md` without referencing the Go or Swift source code to provide an objective external verification tool.
+A clean-room Python 3 implementation of the **Ndes format v4** (vault.json `"v": 4`; object, inbox and state-record files at version byte 0x03) decoder, validator and decryptor, written against `SPEC.md`, to verify the Go and Swift implementations from the outside. Older formats are not read (SPEC 15).
 
 ---
 
 ## Prerequisites
 
-Python 3.9+ with the following packages:
+Python 3.9+ with `cryptography` and `argon2-cffi`. Install them in a virtual environment rather than system-wide:
 
 ```bash
-pip install cryptography argon2-cffi
+python3 -m venv "$TMPDIR/ndes-pyvenv"
+"$TMPDIR/ndes-pyvenv/bin/pip" install cryptography argon2-cffi
 ```
+
+Then run the scripts with `"$TMPDIR/ndes-pyvenv/bin/python"`. The vault vectors use the 1 GiB production cost, so each Argon2id run needs about 1 GiB of memory.
 
 ---
 
 ## Components
 
-- **`dec.py`**: Standalone decryption and validation library and CLI tool. Implements:
-  - Argon2id passphrase hashing and vault unlocking (`vault.json`).
-  - Key derivations (K_wrap, K_auth, K_content, K_meta, inbox X25519 keypair).
-  - Recovery key formatting, checksum validation, and decoding.
-  - Strict canonical metadata JSON parsing and validation.
-  - Chunked streaming ChaCha20-Poly1305 authenticated object and inbox decryption.
-  - Sharded directory and file_id path validation (SPEC §4.1).
-- **`test_vectors.py`**: Test harness running all positive and all negative test vectors from `testvectors/vectors.json`.
-- **`diff_fuzz.py`**: 3-way differential mutation fuzzer comparing the Go CLI (`ndes`), Swift tool (`ndes-swift-tool`), and Python `dec.py`.
+- **`dec.py`**: library and CLI: vault.json parsing (canonical form, bounds, `config_aad`, device binding) and unlock, key derivations (K_wrap, K_state, inbox keypair, per-device K_auth_d, ingest id), recovery keys, strict canonical metadata, chunked object and inbox decryption, state records (device, revoke, tombstone) and the device/tombstone checks ingest makes, path validation (SPEC 4.1).
+- **`test_vectors.py`**: checks every positive and negative vector in `testvectors/vectors.json`.
+- **`diff_fuzz.py`**: differential mutation fuzzer comparing the Go CLI, the Swift tool and `dec.py`. It needs the Swift tool ported to v4.
 
 ---
 
 ## Running Against Test Vectors
 
-To verify the independent decryptor against the full test vector suite:
-
 ```bash
-python3 tools/independent-decryptor/test_vectors.py
+"$TMPDIR/ndes-pyvenv/bin/python" tools/independent-decryptor/test_vectors.py
 ```
 
-This tests:
-1. Vault unlocking, passphrase NFC normalization, and key derivation against `vault.json`.
-2. Positive and negative recovery key formats and typo detection.
-3. Canonical metadata constraints and rejection of invalid names/dirs/mtimes.
-4. Positive object decryption byte-for-byte (`tiny.obj`, `multi.obj`, `exact.obj`, `empty.obj`, `nfd_name.obj`).
-5. Positive inbox decryption byte-for-byte (`inbox.inb` and ingested object).
-6. All all negative test vectors (tampered headers, wrong auth, bit flips, truncation, chunk reordering, bad path structures).
+It checks vault unlock (unbound and bound), passphrase normalization, device keys, recovery keys, metadata encodings, state records, objects, the inbox file and its re-encrypted ingested object, and every negative vector with its error class.
 
 ---
 
 ## Running Against Real Files
 
-`dec.py` provides a CLI interface for interacting with real vault files.
-
 ### 1. Unlocking `vault.json`
 
-Extract the Vault Key (VK) and derived subkeys using your passphrase:
-
 ```bash
-python3 tools/independent-decryptor/dec.py unlock /path/to/vault.json --passphrase "your-passphrase"
+python3 tools/independent-decryptor/dec.py unlock /path/to/vault.json --passphrase-stdin [--device-secret-hex <HEX>]
 ```
 
-Or read the passphrase from stdin:
-
-```bash
-echo "your-passphrase" | python3 tools/independent-decryptor/dec.py unlock /path/to/vault.json --passphrase-stdin
-```
-
-Output:
-```json
-{
-  "vk": "...",
-  "kek": "...",
-  "k_wrap": "...",
-  "k_auth": "...",
-  "inbox_pub": "...",
-  "inbox_priv": "..."
-}
-```
+prints `vk`, `kek`, `k_wrap`, `k_state`, `inbox_pub` and `inbox_priv` as hex.
 
 ### 2. Decrypting an Object File (`.obj`)
 
-Decrypt an encrypted object stored in `objects/xx/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.obj`:
-
 ```bash
-# Decrypt and save payload to file
 python3 tools/independent-decryptor/dec.py decrypt-object \
   /path/to/vault/objects/7c/7c600a1cfb7fd7f124bf7bfc7df095f6.obj \
-  --vk-hex <VK_HEX> \
-  --out recovered.bin
+  --vk-hex <VK_HEX> --out recovered.bin
 ```
 
-Options:
-- `--vk-hex <hex>`: 32-byte Vault Key (derives `k_wrap` automatically).
-- `--k-wrap-hex <hex>`: 32-byte K_wrap directly.
-- `--out <path>`: Write decrypted content to file (if omitted and stdout is piped, writes to stdout).
-- `--meta-out <path>`: Save canonical metadata as JSON.
-- `--no-path-check`: Skip checking that the file path matches `objects/<2hex>/<30hex>.obj` matching the header file ID.
+Options: `--out`, `--meta-out` (metadata as JSON), `--no-path-check`, `--vault-path` (the vault-relative path to check).
 
-### 3. Decrypting an Inbox File (`.inb`)
+### 3. Opening an Inbox File (`.inb`)
 
-Decrypt an incoming inbox item stored in `inbox/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.inb`:
+Opens it as ingest would, with the vault's state records (the sender must be a known, unrevoked device; a tombstoned replay is refused unless `--no-tombstone-check`):
 
 ```bash
 python3 tools/independent-decryptor/dec.py decrypt-inbox \
-  /path/to/vault/inbox/c6f7c8ec171c775706aa8f5dd4764d25.inb \
-  --vk-hex <VK_HEX> \
-  --out recovered.bin
+  /path/to/c6f7c8ec171c775706aa8f5dd4764d25.inb \
+  --vk-hex <VK_HEX> --vault /path/to/vault --out recovered.bin
 ```
 
-Or using explicit inbox subkeys:
+`--meta-out` writes the metadata the ingested object gets (under `Inbox/<label>/`).
+
+### 4. State records
 
 ```bash
-python3 tools/independent-decryptor/dec.py decrypt-inbox \
-  /path/to/vault/inbox/c6f7c8ec171c775706aa8f5dd4764d25.inb \
-  --inbox-priv-hex <PRIV_HEX> \
-  --k-auth-hex <K_AUTH_HEX> \
-  --inbox-pub-hex <PUB_HEX> \
-  --out recovered.bin
+python3 tools/independent-decryptor/dec.py list-state /path/to/vault --vk-hex <VK_HEX>
 ```
 
-### 4. Recovery Keys
-
-Decode a 56-character base32 recovery key to recover the Vault Key:
+### 5. Recovery Keys
 
 ```bash
-python3 tools/independent-decryptor/dec.py decode-recovery-key \
-  YZQJ-OKVM-PFZX-N2U7-QVOY-POBU-UHUK-X52P-ULFY-SQG3-F2JL-7RPK-D3KJ-UVUK
-```
-
-Format a raw Vault Key hex string into a formatted recovery key:
-
-```bash
+python3 tools/independent-decryptor/dec.py decode-recovery-key <KEY>
 python3 tools/independent-decryptor/dec.py format-recovery-key <VK_HEX>
 ```
 
 ---
 
-## 3-Way Differential Fuzzing
-
-To run the mutation-based differential fuzzer that verifies equivalence between Go, Swift, and Python:
+## Differential Fuzzing
 
 ```bash
 python3 tools/independent-decryptor/diff_fuzz.py --cases 20
 ```
 
-This fuzzer mutates objects, inbox files, recovery keys, and path headers, ensuring all three implementations accept or reject every case identically.
+Mutates objects, inbox files, recovery keys and paths and checks that Go, Swift and Python accept or reject each case alike. Until the Swift tool speaks v4 it reports mismatches.
 
 ---
 

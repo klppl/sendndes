@@ -1,24 +1,24 @@
-# Ndes: Format and Architecture Spec, v1 (DRAFT; object and inbox files at format version 2)
+# Ndes: Format and Architecture Spec, format v4 (vault.json `"v": 4`; object, inbox and state-record files at version byte 0x03)
 
 Personal, single-user, open-source encrypted vault. Own format, not compatible with anything else.
-Status: object and inbox files are at format version 0x02 (content padding, section 5.3; owner decision D-P1). vault.json is at `"v": 2` (KDF cost read from the file within bounds, sections 4.2 and 4.6); `"v": 1` files are still read, and are upgraded only when the user confirms it (owner decision D-K2). `"v": 3` is a vault.json bound to one device by the user's choice (section 4.7, owner decision D-B1). v1 object and inbox files are not readable by design. The v1 format was re-baselined earlier (Valv renamed to ndes; owner decision R1). Freeze rules apply again from the new tag. Made by AI for one person: the design has had model-assisted review and three independent implementations that agree, and no human review, none planned (owner decision D-NR1). It exists to satisfy its creator. Keep plaintext backups of anything important; entropy wins in the end.
+Status: format v4 (owner decision D-V4, 2026-12-12, after the second security audit). There is one format and no reader for an older one: vault.json must be `"v": 4`, and object, inbox and state-record files must carry version byte 0x03. Anything older is rejected as `unsupported`, with no migration (there is one user and no production data; a fresh vault is created). v4 removes `inbox_pub` from vault.json (M8), gives every sender its own key and an identity bound into the inbox file (M1), re-encrypts every ingested file and records deletions so a replay is refused (M2, M3), and pins the vault.json bytes that session-key writers may replace (R3-01). Made by AI for one person: the design has had model-assisted review and independent implementations that agree, and no human review, none planned (owner decision D-NR1). It exists to satisfy its creator. Keep plaintext backups of anything important; entropy wins in the end.
 
 You (the AI implementing this) are building a tool for exactly one user. Prefer simple and correct over flexible. Anything not specified here is a question for the human, not a decision for you.
 
-Each rule is stated once, in the section listed for it in section 13. Section 14 lists what changed from the original draft. Section 15 says what may still change.
+Each rule is stated once, in the section listed for it in section 13. Section 14 lists what changed. Section 15 says what may still change.
 
 ## 1. Goals and non-goals
 
 Goals
 - File contents, filenames, and folder structure are unreadable to whoever hosts or syncs the vault (Google Drive, a NAS, a server).
-- Works with dumb file sync: no central mutable index, no locking.
-- A write-only server can add files to the vault without ever being able to read it (the "inbox").
+- Works with dumb file sync: no central mutable index, no locking. Vault state (devices, revocations, deletions) is a set of append-only records that never conflict (section 4.8).
+- Paired sender devices can add files to the vault through an inbox server that can never read them and never holds a key (section 6).
 - One spec, two implementations (Go for reference and server, Swift for Mac/iOS) that must agree byte for byte.
 - The vault does not care where it is stored. Any storage that can put/get/list/delete files works (section 8).
 - Platforms: macOS, iOS and Linux only. Windows is unsupported; the Go code refuses to build there.
 
 Non-goals
-- Multi-user, sharing, compatibility with other tools, hiding file count or approximate sizes, protecting against malware on an unlocked device, freshness/rollback protection (v1).
+- Multi-user, sharing, compatibility with other tools or older versions of this one, hiding file count or approximate sizes, protecting against malware on an unlocked device, freshness/rollback protection (a host that deletes or restores whole files, state records included, section 7).
 
 ## 2. Primitives (fixed, no negotiation)
 
@@ -31,27 +31,37 @@ Non-goals
 | Randomness | OS CSPRNG only |
 
 - Go: golang.org/x/crypto (argon2, chacha20poly1305, hkdf, curve25519).
-- Swift: CryptoKit (ChaChaPoly, HKDF, Curve25519.KeyAgreement). CryptoKit has no Argon2, so use a vetted package (e.g. a libsodium wrapper; libsodium's Argon2id supports p=1, which is all v1 needs). Do not hand-roll Argon2.
-- No other algorithms. No algorithm fields that let a file choose its cipher. The one direct use of SHA-256 outside HKDF is the recovery-key checksum (section 3).
+- Swift: CryptoKit (ChaChaPoly, HKDF, Curve25519.KeyAgreement). CryptoKit has no Argon2, so use a vetted package (e.g. a libsodium wrapper; libsodium's Argon2id supports p=1). Do not hand-roll Argon2.
+- No other algorithms. No algorithm fields that let a file choose its cipher. SHA-256 is used directly, outside HKDF, only for the recovery-key checksum (section 3), the pairing fingerprint (section 6.4) and the config pin (section 4.6).
 - Non-crypto dependency: Unicode NFC normalization (section 5.2). Go: golang.org/x/text/unicode/norm. Swift: `String.precomposedStringWithCanonicalMapping`.
 
 ## 3. Keys
 
 - **VK**: 32 random bytes, the vault master key. Generated once at `init`.
-- **KEK** = Argon2id(passphrase, salt, t, m_kib KiB, p=1) -> 32 bytes, with `t` and `m_kib` from vault.json (section 4.2). Its only job is to wrap VK. A vault bound to a device (version 3) mixes a device secret into it with HKDF (section 4.7).
-- **Passphrase encoding.** Reject a passphrase that is not valid UTF-8 as malformed, normalize it to NFC, and pass its UTF-8 bytes to Argon2. No trimming, no case folding. The core library takes the passphrase as a string and does this itself, so callers cannot skip it. Unicode normalization can differ between Unicode versions, so a passphrase with unusual characters could normalize differently on another platform or OS version. A mostly ASCII or word-based passphrase is safest. Both implementations normalize with the Unicode data of their platform (Go: the pinned `golang.org/x/text` version; Swift: the operating system's), so a passphrase that contains characters added or changed in a newer Unicode version can fail to unlock on a device with older data, with no way to tell it from a wrong passphrase. The recovery key (below) does not depend on normalization and is the only fallback in that case; for a vault you cannot afford to lose, use an ASCII or word-based passphrase and keep the recovery key.
-- **New passphrases.** `init`, `passwd` and `recover` require at least 12 Unicode code points after NFC and a strength estimate of at least 60 bits. Go and Swift use the same common-password, EFF and Swedish dictionaries and discount predictable patterns, including product names, repetitions, sequences, dates and common letter substitutions. The estimator lowercases with shared Unicode 17 tables. Unfamiliar letters normally get three bits each. Unmatched characters in a run containing at least three of uppercase letters, lowercase letters, digits and symbols get four bits each. Four or more distinct EFF words separated by spaces, hyphens or underscores also qualify. Four independently sampled words give about 52 bits. The CLI's `--allow-weak-passphrase` override is intended for tests. The policy applies only when setting a passphrase, so existing vaults still unlock with their original passphrases.
-- **Generated passphrases.** The Mac app defaults to generating a passphrase and the CLI offers `--generate-passphrase`. The generator samples six independent words uniformly from 7,772 EFF entries via the system CSPRNG and rejection sampling. ASCII hyphens separate the words. Four entries that contain hyphens are excluded so each phrase has exactly six word positions. This gives about 77.5 bits of entropy. The CLI displays the generated phrase once, before writing the new vault configuration.
-- **HKDF salt.** Every HKDF derivation from VK or FK uses an empty salt. Per RFC 5869 an empty salt is the same as 32 zero bytes; both implementations must match the test vectors on this. The HKDF calls with a non-empty salt are the inbox FK derivation (section 6.2) and the KEK of a device-bound vault (section 4.7). Every derivation outputs L=32 bytes.
-- **Subkeys from VK**: `HKDF-SHA256(ikm=VK, salt=empty, info=LABEL, L=32)`
-  - `"ndes/v1/wrap"` -> K_wrap (wraps per-file keys)
-  - `"ndes/v1/inbox-x25519"` -> inbox X25519 private key. Clamp per RFC 7748 (`b[0] &= 248; b[31] &= 127; b[31] |= 64`) and use the clamped bytes as the private key.
-  - `"ndes/v1/inbox-auth"` -> K_auth, the upload-authentication secret (section 6.2). This label defines inbox epoch 0. A future version may add an epoch field to vault.json (bound in `config_aad`) and a rotate command; epoch-0 inbox files keep deriving their keys exactly as here.
-- **inbox_pub** = X25519(inbox private key, base point 9). It is stored in vault.json and bound into the AAD of `wrapped_vk` (section 4.2).
-- **Inbox server configuration**: the server holds `inbox_pub` and K_auth, both supplied by the user (the CLI's `server-config` prints them after unlocking). It never reads vault.json and never holds VK or the inbox private key. K_auth is a secret; `inbox_pub` is not. Move K_auth straight into the server's secret store; do not leave it in shell history or terminal scrollback. Prefer redirecting `server-config` to a file: when its stdout is a regular file, the CLI sets that file's mode to 0600 before writing; otherwise it just prints. It always warns on stderr.
-- **FK**: per-file random 32-byte key. Subkeys: `HKDF(ikm=FK, salt=empty, info="ndes/v1/content")` -> K_content, `HKDF(ikm=FK, salt=empty, info="ndes/v1/meta")` -> K_meta.
-- **Recovery key**: the 35 bytes `VK | checksum`, where checksum is the first 3 bytes of `SHA-256("ndes/v1/recovery-checksum" | VK)`, encoded as RFC 4648 base32 (alphabet `A-Z2-7`), uppercase, no padding: exactly 56 characters, written as 14 groups of 4 separated by `-`. Shown once at init, to be stored offline (section 4.3). On input, spaces and hyphens are ignored and ASCII letters are uppercased (no other case mapping); what remains must be exactly 56 base32 characters, and the checksum must match (compared in constant time). A wrong checksum is reported as "recovery key has a typo". The checksum is 24 bits and exists only to catch typing and transcription errors; it is not a MAC and gives no protection against tampering (anyone who can edit the key can recompute it). What vouches for a key is the check against the vault in section 4.5. If the passphrase is lost and there is no recovery key, the data is gone.
-- Changing the passphrase only re-wraps VK (section 4.4).
+- **KEK** = Argon2id(passphrase, salt, t, m_kib KiB, p=1) -> 32 bytes, with `t`, `m_kib` and `salt` from vault.json (section 4.2). Its only job is to wrap VK. A bound vault mixes a device secret into it with HKDF (section 4.7).
+- **Passphrase encoding.** Reject a passphrase that is not valid UTF-8 as malformed, normalize it to NFC, and pass its UTF-8 bytes to Argon2. No trimming, no case folding. The core library takes the passphrase as a string and does this itself, so callers cannot skip it. Unicode normalization can differ between Unicode versions, so a passphrase with unusual characters could normalize differently on another platform or OS version, with no way to tell it from a wrong passphrase. The recovery key (below) does not depend on normalization and is the only fallback in that case; for a vault you cannot afford to lose, use an ASCII or word-based passphrase and keep the recovery key.
+- **New passphrases.** `init`, `passwd` and `recover` require at least 12 Unicode code points after NFC and a strength estimate of at least 60 bits. Go and Swift use the same common-password, EFF and Swedish dictionaries and discount predictable patterns, including product names, repetitions, sequences, dates and common letter substitutions. The estimator lowercases with shared Unicode 17 tables. Unfamiliar letters normally get three bits each. Unmatched characters in a run containing at least three of uppercase letters, lowercase letters, digits and symbols get four bits each. Four or more distinct EFF words separated by spaces, hyphens or underscores also qualify (an accepted tradeoff, owner decision). Four independently sampled words give about 52 bits. The CLI's `--allow-weak-passphrase` override is intended for tests. The policy applies only when setting a passphrase.
+- **Generated passphrases.** The Mac app can generate a passphrase and the CLI offers `--generate-passphrase`. The generator samples six independent words uniformly from 7,772 EFF entries via the system CSPRNG and rejection sampling, separated by ASCII hyphens (four entries that contain hyphens are excluded): about 77.5 bits. The CLI displays the generated phrase once, before writing the new vault configuration.
+- **HKDF.** Every derivation is HKDF-SHA256 with L = 32 (an id is then cut to 16 bytes where stated). An empty salt is the same as 32 zero bytes (RFC 5869); both implementations must match the test vectors on this. All labels are ASCII and start with `ndes/v4/`.
+
+| Output | ikm | salt | info |
+|---|---|---|---|
+| K_wrap (wraps per-file keys) | VK | empty | `ndes/v4/wrap` |
+| inbox X25519 private key (clamp it: `b[0] &= 248; b[31] &= 127; b[31] \|= 64`, and use the clamped bytes) | VK | empty | `ndes/v4/inbox-x25519` |
+| K_state (state records, section 4.8) | VK | empty | `ndes/v4/state` |
+| K_auth_d, the key of sender device d (section 6) | VK | device_id (16 bytes) | `ndes/v4/inbox-auth` |
+| ingest id of an inbox file, first 16 bytes (section 6.3) | VK | the inbox file's file_id (16 bytes) | `ndes/v4/ingest-id` |
+| FK of an inbox file (section 6.2) | DH \| K_auth_d (64 bytes) | eph_pub \| inbox_pub \| device_id (80 bytes) | `ndes/v4/inbox-fk` |
+| K_content | FK | empty | `ndes/v4/content` |
+| K_meta | FK | empty | `ndes/v4/meta` |
+| bind kid, first 16 bytes (section 4.7) | device secret | empty | `ndes/v4/bind-kid` |
+| KEK of a bound vault (section 4.7) | Argon2id output | device secret (32 bytes) | `ndes/v4/kek-device-bound` |
+
+- **inbox_pub** = X25519(inbox private key, base point 9). It is not stored in vault.json (M8). It travels only to sender devices, in their pairing payload (section 6.4); a client that needs it derives it from VK.
+- **K_auth_d** is per device: a leaked device key lets its holder create inbox files only as that device, and revoking the device (section 4.8) makes ingest refuse them. There is no vault-wide K_auth and no key on the inbox server.
+- **FK**: per-file random 32-byte key (objects, section 5), or derived (inbox files, section 6.2).
+- **Recovery key**: the 35 bytes `VK | checksum`, where checksum is the first 3 bytes of `SHA-256("ndes/v4/recovery-checksum" | VK)`, encoded as RFC 4648 base32 (alphabet `A-Z2-7`), uppercase, no padding: exactly 56 characters, written as 14 groups of 4 separated by `-`. Shown once at init, to be stored offline. On input, spaces and hyphens are ignored and ASCII letters are uppercased (no other case mapping); what remains must be exactly 56 base32 characters, and the checksum must match (compared in constant time). A wrong checksum is reported as "recovery key has a typo" (class `recovery_typo`). The checksum is 24 bits and exists only to catch typing errors; it is not a MAC. What vouches for a key is the check against the vault in sections 4.3 and 4.5. If the passphrase is lost and there is no recovery key, the data is gone.
+- Changing the passphrase only re-wraps VK (section 4.4). VK is never rotated.
 
 ## 4. Vault layout
 
@@ -61,148 +71,165 @@ Non-goals
 vault/
   vault.json
   objects/<first 2 hex of file_id>/<file_id hex>.obj
-  inbox/<file_id hex>.inb
+  state/<record_id hex>.rec
 ```
 
-- `file_id`: 16 random bytes, written as 32 lowercase hex chars. File names reveal nothing about content.
-- Readers derive the expected file_id from the path and reject any object or inbox file whose path does not match it:
-  - the path must be `objects/<xx>/<32 lowercase hex>.obj` for an object, or `inbox/<32 lowercase hex>.inb` for an inbox file (checking all components, including `objects` and `inbox`); uppercase hex is rejected;
+- `file_id` and `record_id`: 16 bytes, written as 32 lowercase hex chars. An object added with `add` has a random file_id; an ingested object has its inbox file's ingest id (section 6.3). File names reveal nothing about content.
+- There is no `inbox/` directory in the vault (mode A is gone, section 8). Inbox files live on the inbox server and in the puller's private scratch directory, and are named `<file_id hex>.inb`.
+- Readers derive the expected id from the path and reject any file whose path does not match it (class `path`):
+  - the path must be `objects/<xx>/<32 lowercase hex>.obj` for an object, `state/<32 lowercase hex>.rec` for a state record and `<32 lowercase hex>.inb` for an inbox file; uppercase hex is rejected;
   - an object's directory `<xx>` under `objects/` must equal the first two hex chars of its file_id;
-  - the file_id in the header must equal the one in the name.
+  - the id in the header must equal the one in the name.
 
-  Every function that opens an object or inbox file takes the expected file_id as a parameter, so this check cannot be skipped.
+  Every function that opens one of these files takes the expected id as a parameter, so this check cannot be skipped.
 - No directory objects. Folder structure lives in each file's encrypted metadata (`dir`).
 - Temporary files follow section 8. Readers ignore `*.part`.
-- Local-only scratch/cache (never in the synced vault): temp files, a SQLite listing cache. The cache is derived data and is rebuildable by scanning object headers.
+- Local-only scratch/cache (never in the synced vault): temp files, downloads by `pull` (section 8), a listing cache.
 
 ### 4.2 vault.json (plaintext, public)
 
-Writers produce exactly these bytes: LF line endings, two-space indent, the `kdf` object on one line with the spacing shown, and one trailing LF. Integers are written in decimal without leading zeros.
+Writers produce exactly these bytes: LF line endings, two-space indent, the `kdf` and `bind` objects each on one line with the spacing shown, and one trailing LF. Integers are written in decimal without leading zeros. The `bind` line is present only in a bound vault (section 4.7).
 
 ```json
 {
-  "v": 2,
-  "kdf": { "alg": "argon2id", "salt": "<b64, 16 bytes>", "t": 3, "m_kib": 1048576, "p": 1 },
-  "wrapped_vk": "<b64: nonce(12) | ct(32) | tag(16)>",
-  "inbox_pub": "<b64, 32 bytes>"
+  "v": 4,
+  "kdf": { "alg": "argon2id", "t": 3, "m_kib": 1048576, "p": 1 },
+  "salt": "<b64, 16 bytes>",
+  "bind": { "kid": "<b64, 16 bytes>" },
+  "wrapped_vk": "<b64: nonce(12) | ct(32) | tag(16)>"
 }
 ```
 
-- `v` must be 1, 2 or 3. Writers write 2, or 3 when the user binds the vault to a device (section 4.7: a `bind` object between `kdf` and `wrapped_vk`, required in version 3 and not allowed otherwise). Version 1 is still read, and is replaced by a version 2 file only when the user confirms the upgrade (section 4.6).
-- In both versions `alg` must be `"argon2id"`, `p` must be 1, and `salt` must decode to exactly 16 bytes.
-- Version 1: `t` must be exactly 3 and `m_kib` exactly 65536.
-- Versions 2 and 3: `t` must be in 3..10 and `m_kib` in 65536..4194304 (64 MiB to 4 GiB), both inclusive. The bounds are checked on the integers as written, before any conversion to a 32-bit type, so no value can wrap into range. New vaults get `t` = 3, `m_kib` = 1048576 (1 GiB): about 2.5 s and 1 GiB of memory per passphrase unlock on an M1 Pro.
-- Anything else is rejected as unsupported before the KDF runs. The floor keeps a host from cheapening a file (unwrap would fail anyway, but only after the KDF). The ceiling keeps a crafted vault.json from making a reader allocate more than 4 GiB or run for minutes.
-- `wrapped_vk` decodes to exactly 60 bytes, `inbox_pub` to exactly 32.
-- Base64 is RFC 4648 standard alphabet with padding, canonical (unused trailing bits zero). Any Base64 or decoded-length error in `salt`, `wrapped_vk`, or `inbox_pub` is rejected as malformed (`unsupported` is only for `v`, `alg`, `t`, `m_kib`, and `p`).
-- Readers refuse a vault.json larger than 4096 bytes before parsing it.
-- Readers parse the file, check the rules above, re-serialize the parsed values in the writer format, and reject the file unless the result is byte-identical. Unknown keys are therefore rejected.
+Reading, in this order:
+1. A file larger than 4096 bytes is malformed, before parsing.
+2. Parse it as JSON (malformed on a syntax error). `v` is looked at first, on its own: it must be present and an integer (malformed otherwise), and any value other than 4 is `unsupported`, whatever else the file carries. Files of versions 1, 2 and 3 are therefore unsupported; there is no reader for them.
+3. Keys: exactly `v`, `kdf`, `salt`, `wrapped_vk`, and optionally `bind`; `kdf` has exactly `alg`, `t`, `m_kib`, `p`; `bind` has exactly `kid`. A missing or unknown key (including the v1-v3 field `inbox_pub`, and `salt` inside `kdf`) is malformed.
+4. `alg` must be `"argon2id"` and `p` must be 1; `t` must be in 3..10 and `m_kib` in 1048576..4194304 (1 GiB to 4 GiB), both inclusive, checked on the integers as written, before any conversion to a 32-bit type, so no value can wrap into range. Anything else is `unsupported`, before the KDF runs. The floor equals the cost of a new vault, so a host cannot cheapen a file; the ceiling keeps a crafted file from making a reader allocate more than 4 GiB. Test builds (the Go `ndes_testkdf` build tag and Go test binaries, the Swift `NDES_TESTVECTORS` trait) lower the `m_kib` floor to 65536 so tests run fast; release builds cannot.
+5. `salt` and `bind.kid` decode to exactly 16 bytes and `wrapped_vk` to exactly 60. Base64 is RFC 4648 standard alphabet with padding, canonical (unused trailing bits zero); any Base64 or length error is malformed.
+6. Re-serialize the parsed values in the writer format and reject the file (malformed) unless the result is byte-identical.
 
-`wrapped_vk` = ChaCha20-Poly1305 under KEK with a random nonce, plaintext VK, AAD = `config_aad`:
+`wrapped_vk` = `wrap_nonce(12) | ChaCha20-Poly1305(KEK, wrap_nonce, VK, AAD = config_aad)`, with a random nonce. `config_aad`, 52 bytes (68 for a bound vault):
 
 ```
-label               14 ASCII bytes: "ndes-config-v1" for v = 1, "ndes-config-v2" for v = 2
-u8 len(alg)         = 8
-alg                 "argon2id"
-salt                16 raw bytes
-u32 t               big-endian
-u32 m_kib           big-endian
-u32 p               big-endian
-inbox_pub           32 raw bytes
+offset size  field
+0      14    "ndes-config-v4" (ASCII)
+14     1     0x08 (length of alg)
+15     8     "argon2id"
+23     4     t, u32 big-endian
+27     4     m_kib, u32 big-endian
+31     4     p, u32 big-endian (1)
+35     16    salt
+51     1     bound: 0x00, or 0x01 for a bound vault
+52     16    bind.kid (only when bound)
 ```
 
-Version 3 uses the label `"ndes-config-v3"` and appends `bind.kid` (16 raw bytes) after `inbox_pub` (section 4.7). That is 83 bytes in versions 1 and 2, 99 in version 3. Binding the parameters, the version and `inbox_pub` into the AAD means any change to them makes the unwrap fail.
-
-Why `v` is in `config_aad` (through the label). A version 2 file at `t` = 3, `m_kib` = 65536 carries exactly the parameters a version 1 file must have. If both versions used the same label, a host could change its `"v": 2` to `"v": 1` and the file would still unwrap. That costs nothing in KDF strength (the parameters are the same), but it would let a host change which version's rules a reader applies without being noticed, and anything a later version adds could be stripped the same way. With the label, a file relabelled from either version to the other fails as "wrong passphrase or altered vault.json". A version 2 file cannot be turned into a cheaper version 1 file at all: version 1 accepts only 3 and 65536, and changing `t` or `m_kib` changes both `config_aad` and the KEK. What a host can still do is put back an older vault.json as a whole (rollback, section 7): an old version 1 file opens with the passphrase it was made with, and the next passphrase unlock upgrades it again. This is the same exposure as an old vault.json after a passphrase change (section 4.4).
+Every field of the file is bound: `v` through the label, the KDF parameters, the salt, and the presence and value of `bind`. Any change to them makes the unwrap fail. There is nothing in vault.json to check VK against afterwards: success of the AEAD unwrap is the only check that the passphrase is right.
 
 ### 4.3 Unlocking
 
 Passphrase unlock:
-1. Parse and check vault.json (section 4.2), including `v` and the bounds of the KDF parameters, before running the KDF. A version 3 file also needs this device's secret (section 4.7); without it, or with one whose kid does not match, unlock fails as "bound to another Mac" before the KDF.
-2. Compute KEK with the file's `t` and `m_kib` and open `wrapped_vk` with `config_aad`. On failure report "wrong passphrase or altered vault.json".
-3. Derive the inbox key pair from VK and compare the derived public key with `inbox_pub` in constant time. On mismatch, refuse to continue.
-4. Nothing is written: an unlock never changes vault.json. If the file is version 1 or below the client's current cost, the client may tell the user that an upgrade is available (section 4.6).
+1. Parse and check vault.json (section 4.2) before running the KDF. A bound file also needs this device's secret (section 4.7); without it, or with one whose kid does not match, unlock fails as `device_bound` before the KDF.
+2. If `m_kib` KiB is more than half of this machine's physical memory, refuse before the KDF with class `kdf-memory` ("it asks for N MiB and this machine has M MiB; the recovery key opens the vault without the KDF"). An implementation that cannot read the machine's memory skips this check.
+3. Compute KEK with the file's parameters and open `wrapped_vk` with `config_aad`. On failure report "wrong passphrase or altered vault.json" (class `wrong_passphrase`).
+4. Nothing is written: an unlock never changes vault.json.
 
 `init`:
-1. Generate VK, salt and nonce, and build vault.json in memory.
+1. Generate VK, salt and nonce, and build vault.json in memory at the writer's cost (t = 3, m_kib = 1048576).
 2. Show the recovery key and check that writing it out succeeded. Interactively, the user must retype it, and it must decode to the same VK. Non-interactively (`--passphrase-stdin`) there is no retype, but a failed write of the key is still an error.
-3. Only then create the vault directories and write vault.json (section 8), read it back and run passphrase unlock on it. If any step fails, or `init` is interrupted by a handled signal (section 8) before vault.json is in place, it removes vault.json's temp file and the directories it created itself, and nothing that existed before. SIGKILL or a power loss can leave a half-created tree (empty `objects/` and `inbox/`, possibly a temp file): delete the directory by hand and run `init` again. `init` refuses a non-empty directory and never deletes anything itself; when the directory holds only empty `objects/` and `inbox/` directories and `.ndes-*.part` files, the error says it looks like an interrupted `init`.
+3. Only then create `objects/` and `state/`, write one device record for this machine (section 4.8; label from `--device-label`, default `mac`), write vault.json (section 8), read it back and run passphrase unlock on it. The device record is what lets a vault key be verified before the first object exists. If any step fails, or `init` is interrupted by a handled signal (section 8) before vault.json is in place, it removes what it created (the record, the temp file, the directories), and nothing that existed before. SIGKILL or a power loss can leave a half-created tree: delete the directory by hand and run `init` again. `init` refuses a non-empty directory and never deletes anything itself; when the directory holds only empty `objects/`, a `state/` with at most one record, and `.ndes-*.part` files, the error says it looks like an interrupted `init`.
 
-Recovery-key unlock (no `wrapped_vk` involved):
-1. Parse and check vault.json (section 4.2).
-2. Decode the recovery key to VK (section 3).
-3. Derive `inbox_pub` from VK. If it equals the one in vault.json, unlock succeeds.
-4. Otherwise unlock fails. If the vault has at least one object, try to unwrap one object's `wrapped_fk` with K_wrap from this VK. If that works, report "vault.json has been altered". If it fails, or there are no objects, report "wrong recovery key or altered vault.json". Never guess beyond that.
+Vault-key unlock (the recovery key, or a client's session key, section 4.6; no `wrapped_vk` involved):
+1. Parse and check vault.json (section 4.2). A malformed or unsupported file fails here.
+2. Decode the key to VK (section 3) and derive the subkeys.
+3. The key must be confirmed by the vault's own files: unlock succeeds if at least one state record authenticates with K_state, or, if none does, one readable object's `wrapped_fk` unwraps with K_wrap. Otherwise it fails as "wrong recovery key" (class `wrong_recovery_key`). Records are tried first; the first that authenticates ends the check.
 
 Failing is the default. Rebuilding vault.json from the recovery key is a separate, explicit operation (section 4.5).
 
 ### 4.4 Changing the passphrase
 
-The new passphrase follows the policy in section 3. The current passphrase is used to unlock the vault (a client holding a session key, section 4.6, may unlock with that instead after checking the current passphrase itself).
+The new passphrase follows the policy in section 3. The current passphrase, or a session key (section 4.6), unlocks the vault first.
 
-Every passphrase change generates a fresh random 16-byte salt and a fresh random wrap nonce. The new file keeps the old file's version, `t` and `m_kib`, and a version 3 file its binding (it needs the device secret; `--unbind` writes version 2 instead, section 4.7) (a version 1 vault stays version 1, so older tools still open it; raising the cost is section 4.6's separate, confirmed step). `config_aad` is recomputed (it includes the new salt). VK and all objects are unchanged.
+Every passphrase change generates a fresh random 16-byte salt and a fresh random wrap nonce, and keeps the file's `t` and `m_kib`. A bound file keeps its binding when the device secret is supplied (`--device-secret-stdin`), whether the vault was unlocked with the passphrase or with a session key (R3-02). Only `passwd --unbind` writes an unbound file, and only when the secret is not supplied; with the secret, `--unbind` is refused (use `ndes unbind`, which keeps the passphrase). Without the secret and without `--unbind`, `passwd` on a bound file refuses (`device_bound`) before it reads the new passphrase. `config_aad` is recomputed. VK, the state records and all objects are unchanged.
 
-Replacing vault.json (here, in section 4.5 and in section 4.6): write the new file to a temp file (section 8), read it back and unlock it with the new passphrase, then rename it over vault.json. No backup copy is kept: old wrapped keys would linger on the host. On storage whose rename is not atomic, a crash can leave vault.json missing; the recovery key and section 4.5 are the fallback. The CLI holds an advisory lock (`flock`) on the vault directory handle while it replaces vault.json, and just before the rename it reads vault.json again and gives up if it is no longer the file it unlocked, so a `passwd` and an upgrade on the same machine never undo each other (`passwd` then fails and changes nothing). Across machines that share the vault through a sync service there is no lock; see section 4.6.
+Replacing vault.json (here, in sections 4.5 and 4.7): build the new bytes in memory and check that they open with the new KEK to the same VK; take an advisory lock (`flock`) on the vault directory handle; write a temp file in the vault directory (section 8), fsync it, read it back through the directory handle and compare it byte for byte; just before the rename, read vault.json again and give up (class `config_changed`) if it is not the file that was unlocked; rename; fsync the directory. No backup copy is kept: old wrapped keys would linger on the host. On storage whose rename is not atomic, a crash can leave vault.json missing; the recovery key and section 4.5 are the fallback. Across machines that share the vault through a sync service there is no lock; the re-read narrows the window. Stale `.ndes-*.part` temp files in the vault root that are older than 10 minutes and that nobody holds open are removed by the next writer.
 
-Changing the passphrase does not rotate VK. It does not help if the old passphrase and an old copy of vault.json are both compromised. VK rotation is out of scope for v1.
+Changing the passphrase does not rotate VK. It does not help if the old passphrase and an old copy of vault.json are both compromised.
 
 ### 4.5 Rebuilding vault.json from the recovery key
 
 Objects need only VK, so the recovery key must work even when vault.json is missing, damaged or altered (the CLI's `recover`).
 
 1. Decode the recovery key, including its checksum (section 3).
-2. Check the key against the vault. An object is *readable* if it passes the path check (section 4.1), the `meta_len` bounds and the structural check (section 5.3); only its `wrapped_fk` unwrap with K_wrap can then fail. An inbox file *authenticates* if, with the inbox private key and K_auth derived from the recovered VK, its `meta_blob` and first chunk authenticate. A correct key must never be refusable by files the host can plant, so no failed check counts against the key on its own. The cases, in order:
-   1. At least one readable object unwraps: verified. If other readable objects do not unwrap, say how many ("N of M objects do not unwrap with this key; run verify after recovery").
-   2. No object unwraps, but an inbox file authenticates: verified.
-   3. No object unwraps and no inbox file authenticates (wrong key, damaged objects, planted decoys, bit rot, planted inbox files; including when `objects/` contains files but none is readable, in which case M = 0): report "cannot be verified: 0 of M readable objects unwrap with this key; the key may be wrong or the objects damaged" and refuse, unless the user explicitly overrides (`--unverified-key`). With the override, vault.json is written and labelled "NOT verified", and the user is told: run `ndes ls`; if every file fails with an authentication error, the key was probably wrong, so run recovery again with the right key and `--force`; if only some files fail, those objects may be damaged, so run `ndes verify`.
-   4. Nothing to check against (there are no object files and no inbox files at all): only the checksum vouches for the key; warn the user.
+2. Check the key against the vault. A state record *authenticates* if it opens with K_state (section 4.8). An object is *readable* if it passes the path check (section 4.1), the `meta_len` bounds and the structural check (section 5.3); only its `wrapped_fk` unwrap can then fail. A correct key must never be refusable by files the host can plant, so no failed check counts against the key on its own. The cases, in order:
+   1. At least one state record authenticates, or at least one readable object unwraps: verified. If readable objects do not unwrap, say how many ("N of M objects do not unwrap with this key; run verify after recovery").
+   2. Nothing authenticates or unwraps, but there are record or object files: report "cannot be verified: no state record authenticates and 0 of M readable objects unwrap with this key; the key may be wrong or the vault damaged" and refuse, unless the user explicitly overrides (`--unverified-key`). With the override, vault.json is written and labelled "NOT verified", and the user is told: run `ndes ls`; if every file fails with an authentication error, the key was probably wrong, so run recovery again with the right key and `--force`; if only some files fail, run `ndes verify`.
+   3. Nothing to check against (no record and no object files at all): only the checksum vouches for the key; warn the user.
 
-   In cases 3 (with the override) and 4, an interactive user must retype the recovery key, which must decode to the same VK, before anything is written.
-3. Take a new passphrase and write a new vault.json (version 2 at the writer's current cost, like a new vault: there may be no old file to take the cost from): fresh random salt, fresh random wrap nonce, `inbox_pub` derived from VK, replaced as in section 4.4.
+   In cases 2 (with the override) and 3, an interactive user must retype the recovery key, which must decode to the same VK, before anything is written. A record is read whole (114 bytes) and an object only up to its header, so planted files cost little memory.
+3. Take a new passphrase and write a new, unbound vault.json at the writer's cost (there may be no old file to take the cost from): fresh salt and wrap nonce, replaced as in section 4.4.
+4. If no state record authenticated, write a device record for this machine (label from `--device-label`, default `mac`), so later vault-key unlocks can be verified.
 
-### 4.6 Raising the KDF cost, and unlocking once per session
+### 4.6 Unlocking once per session, and the config pin
 
-Upgrade (owner decision D-K2: never silent). Raising the cost is a separate step that the user asks for: `ndes upgrade-kdf`, or "Upgrade" in the Mac app's "Upgrade vault protection" sheet. No unlock, `passwd` or other command raises it on its own, because a raised file cannot be opened by older tools (send n*des 0.1.5 and earlier, older `ndes` builds), and every Mac that opens the vault must be updated first. The writer takes the vault lock, reads vault.json, unlocks it with the passphrase (section 4.3, steps 1 to 3) and compares it with its current cost (`ndes`: `t` = 3, `m_kib` = 1048576). If the file is version 1, or its `t` or `m_kib` is lower, the writer re-wraps VK under the same passphrase as a version 2 file (a version 3 file stays version 3, bound to the same device secret, which the upgrade then needs, section 4.7) with each of `t` and `m_kib` raised to at least the current cost (never lowered), a fresh random salt and a fresh random wrap nonce, checks in memory that the new bytes open with the new KEK to the same VK and `inbox_pub`, and only then replaces vault.json as in section 4.4: temp file in the vault directory, fsync, read back through the directory handle and compare byte for byte with the checked bytes, re-read vault.json and check it is still the file that was unlocked, one rename, fsync of the directory. VK, `inbox_pub`, K_auth, the recovery key and every object stay as they are. Otherwise nothing is written; running it again is harmless.
+A client that runs a separate process per job (the Mac app runs `ndes` for every listing, export, add and pull) must not pay the KDF per job. It unlocks once with the passphrase (`ndes recovery-key --json --passphrase-stdin`) and gets VK back in recovery-key form, with `config_sha256`, the SHA-256 (lowercase hex) of the exact vault.json bytes it unlocked. It keeps both in memory only, never on disk, in arguments or in the environment, overwrites them when it locks, and passes the key to every later job on stdin with `--vault-key-stdin` (the vault-key unlock of section 4.3, no KDF).
 
-- Telling the user. An interactive passphrase unlock in `ndes` of a file below the current cost prints one line on stderr that points at `ndes upgrade-kdf`. `ndes recovery-key --json` (the Mac app's unlock) reports `"kdf_upgrade_available": true` or `false`. The Mac app then offers the upgrade in a sheet ("Upgrade", "Not now", "Don't ask again for this vault", stored per vault path); Settings > Security shows the level and opens the same sheet.
-- Failures: the command fails and vault.json is unchanged. A read-only vault (the temp file cannot be created) fails before any KDF runs, as `read-only`. A vault.json that changed between the read and the rename (another machine, through a sync service) fails as `changed`; run it again. Concurrent `upgrade-kdf` or `passwd` runs on one machine take turns on the lock; a later `upgrade-kdf` finds the file already raised.
-- Interruption, including the Mac app locking (which stops the helper) during the upgrade: Argon2id runs before the temp file exists, so a kill during it (including an out-of-memory kill) leaves nothing. A handled signal later removes the temp file; SIGKILL or a power loss during the short write can leave one `.ndes-*.part` file, which readers skip and `verify` reports, and which the next `upgrade-kdf` or `passwd` removes once it is older than 10 minutes and nobody holds it open. vault.json is at every moment either the old file or the new one, and both open with the same passphrase to the same VK, so no interruption makes the vault unreadable (on storage with an atomic rename; otherwise section 4.4's caveat applies).
-- Sync folders (iCloud Drive, Dropbox, Google Drive): the upgrade leaves nothing behind but the new vault.json; the temp file is in the vault root and is renamed, not copied. Two machines that upgrade the same vault at about the same time each write a valid file (same VK, same passphrase); whichever the sync service keeps works. A "conflicted copy" of vault.json that a sync service may add is harmless and can be deleted.
-- Cost: the upgrade runs Argon2id twice (unlock at the old cost, wrap at the new one): about 3 s at 1 GiB on an M1 Pro. Afterwards every passphrase unlock costs about 2.5 to 3.5 s and needs about 1 GiB of free memory, on every machine that opens the vault with the passphrase. A machine without that much memory cannot open a 1 GiB vault with the passphrase (the recovery key still works, with no KDF); do not upgrade a vault that such a machine must open.
+**Config pin (R3-01).** A job that writes vault.json while unlocked with `--vault-key-stdin` (`passwd`, `bind`, `unbind`) has checked no passphrase against the file it replaces, so it must be told which file that is: it requires `--expect-config-sha256=<64 lowercase hex>`, the SHA-256 of the exact vault.json bytes the client unlocked with its passphrase, or wrote itself last (every writer reports the new file's `config_sha256` in its JSON output). The job compares it with the vault.json it reads, before asking for anything else, and again under the lock just before the rename (section 4.4). On a mismatch it refuses with the stable error code `config_changed` and writes nothing. Without the flag it refuses as a usage error. Passphrase-unlocked writers do not need it (the passphrase unlock checks the file), but accept it.
 
-Unlocking once per session. A client that runs a separate process per job (the Mac app runs `ndes` for every listing, export, add and pull) must not pay the KDF per job. It unlocks once with the passphrase (`ndes recovery-key --json --passphrase-stdin`, which also reports `kdf_upgrade_available`) and gets VK back in recovery-key form. It keeps that string in memory only, never on disk, in arguments or in the environment, overwrites it when it locks, and passes it to every later job on stdin with `--vault-key-stdin`. That is the recovery-key unlock of section 4.3 (the derived `inbox_pub` must match vault.json, no KDF). Trade-offs:
-- While unlocked, the client holds VK, and still the passphrase for its own checks (confirming the current passphrase, Touch ID). Anyone who can read the client's memory already got VK from the passphrase and the public vault.json, so this exposes nothing new. A leaked VK cannot be fixed with `passwd` (no VK rotation, section 4.4), but neither can a leaked passphrase once the host has a copy of the old vault.json.
-- A passphrase change made on another device does not end a running session (VK has not changed). If vault.json is replaced by one for another VK, every later job fails until the next unlock.
+Trade-offs:
+- While unlocked, the client holds VK. Anyone who can read the client's memory already got VK from the passphrase and the public vault.json, so this exposes nothing new. A leaked VK cannot be fixed with `passwd` (no VK rotation).
+- A passphrase change made on another device does not end a running session (VK has not changed), but it changes vault.json, so the session's pinned writers then refuse with `config_changed` until the next passphrase unlock.
 - Per job: no Argon2id, no 1 GiB allocation, no 2.5 s wait.
 
-### 4.7 Binding vault.json to a device (version 3)
+**Stdin order.** Every secret a job reads from stdin comes one per line, in this order: the device secret (`--device-secret-stdin`, base64), then the passphrase (`--passphrase-stdin`) or the vault key (`--vault-key-stdin`), then the command's own lines in the order its usage lists them: `passwd` the new passphrase, `bind` the recovery key, `recover` the recovery key then the new passphrase, `pull --token-stdin` the pull token. Lines end in LF (a trailing CR is removed).
 
-Optional, off by default (owner decision D-B1). A user can mix a secret that never leaves one Mac into the key that wraps VK, so that a copy of the vault folder (a sync service, a backup, a stolen disk) cannot be attacked with passphrase guesses at all: the passphrase alone no longer opens `wrapped_vk`. The recovery key (VK itself) is not affected and still opens the vault anywhere.
+### 4.7 Binding vault.json to a device
 
-- **Device secret**: 32 random bytes from the OS CSPRNG, generated by the client that binds. It is stored only on that device (the Mac app: section 9, Keychain) and never written to the vault, to arguments or to the environment.
-- **kid** = the first 16 bytes of `HKDF-SHA256(ikm = device secret, salt = empty, info = "ndes/v1/bind-kid")`. It names the secret without revealing it (the secret has 256 bits; kid is a one-way function of it).
-- **KEK of a bound vault** = `HKDF-SHA256(ikm = Argon2id(passphrase, salt, t, m_kib, p=1), salt = device secret, info = "ndes/v1/kek-device-bound", L=32)`. Argon2id runs exactly as in section 3; its 32-byte output is the HKDF input. This and the inbox FK (section 6.2) are the only HKDF calls with a non-empty salt.
-- **vault.json version 3** is version 2 plus a `bind` object between `kdf` and `wrapped_vk`, written on one line exactly as shown:
+Optional, off by default (owner decision D-B1). A user can mix a secret that never leaves one Mac into the key that wraps VK, so that a copy of the vault folder cannot be attacked with passphrase guesses at all. The recovery key (VK itself) is not affected and still opens the vault anywhere.
 
-  ```json
-  {
-    "v": 3,
-    "kdf": { "alg": "argon2id", "salt": "<b64, 16 bytes>", "t": 3, "m_kib": 1048576, "p": 1 },
-    "bind": { "kid": "<b64, 16 bytes>" },
-    "wrapped_vk": "<b64: nonce(12) | ct(32) | tag(16)>",
-    "inbox_pub": "<b64, 32 bytes>"
-  }
-  ```
+- **Device secret**: 32 random bytes from the OS CSPRNG, generated by the client that binds, stored only on that device (section 9) and never written to the vault, to arguments or to the environment.
+- **kid** = the first 16 bytes of `HKDF(ikm = device secret, salt = empty, info = "ndes/v4/bind-kid")`.
+- **KEK of a bound vault** = `HKDF(ikm = Argon2id(passphrase, salt, t, m_kib, p=1), salt = device secret, info = "ndes/v4/kek-device-bound")`.
+- A bound vault.json has the `bind` line of section 4.2, and `config_aad` has bound = 0x01 followed by the kid. Stripping `bind` changes `config_aad` and the KEK (no device secret), so unwrap fails (`wrong_passphrase`); adding a `bind` to an unbound file fails the same way; a tampered kid either fails the kid check (`device_bound`) or the unwrap.
+- **Unlocking with the passphrase** (section 4.3, step 1): a bound file needs the device secret. If there is none, or the kid derived from it is not `bind.kid` (constant-time compare), unlock fails with "this vault is bound to another Mac; unlock with the recovery key" (class `device_bound`) before the KDF. A reader given a device secret for an unbound vault ignores it.
+- **The recovery key and the session key** need no device secret.
+- **Binding** (`ndes bind --device-secret-stdin`; stdin: device secret, passphrase or vault key, recovery key). The writer requires the recovery key to be this vault's VK (constant-time compare; "that recovery key does not belong to this vault" otherwise), then re-wraps VK under the same passphrase and the device secret, keeping `t` and `m_kib`, with a fresh salt and wrap nonce, replaced as in section 4.4. Under `--vault-key-stdin` it needs the passphrase too (on the line after the key; it is the passphrase the new file opens with) and the config pin (section 4.6). A file already bound to the same kid is left as it is; one bound to another kid is refused.
+- **Unbinding** (`ndes unbind --device-secret-stdin`; device secret, passphrase or vault key and then passphrase) re-wraps VK unbound under the same passphrase at the same cost, replaced the same way, with the config pin under `--vault-key-stdin`.
+- **Other writers keep the binding** (section 4.4). `recover` always writes an unbound file.
+- **Order in the client (Mac app).** Binding: the user types the passphrase and the recovery key; the app checks both, creates the secret, stores it, reads it back, and only then runs `bind`. If vault.json does not end up bound to that kid, the app deletes the stored secret; if it does (even after an error reported late), the secret is kept. Unbinding: `unbind`, then the stored secret is deleted only after vault.json is read back unbound. After a recovery-key unlock on a Mac without the secret, the app offers a new passphrase (`passwd --unbind --vault-key-stdin --expect-config-sha256=…`) and, optionally, to bind again on this Mac.
+- **What it costs.** The vault opens with the passphrase only on the device that holds the secret. Elsewhere, or after the secret is lost, only the recovery key opens it: this is why binding demands the recovery key first.
 
-  The KDF bounds are version 2's. `bind` is required in version 3 and not allowed in versions 1 and 2; `bind` must have exactly the key `kid`, which decodes to exactly 16 bytes; anything else is `malformed`. `config_aad` uses the label `ndes-config-v3` and appends the 16 raw kid bytes after `inbox_pub` (99 bytes).
-- **Downgrade and relabelling.** Removing `bind` and writing `"v": 2` changes the label, drops kid from the AAD and changes the KEK (no device secret), so unwrap fails ("wrong passphrase or altered vault.json"); there is no way to turn a bound file into one the passphrase alone opens without VK. Keeping `"v": 3` without `bind`, or `bind` in a version 2 file, is malformed. A version 2 file relabelled `"v": 3` with a `bind` added fails unwrap (label, AAD and KEK differ). A tampered kid changes the AAD. Older readers (version 2 only) reject `"v": 3` as unsupported, before the KDF.
-- **Unlocking with the passphrase** (section 4.3, between steps 1 and 2): if the file is version 3, the reader needs the device secret. If it has none, or the kid derived from the one it has is not `bind.kid` (constant-time compare), it fails with "this vault is bound to another Mac; unlock with the recovery key" (error class `device_bound`) before the KDF runs. Otherwise it derives the KEK above and continues with step 2. A reader given a device secret for an unbound vault ignores it.
-- **The recovery key and the session key** (section 4.3 recovery-key unlock, `--vault-key-stdin` in section 4.6) need no device secret: they are VK, and the `inbox_pub` check does not involve the KEK.
-- **Binding** (`ndes bind --device-secret-stdin`: stdin carries the device secret, the passphrase and the recovery key, one per line). The writer takes the vault lock, reads vault.json, unlocks it with the passphrase, decodes the recovery key and requires it to be this vault's VK (constant-time compare; "that recovery key does not belong to this vault" otherwise): nobody binds a vault without holding the one key that opens it elsewhere. It then re-wraps VK as version 3 under the same passphrase and the device secret, keeping `t` and `m_kib` (a version 1 file keeps 3 and 65536 as version 3), with a fresh salt and wrap nonce, and replaces vault.json exactly as section 4.6's upgrade does (Argon2id before the temp file exists, verified in memory, temp file read back and compared, re-read before the one rename). A file already bound to the same kid is left as it is; one bound to another kid is refused.
-- **Unbinding** (`ndes unbind --device-secret-stdin`: device secret, passphrase) re-wraps VK as version 2 under the same passphrase at the same cost, replaced the same way.
-- **Other writers keep the binding.** `passwd` and `upgrade-kdf` on a version 3 file need the device secret and write version 3 with the same kid. Without it, `passwd` refuses; `passwd --unbind` (normally with `--vault-key-stdin`, the recovery key) writes version 2 at the same cost. This is how a vault bound to a lost or reinstalled Mac gets a passphrase that works on its own again. `recover` (section 4.5) always writes version 2.
-- **Order in the client (Mac app).** Binding: the user types the passphrase and the recovery key; the app checks both, creates the secret, stores it, reads it back, and only then runs `bind`. If vault.json does not end up bound to that kid (failure, lock, crash before the rename), the app deletes the stored secret; if it does (even after an error reported late), the secret is kept. Unbinding: `unbind`, then the stored secret is deleted only after vault.json is read back as version 2. After a recovery-key unlock the app offers a new passphrase (`passwd --unbind --vault-key-stdin`) and, optionally, to bind again on this Mac.
-- **What it costs.** The vault opens with the passphrase only on the device that holds the secret. On another Mac, after reinstalling macOS, after the Keychain is reset or the item deleted, or (with the login-keychain fallback of section 9) after the login keychain is replaced, only the recovery key opens it. A user without the recovery key loses the vault when the secret is lost: this is why binding demands the recovery key first. Sync of vault.json across machines: two Macs cannot both hold the secret, so a bound vault is a one-Mac vault for passphrase unlocks; other Macs use the recovery key (and should then not re-wrap vault.json, or they unbind it for everyone).
+### 4.8 State records
+
+The vault's mutable state is a set of small encrypted files, `state/<record_id>.rec`. Each is written once, never changed, and never conflicts with another, so dumb file sync needs no merge: the state is the union of every record that authenticates.
+
+Record file, exactly 114 bytes:
+
+```
+offset size  field
+0      4     magic "NDES"
+4      1     version 0x03
+5      1     kind 0x03
+6      16    record_id (random; equals the name)
+22     12    nonce (random)
+34     80    ChaCha20-Poly1305(K_state, nonce, plaintext, AAD = bytes 0..22) : ct 64 | tag 16
+```
+
+The AAD is the 22-byte header prefix (magic, version, kind, record_id), so a record cannot be moved to another name or reinterpreted as another kind.
+
+Plaintext, exactly 64 bytes; every byte the type does not use must be zero:
+
+```
+type 0x01 device:     [0] 0x01 | [1:17] device_id | [17:25] created (i64 BE, Unix ns) | [25] label_len (1..32) | [26:26+label_len] label
+type 0x02 revoke:     [0] 0x02 | [1:17] device_id
+type 0x03 tombstone:  [0] 0x03 | [1:17] object_id
+```
+
+- A label matches `[A-Za-z0-9][A-Za-z0-9._-]{0,31}` (ASCII). Any other type, label, or non-zero unused byte is malformed.
+- Reading: a record whose name, size, prefix or tag is wrong is skipped and reported (it is not part of the state); `verify` lists it. Junk and `*.part` follow section 8.
+- **Devices.** The state's devices are the device records. If two device records name one device_id, the one with the lower record_id (bytewise) wins, so every reader agrees. A device is revoked if any revoke record names it; revocation is permanent.
+- **Tombstones.** A tombstone says an object id was deleted (section 5.4). Readers skip a tombstoned object that is still present (a host or sync service that resurrected it) and warn; `get` refuses it; ingest refuses an inbox file whose ingest id is tombstoned (section 6.3).
+- **Rollback is a non-goal.** A host that deletes record files can un-revoke a device or un-delete an object, as it can restore any old file (section 7).
+- Commands: `ndes device add --label L` (writes a device record and prints the pairing payload, section 6.4), `ndes device list`, `ndes device revoke <device_id|label>` (writes a revoke record), `ndes rm <object id>` (section 5.4).
 
 ## 5. Object file (kind 0x01)
 
@@ -213,7 +240,7 @@ All integers big-endian.
 ```
 offset  size       field
 0       4          magic    "NDES"
-4       1          version  0x02
+4       1          version  0x03
 5       1          kind     0x01
 6       16         file_id
 22      12         wrap_nonce
@@ -223,16 +250,12 @@ offset  size       field
 86+meta_len  ...   chunks
 ```
 
-- A reader rejects a wrong magic or kind as malformed and any version other than 0x02 as unsupported. (Version 0x01 files, written before content padding, are unsupported by design.)
+- A reader checks magic, version and kind in that order: a wrong magic or kind is malformed, any version other than 0x03 is unsupported. (Versions 0x01 and 0x02 are unsupported by design; there is no reader for them.)
 - `meta_len` must satisfy `540 <= meta_len <= 65564` and `(meta_len - 28) mod 512 == 0` (the padded metadata is 512 to 65536 bytes, plus 28 bytes of nonce and tag). Check this before allocating.
 
-Two AADs, deliberately different:
-- `wrap_aad` = bytes[0..22] (magic, version, kind, file_id).
-- `meta_aad` = magic | version | file_id (21 bytes, kind is NOT included). This lets an inbox file's `meta_blob` be copied unchanged into an object file during ingest.
-
-Encryption:
-- wrapped_fk = ChaCha20-Poly1305(K_wrap, wrap_nonce random, wrap_aad) of FK.
-- meta_blob = ChaCha20-Poly1305(K_meta, random 12-byte nonce, meta_aad) of the padded metadata (section 5.2). Use a fresh random nonce every time the metadata is rewritten.
+One AAD for the header, the 22-byte prefix `magic | version | kind | file_id` (bytes 0..22):
+- wrapped_fk = ChaCha20-Poly1305(K_wrap, wrap_nonce random, FK, AAD = prefix).
+- meta_blob = `nonce | ChaCha20-Poly1305(K_meta, nonce random, padded metadata, AAD = prefix)`. Use a fresh random nonce every time the metadata is rewritten. The kind is in the AAD, so a `meta_blob` cannot be moved between an inbox file and an object (ingest re-encrypts instead, section 6.3).
 
 ### 5.2 Metadata
 
@@ -244,7 +267,7 @@ Fields:
 | `dir` | string | `""` for the root, otherwise components joined by `/` with no leading or trailing `/`. Each component follows the `name` rules. |
 | `mtime` | int64 | Unix time in nanoseconds. Any int64, including negative (pre-1970 dates). |
 | `mime` | string | `""` if unknown. |
-| `rev` | int64 | At least 1. 1 when a file is created (also by the inbox server), incremented on every rewrite. Helps spot conflicts. |
+| `rev` | int64 | At least 1. 1 when a file is created (also by a sender and by ingest), incremented on every rewrite. Helps spot conflicts. |
 | `size` | int64 | The plaintext length in bytes, 0 to 2^60. Content is stored padded (section 5.3); this is where its real length is kept. A rewrite of the metadata alone keeps it. |
 
 Writers check that the input strings are valid UTF-8, normalize `name` and `dir` to NFC, then check the rules above.
@@ -275,19 +298,19 @@ The plaintext is padded before it is chunked, so the host sees a padded length, 
 - **Stored plaintext** = the `size` bytes of content followed by `padded(size) - size` zero bytes. Padding is never random, so the same input gives the same bytes.
 - Plaintext chunk size is 65536 bytes. The stored plaintext is cut into chunks and each is stored as `ct | tag(16)`, so a stored chunk is at most 65552 bytes.
 - All chunks are full size except the last, which is 1..65536 bytes. The stored plaintext is at least 4096 bytes, so there is no empty chunk. A length that is an exact multiple of 65536 ends in a full final chunk, with no extra empty chunk.
-- **Structural check**, run before any decryption (including unwrapping FK). `ct_total` = file length minus header length (86 + `meta_len` for objects, 58 + `meta_len` for inbox files). Reject the file if any of these hold:
+- **Structural check**, run before any decryption (including unwrapping FK). `ct_total` = file length minus header length (86 + `meta_len` for objects, 74 + `meta_len` for inbox files). Reject the file if any of these hold:
   - `ct_total < 16`
   - `ct_total mod 65552` is in [1, 15]
   - `ct_total mod 65552 == 16`
 
   After that check, the number of chunks is `n = ceil(ct_total / 65552)` and the stored plaintext length is `P = ct_total - 16 * n`. Also reject the file if `P < 4096`, `P > 2^61`, or `padme(P) != P`: a stored length that is not a padded size means the writer did not pad. Every chunk but the last is 65552 bytes by construction.
-- **Size check**, after the metadata is decrypted and parsed (section 5.2): `padded(size) = P` must hold, or the file is malformed (class `malformed`). This ties the real length in the metadata to the stored length. Because the metadata is copied unchanged from an inbox file into its object, the check holds for both kinds.
+- **Size check**, after the metadata is decrypted and parsed (section 5.2): `padded(size) = P` must hold, or the file is malformed (class `malformed`). This ties the real length in the metadata to the stored length. The check holds for both kinds.
 - **Zero padding.** Readers output only the first `size` bytes of the stored plaintext. Every later stored plaintext byte must be zero, otherwise the file is malformed. It is authenticated like all content, so this only enforces the canonical form. Ingest (section 6.3) applies the same check, as it authenticates each chunk.
 - **Nonce (12 bytes)** = `u64 chunk_index (BE) | 0x00 0x00 0x00 | final_flag`, with final_flag 0x01 only on the last chunk. Safe because K_content is unique per file.
 - **AAD** = file_id (16 bytes).
 - Reader decides which chunk is last by the file length. A truncated file fails the structural or size check, or authentication: a new "last" chunk was encrypted with the final flag clear. Reordering fails via the index in the nonce.
 - When a file's content changes, generate a new FK. Never reuse an FK for different content.
-- A writer must know `size` before it writes the metadata, which comes before the content in the file. It checks that the content has exactly `size` bytes and fails, writing nothing usable, if it has more or fewer. `add` already re-checks its source (section 5.4); the same applies to an inbox server, which therefore needs the length up front (section 6.2).
+- A writer must know `size` before it writes the metadata, which comes before the content in the file. It checks that the content has exactly `size` bytes and fails, writing nothing usable, if it has more or fewer. `add` already re-checks its source (section 5.4); the same applies to a sender sealing an inbox file (section 6.2).
 - Streaming encryption needs a one-chunk lookahead, because the writer must know whether a chunk is the last one before encrypting it. Never buffer a whole file in memory.
 - Streaming decryption hands out plaintext before later chunks are checked. The output is valid only if the whole file authenticates; write it to a temp file and discard it on failure (section 5.4).
 
@@ -300,99 +323,126 @@ Extracting (`get`):
 - Without an explicit output path, the output goes to the current directory under the stored `name`, but only if the name contains no control character (U+0000 to U+001F, U+007F, U+0080 to U+009F), no backslash, no bidi control (U+202A to U+202E, U+2066 to U+2069), does not start with `.`, has no leading or trailing space, is at most 200 bytes, and is not `vault.json`. Otherwise refuse and ask for an explicit output path. An explicit output path works for any name. This is extraction policy only; section 5.2's rules for writers are unchanged.
 - Plaintext is written to a temp file (section 8) and renamed into place only after the whole object authenticates. An existing output is replaced only on request.
 - Streaming to stdout emits plaintext before authentication finishes, so a truncated or damaged object can produce a valid-looking prefix. It is refused unless explicitly requested (`--unverified-stream`), and the exit status is then the only signal of failure.
+- A tombstoned object (section 4.8) is refused.
 
-## 6. Inbox file (kind 0x02), sealed to the vault
+Adding also opens its source with no-follow: a source path whose last component is a symlink is refused ("is a symlink; add the file it points to instead"), so a link planted in place of a file cannot pull in another file (L15c).
+
+Deleting (`rm <object id>`, M3): the object must exist. The tombstone record (section 4.8) is written first, then the object file is removed, so an interruption leaves a tombstoned object that readers skip and a second `rm` finishes. The command warns that a sync service's trash, a provider's version history and backups still hold copies of the encrypted object (and the tombstone does not reach them); `--json` reports `tombstone_written` and `object_removed`. A tombstone is permanent: the same object id never comes back, by sync or by a replayed inbox file.
+
+## 6. Inbox file (kind 0x02), sealed to the vault by a paired device
+
+Senders are the vault owner's own devices (a phone, the Mac itself), each paired with the vault (section 6.4). A sender holds `inbox_pub`, its own `device_id` and its own K_auth_d, and nothing else: it cannot read the vault, other inbox files, or anything it sealed earlier. The inbox server stores and serves sealed files and holds no key at all (section 8).
 
 ### 6.1 Format
-
-Written by the inbox server, which holds `inbox_pub` and K_auth (section 3).
 
 ```
 offset  size       field
 0       4          magic    "NDES"
-4       1          version  0x02
+4       1          version  0x03
 5       1          kind     0x02
-6       16         file_id  (server picks random)
-22      32         eph_pub
-54      4          meta_len
-58      meta_len   meta_blob   (encrypted under K_meta from FK below, meta_aad)
-...     ...        chunks      (identical format to objects)
+6       16         file_id     (random, picked by the sender)
+22      16         device_id   (the sender's)
+38      32         eph_pub
+70      4          meta_len
+74      meta_len   meta_blob   (nonce 12 | ct | tag 16; K_meta from FK below, AAD = bytes 0..22)
+74+meta_len ...    chunks      (section 5.3, AAD = file_id, K_content from FK below)
 ```
 
-Magic, version, `meta_len`, metadata and chunks follow sections 5.1 to 5.3, with header length 58 + meta_len in the structural check.
+Magic, version, kind, `meta_len`, metadata and chunks follow sections 5.1 to 5.3, with header length 74 + meta_len in the structural check. The device_id is not in an AAD; it is bound through FK.
 
-### 6.2 Server procedure per upload
+### 6.2 Sealing (on the sender)
 
-1. Generate an ephemeral X25519 keypair. `DH = X25519(eph_priv, inbox_pub)`, with `inbox_pub` from the server's own configuration. Reject an all-zero result.
-2. `FK = HKDF-SHA256(ikm = DH | K_auth, salt = eph_pub | inbox_pub, info = "ndes/v1/inbox-fk", L = 32)`, with K_auth from the server's own configuration.
-3. Derive K_content and K_meta from FK as in section 3. Build the metadata as any writer does (section 5.2, `rev` = 1, `size` = the upload's length), encrypt it, and stream-encrypt the padded content as in section 5.3, with the inbox file_id. The server needs the plaintext length before it starts, so a server-sealed upload (mode B) must declare it (HTTP `Content-Length`, no chunked uploads) and is rejected if the body differs from it. A client-sealed upload (the client does steps 1 to 4) is structurally checked by the server (section 8), which can only see that the stored length is a padded size.
-4. Discard eph_priv and FK. After the upload completes the server can no longer decrypt the file.
+1. Generate an ephemeral X25519 keypair. `DH = X25519(eph_priv, inbox_pub)`. Reject an all-zero result.
+2. `FK = HKDF(ikm = DH | K_auth_d, salt = eph_pub | inbox_pub | device_id, info = "ndes/v4/inbox-fk")`.
+3. Derive K_content and K_meta from FK (section 3). Build the metadata as any writer does (section 5.2, `rev` = 1, `size` = the content length, known before sealing), encrypt it with the 22-byte prefix as AAD, and stream-encrypt the padded content (section 5.3) with the inbox file_id.
+4. Discard eph_priv and FK. The sender can no longer decrypt the file.
+5. Upload it with `PUT /inbox/{file_id}` (section 8).
 
-### 6.3 Client ingest (holds VK)
+### 6.3 Ingest (holds VK)
 
-1. Check the inbox file's path (section 4.1) and run the structural check. Derive the inbox private key and K_auth from VK, compute DH with eph_pub (reject an all-zero result), derive FK as in section 6.2.
-2. Decrypt meta_blob and check it (section 5.2). A file made without the right K_auth fails here; report it as "not authentic".
-3. Write an object file to a temp file (section 8): same file_id, FK wrapped under K_wrap with a fresh random wrap_nonce, meta_blob copied verbatim, chunks copied byte for byte. The body is not re-encrypted. Every chunk is authenticated while streaming, before it is copied.
-4. Only after every chunk has authenticated, move the object into place in `objects/` (rename or final put).
-5. Open the object again from its final path and authenticate its metadata and every chunk. Only then delete the inbox file. If this read-back fails, remove the object just written and keep the inbox file.
+Ingest turns an inbox file into an object. It runs on a file in a local directory (`ndes ingest --inbox DIR`) or, through `pull`, on a download in a private scratch directory (section 8). It needs the vault's state (section 4.8).
 
-On any ingest failure, discard our own temp file, keep the inbox file, and report the error. Nothing in `inbox/` is ever deleted except after a fully verified successful ingest, or by the idempotency rule below.
+1. Check the name (`<32 lowercase hex>.inb`), magic, version, kind, `meta_len`, that the header file_id equals the name, and the structural check.
+2. Look up the header's device_id in the state: a revoked device fails as `revoked_device`, one with no device record as `unknown_device` ("the vault does not know the device that sealed it"), before any key agreement.
+3. `DH = X25519(inbox private key, eph_pub)` (reject an all-zero result, malformed); K_auth_d from VK and the header's device_id; FK as in section 6.2. Decrypt `meta_blob` and check it (section 5.2) and the size check (section 5.3). A file made without that device's key, or with a changed device_id or eph_pub, fails here; report it as "not authentic" (class `auth`).
+4. `object_id = HKDF(ikm = VK, salt = file_id, info = "ndes/v4/ingest-id")[:16]`. If a tombstone names `object_id`, the file is a replay of a deleted file: refuse it as `tombstoned` and write nothing (M3). It has authenticated, so the caller may delete it (the CLI does, and `pull` deletes it on the server).
+5. Re-encrypt (M2): generate a fresh random FK' and write a new object `object_id` to a temp file (section 8): FK' wrapped under K_wrap, the metadata re-encrypted under K_meta' with `dir` moved under `Inbox/<device label>/` (`Inbox/<label>` for a root file, `Inbox/<label>/<dir>` otherwise) and `rev` = 1, and each chunk decrypted with K_content, authenticated, and encrypted under K_content' with the object_id as AAD and the same index and final flag. Nothing of the inbox file's key material survives in the object, so whoever sealed the inbox file (the sender, or a holder of its K_auth_d) cannot read the object.
+6. Only after every chunk has authenticated, move the object into place in `objects/` (no-replace).
+7. Open the object again from its final path and authenticate its metadata and every chunk. Only then delete the inbox file. If this read-back fails, remove the object just written and keep the inbox file.
 
-Idempotency: if `objects/.../<file_id>.obj` already exists, the already-ingested check applies only after the inbox file itself has been authenticated (its `meta_blob` in step 2 and its chunks during the comparison below); if authenticating the inbox file fails, ingest reports that error and keeps the inbox file even when a matching object already exists. Treat the inbox file as already ingested only if (1) the existing object's unwrapped FK equals the FK derived from the inbox file (constant-time compare), (2) the existing object's `meta_blob` decrypts under that FK and passes section 5.2, AND (3) its chunk bytes are byte-identical to the inbox file's, which are authenticated during the comparison. `meta_blob` may differ from the inbox file's (renames). If so, delete the inbox file. Otherwise report a conflict and delete nothing.
+On any failure before that, discard the temp file, keep the inbox file, and report the error.
 
-A conflict is permanent. A server (one that holds K_auth) or any host that can write the inbox may seal a file whose file_id equals the id of an object that already exists. If that object is not the ingest result of this inbox file (its FK differs, its chunks differ, or it cannot be read), every ingest of the file reports a conflict: neither the object nor the inbox file is overwritten or deleted, and nothing changes on a retry. The user resolves it by hand, after deciding which of the two is genuine (for example by inspecting both with a copy of the vault, then removing the inbox file). The same holds for any file_id chosen by the sender. Both implementations behave this way.
+Already ingested: if `objects/.../<object_id>.obj` already exists, ingest first authenticates the inbox file in full (steps 1 to 4; failing that, it reports the error and keeps the inbox file). It then treats the inbox file as already ingested only if the existing object authenticates in full and holds the same content (the same `size` and the same stored plaintext); its metadata may differ (a rename). If so, the inbox file is deleted. Otherwise ingest reports a conflict (`conflict`) and deletes nothing. The object_id depends on VK, which no sender has, so a sender cannot aim an inbox file at an existing object; a conflict means the host altered or planted the object.
+
+### 6.4 Pairing a sender (`ndes device add`)
+
+`ndes device add --label L [--server https://host]` (unlocked) generates a random 16-byte device_id, writes a device record (section 4.8) with label L (which must match the label rule and must not be the label of an unrevoked device), and prints the pairing payload once. The payload carries the device's K_auth_d, a secret: redirect it to a file (the CLI makes a regular-file stdout mode 0600 before writing) and move it to the device, for example as a QR code. With `--json` it is a `payload` record with `payload`, `fp`, `device_id` and `label`, then `end`.
+
+Payload: `ndes-sender3:` followed by unpadded base64url of the UTF-8 JSON object
+
+```
+{"v":3,"url":"<https URL or empty>","inbox_pub":"<b64, 32 bytes>","device_id":"<32 lowercase hex>","k_auth":"<b64, 32 bytes>","label":"<label>","fp":"<16 lowercase hex>"}
+```
+
+with keys in that order and no whitespace. `fp` is the first 8 bytes of
+
+```
+SHA-256( u16be len(url) | url | inbox_pub (32) | device_id (16) | k_auth (32) | u16be len(label) | label )
+```
+
+A sender recomputes `fp` and refuses a payload that does not match, or that has another prefix, version or key set; it shows `fp` so the user can compare it with what the Mac showed. `url` is empty or `https://host[:port]`, normalized to a lowercase DNS host name (no IP address, user info, path, query or fragment). Payloads `ndes-sender:` and `ndes-sender2:` are not accepted.
+
+`ndes device list` prints every device (label, device_id, created, revoked). `ndes device revoke <device_id|label>` writes a revoke record: from then on ingest refuses every inbox file that device sealed, including ones already uploaded. Pair the device again (a new device_id) to let it send again.
 
 ## 7. Threat model
 
-Protects against: a cloud provider, sync service, or compromised server reading file contents, names, or folder structure. A compromised inbox server cannot read previously uploaded files. Any modification of a file is detected.
+Protects against: a cloud provider, sync service, or inbox server reading file contents, names, or folder structure. The inbox server holds no key. Any modification of a file is detected.
 
 Inbox uploads:
-- The host, and anyone else without K_auth, cannot create inbox files that ingest accepts; ingest rejects them as not authentic.
-- A compromised inbox server holding K_auth can upload files that ingest accepts, but cannot read anything: not past or future uploads, not the vault. Leaking K_auth exposes no content.
-- K_auth cannot be rotated in v1. After a server compromise, treat any inbox the attacker can write to as untrusted: do not run ingest on it blindly; review what is there first.
-- An old valid inbox file can be replayed. While its object exists, the idempotency rule (section 6.3) absorbs it. After the object is deleted, a replay brings the file back; this is accepted in v1.
+- Only a holder of a paired device's K_auth_d can create inbox files that ingest accepts, and only as that device: the device_id is bound into FK, so changing it fails authentication. Everyone else (the host, the server, a holder of only an upload token) is refused as not authentic, unknown device or revoked device.
+- A device's key is its own (M1). A stolen or compromised phone can seal files as that phone until it is revoked (`ndes device revoke`); revocation makes ingest refuse everything it sealed, past uploads included. It never exposes VK, other devices' keys, or any content.
+- An ingested object is re-encrypted under a fresh FK (M2), so a sender, or whoever stole its K_auth_d and kept a copy of an upload, cannot read the object in the vault.
+- Replay (M3): an inbox file always maps to the same object id. While the object exists the already-ingested rule absorbs a replay; after `rm` the tombstone makes ingest refuse it. A host that deletes the tombstone record can bring the file back (rollback, below).
 
-Trust in uploads. Anyone who holds `inbox_pub` and `K_auth` can create inbox files that ingest accepts; the vault owner decides who gets them. A server without `K_auth` checks the structure of an upload only and cannot tell an authentic file from junk. An attacker with only an upload token can fill the quota or upload junk that ingest rejects as not authentic (it stays in the inbox until someone deletes it); they cannot read anything and cannot make ingest accept a file. With a pull token they can list and delete inbox files before they are pulled (deletion is accepted, as for any host that can delete).
+Trust in uploads. Pairing a device is the owner's decision (section 6.4). A server checks the structure of an upload only and cannot tell an authentic file from junk. An attacker with only an upload token can fill the quota or upload junk that ingest rejects (it stays on the server until deleted); with a pull token they can list and delete inbox files before they are pulled (deletion is accepted, as for any host that can delete).
 
-Leaks: object count, the padded plaintext length of every file (section 5.3: at least 4096 bytes, within 12.5% above the real size), and modification times and access patterns visible to the host. The padded length follows from the stored size: `ct_total` is the file length minus the header length (86 + `meta_len` for objects, both visible), and `P = ct_total - 16 * ceil(ct_total / 65552)` (section 5.3). Padme reveals only about log2(log2 size) bits of the real size: a file of 1 MiB to 1.125 MiB can look like any other in that bucket, but files of 100 bytes and 3 KB are indistinguishable, and a 10 GB file is still known to be about 10 GB. The real size is in the encrypted metadata. The padded size of the encrypted metadata (`meta_len - 28`, a multiple of 512) is also visible, so the combined length of name, folder and MIME type is known to within a 512-byte step. Names and folders are still visible by length to within 512 bytes, as above.
+Leaks: object and record counts, the padded plaintext length of every file (section 5.3: at least 4096 bytes, within 12.5% above the real size), the padded metadata length (`meta_len - 28`, a multiple of 512), the device_id of each inbox file to the inbox server (a random 16-byte name per paired device, so the server can tell devices apart and count their uploads), and modification times and access patterns visible to the host. Records are all 114 bytes; their types are hidden, but their creation times and count are visible (for instance, a new record right after an object disappears suggests a deletion). Padme reveals only about log2(log2 size) bits of the real size.
 
-Does not protect against: malware on an unlocked device, a weak passphrase, losing the passphrase without the recovery key, or a host deleting or rolling back whole files (an old valid version can be restored, there is no freshness guarantee in v1). The same holds within a file: the host can put back an older `meta_blob` of the same file (undoing a rename), and it still authenticates. A genuine object or inbox file that the host renames to a name on the OS junk list (section 8), or to a name ending in `.part`, is treated as a note (junk or incomplete write) and skipped, which is indistinguishable from deleting it; deletion is already accepted (no freshness guarantee). The reader's rule "skip `*.part`" is a suffix test, so it applies to any name that ends in `.part`, not only to this tool's own temp files.
+Does not protect against: malware on an unlocked device, a weak passphrase, losing the passphrase without the recovery key, or a host deleting or rolling back whole files (no freshness guarantee): an old valid vault.json or object, or the deletion of state records, which can un-revoke a device or un-delete an object. The same holds within a file: the host can put back an older `meta_blob` of the same object, and it still authenticates. A genuine file that the host renames to a name on the OS junk list (section 8), or to a name ending in `.part`, is skipped, which is indistinguishable from deleting it.
 
 ## 8. Storage backends and deployment
 
 The vault needs only four operations from its storage: `put(path, bytes)`, `get(path)`, `list(prefix)`, `delete(path)`. A rename is a bonus, not a requirement. Do not assume rename is atomic (Google Drive's is not). Do not assume file names are unique (Drive allows duplicates).
 
 Rules that make this safe on dumb storage:
-- One vault handle per command: every command opens the vault directory exactly once, at its start and before any passphrase prompt, with no-follow (a vault path whose last component is a symlink is refused; give the real directory), and checks the directory rules below on that handle. Every later read and write for the rest of the command (vault.json, `objects/`, `inbox/`, `objects/xx/`, temp files, renames, read-back, cleanup) goes through that handle; the vault path is never resolved again. The same holds for an inbox directory given with `--inbox`, for `get`'s output directory, and for `init`, which opens the target directory, or its nearest existing parent, before prompting and creates everything relative to that handle.
+- One vault handle per command: every command opens the vault directory exactly once, at its start and before any passphrase prompt, with no-follow (a vault path whose last component is a symlink is refused; give the real directory), and checks the directory rules below on that handle. Every later read and write for the rest of the command (vault.json, `objects/`, `state/`, `objects/xx/`, temp files, renames, read-back, cleanup) goes through that handle; the vault path is never resolved again. The same holds for an inbox directory given with `--inbox`, for `get`'s output directory, and for `init`, which opens the target directory, or its nearest existing parent, before prompting and creates everything relative to that handle.
 - Temp files: writers open the destination directory once and do everything relative to that handle: create the temp file in it, named `.ndes-<16 random lowercase hex>.part`, with create-exclusive, no-follow and mode 0600 (`openat`); verify it by reopening it through the handle; and move it into place with `renameat`, or for a writer that must not replace an existing file, a no-replace move (`linkat`, then removing the temp name). The directory that was checked is the directory that is written; no path is resolved again in between. Inside the vault, `objects/` and `objects/xx/` are opened from the vault directory's handle without following symlinks. If the final name is an existing symlink or hard link, it is replaced, never followed. Temp files are removed on any error or interruption. Readers skip `*.part`.
 - Signals: every command handles SIGINT, SIGTERM, SIGHUP and SIGQUIT the same way: remove its temp files (and, for `init`, the directories it created), restore the terminal if a passphrase prompt had changed it, and exit with 128 + the signal number (130, 143, 129, 131). SIGKILL cannot be handled; it can leave a temp file behind, which readers skip and `verify` reports as a note.
 - Every vault file that is opened must be a regular file: no symlinks, FIFOs or devices.
-- `objects/`, `inbox/` and each `objects/xx/` must be real directories. Before opening anything under the vault, tools check each of them without following symlinks; a symlinked directory is an error in `verify` and makes every other command refuse.
-- OS junk: these names are notes, not failures, in the vault root, `objects/` (including `objects/xx/`) and `inbox/`: `.DS_Store`, any name starting with `._`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `Thumbs.db`, `desktop.ini`, `.localized`. Matching is exact on the file name (plus the `._` prefix). Only regular files and directories with these names count; a junk-named symlink, FIFO or other special file still fails `verify`. A junk-named directory's contents are not scanned. Tools never open, modify or delete junk. `verify` lists it as notes and gives the number of ignored junk files in its summary line, so a sudden jump is visible; other commands ignore it.
+- `objects/`, `state/` and each `objects/xx/` must be real directories. Before opening anything under the vault, tools check each of them without following symlinks; a symlinked directory is an error in `verify` and makes every other command refuse.
+- OS junk: these names are notes, not failures, in the vault root, `objects/` (including `objects/xx/`) and `state/`, and in an `--inbox` directory: `.DS_Store`, any name starting with `._`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `Thumbs.db`, `desktop.ini`, `.localized`. Matching is exact on the file name (plus the `._` prefix). Only regular files and directories with these names count; a junk-named symlink, FIFO or other special file still fails `verify`. A junk-named directory's contents are not scanned. Tools never open, modify or delete junk. `verify` lists it as notes and gives the number of ignored junk files in its summary line, so a sudden jump is visible; other commands ignore it.
 - Readers treat any file that fails to parse or authenticate as "incomplete or corrupt": skip it, report it, retry later. Never delete it automatically.
-- An unrecognized file in `objects/` or `inbox/` (e.g. "conflicted copy") must be surfaced to the user, not ignored or deleted.
+- An unrecognized file in `objects/` or `state/` (e.g. "conflicted copy") must be surfaced to the user, not ignored or deleted.
 - If duplicates of the same file_id appear, they are the same logical file. Delete a duplicate only if it is byte-identical to the one kept.
 
-Deployment (v1, "mode B", chosen first):
-- The server keeps the inbox on its own disk and holds no storage credentials.
-- Your devices pull from it (over Tailscale or HTTPS), ingest, and write the objects into the real vault (e.g. a Google Drive folder). The CLI's `pull` downloads each inbox file into a private temporary directory outside the vault (mode 0700, on a local, non-synced path) and authenticates it there; only a file that authenticates is copied into the vault's `inbox/` and ingested. A download that fails authentication is reported as not authentic, removed from the temporary directory, and stays on the server; nothing unauthenticated is written into the vault or synced to the cloud. `DELETE /inbox/{id}` is sent only after a verified ingest (section 6.3). Files already in the vault's `inbox/` (put there by `pull` earlier, by hand or by mode A) are handled by `ingest` as section 6.3 says.
+Deployment:
+- The inbox server keeps uploads on its own disk and holds no storage credentials and no keys (no `inbox_pub`, no K_auth: it cannot seal, and refuses to start with them in its configuration). Senders seal on the device (section 6.2) and upload with `PUT /inbox/{id}`.
+- Your Mac pulls from it (`ndes pull`), ingests, and writes the objects into the real vault (e.g. a Google Drive folder). `pull` downloads each inbox file into a private scratch directory outside the vault (mode 0700, on a local, non-synced path, unlinked as soon as it is open), authenticates every byte there (section 6.3, steps 1 to 3 and every chunk), and ingests straight from it into `objects/`. Nothing is ever staged in the vault: there is no `inbox/` in the vault and no `.inb` file is synced. A download that fails is reported (not authentic, unknown device, revoked device, conflict) and stays on the server. `DELETE /inbox/{id}` is sent only after a verified ingest, after an already-ingested match, or for a replay of a tombstoned object (it authenticated, so it is the owner's own file and already deleted once).
+- The pull token: `--token-file FILE` (a 0600 file) or `--token-stdin` (one line on stdin, after the secrets that precede it, section 4.6), exactly one of them. The Mac app uses `--token-stdin` and writes no token file.
 - Minimal server API (all authenticated):
-  - `PUT /inbox`: streaming upload (server-sealed; off by default, the server needs `inbox_pub` and `K_auth` and an explicit opt-in, see below). Metadata arrives in headers (name, dir, mtime, mime). `Content-Length` is required (the size goes into the metadata before the content is read, section 5.3); without it the server answers 411, and a body of another length is refused. Returns the file_id.
-  - `PUT /inbox/{id}`: sealed upload. The body is a complete inbox file (kind 0x02, section 6.1) made by the client with `inbox_pub` and `K_auth`; the sealer picks the file_id (random, 16 bytes) and it appears in the URL as 32 lowercase hex characters. The server never sees plaintext, names or folders, needs no key material, and carries no file name in the URL or headers (any `X-Ndes-*` header is refused). `Content-Length` is required (411 otherwise). Without decrypting anything the server checks: `{id}` is 32 lowercase hex and equals the header file_id; magic, version and kind; the `meta_len` bound; the structural check of the chunk region (section 5.3, including that the stored length is a padded size); the total size against its limit; and its storage quotas. The body is streamed to a random-named temporary file in the inbox directory and moved into place without replacing an existing file; temporary files are removed on every failure and at startup. Codes: 201 stored; 200 an identical file with this id is already stored (a retry); 400 malformed; 401 no valid token; 403 the token's role does not allow it; 409 the id exists with different bytes; 411 no `Content-Length`; 413 too large; 429 too many failed attempts or too many concurrent uploads; 507 out of space or over a quota (the body says which; "server out of space" is the disk). Two concurrent uploads of one id: one stores it, the other gets 200 if its bytes are identical and 409 if not. After the inbox file has been pulled and deleted, a retry of the same upload stores it again; the client absorbs that replay with the already-ingested rule (section 6.3).
+  - `PUT /inbox/{id}`: sealed upload. The body is a complete inbox file (kind 0x02, section 6.1) made by a paired device; its file_id appears in the URL as 32 lowercase hex characters. The server never sees plaintext, names or folders, needs no key material, and carries no file name in the URL or headers (any `X-Ndes-*` header is refused). `Content-Length` is required (411 otherwise). Without decrypting anything the server checks: `{id}` is 32 lowercase hex and equals the header file_id; magic, version and kind; the `meta_len` bound; the structural check of the chunk region (section 5.3, header length 74 + `meta_len`); the total size against its limit; and its storage quotas. The body is streamed to a random-named temporary file in the inbox directory and moved into place without replacing an existing file; temporary files are removed on every failure and at startup. Codes: 201 stored; 200 an identical file with this id is already stored (a retry); 400 malformed; 401 no valid token; 403 the token's role does not allow it; 409 the id exists with different bytes; 411 no `Content-Length`; 413 too large; 429 too many failed attempts or too many concurrent uploads; 507 out of space or over a quota. After the inbox file has been pulled and deleted, a retry of the same upload stores it again; the client absorbs that replay (section 6.3).
   - `GET /inbox`: list ids.
-  - `GET /v1/inbox/wait`: long poll (ndesd; optional for other servers, a client treats 404 as "not offered" and polls `GET /inbox` instead). Answers like `GET /inbox` as soon as an upload completes after the request arrived, with `X-Ndes-Arrived: 1`, or after at most 50 s with `X-Ndes-Arrived: 0`; 503 when the inbox closes meanwhile. An upload that completed just before the request does not wake it: the client compares the listed ids with what it saw before. Same roles as `GET /inbox`; a few waiters at once at most (429 beyond that), and a waiting request does not count against the server's concurrent-request limit.
+  - `GET /v1/inbox/wait`: long poll (ndesd; optional for other servers, a client treats 404 as "not offered" and polls `GET /inbox` instead). Answers like `GET /inbox` as soon as an upload completes after the request arrived, with `X-Ndes-Arrived: 1`, or after at most 50 s with `X-Ndes-Arrived: 0`; 503 when the inbox closes meanwhile. Same roles as `GET /inbox`; a few waiters at once at most (429 beyond that).
   - `GET /inbox/{id}`: download the sealed file.
-  - `DELETE /inbox/{id}`: called by the client after a successful ingest.
-  - `GET /v1/ping`: any valid token, 204 with no body. It reveals nothing about the inbox; apps use it to test a pairing.
-- Device pairing (optional, off unless the operator turns it on). A new device asks to be connected and the owner approves, so no token is ever typed or copied:
+  - `DELETE /inbox/{id}`: called by the client after ingest (above).
+  - `GET /v1/ping`: any valid token, 204 with no body.
+- Device pairing with the server (optional, off unless the operator turns it on) hands a device a server token, not a vault key: the vault key of a device comes only from `ndes device add` (section 6.4).
   - `POST /v1/pair/request` (no token): body `{"label","role":"upload"|"both","secret_hash":"<sha256 hex of a secret only the device knows>"}`; answers 201 `{"id","code","expires_in"}` where `code` is six digits, or 403 while the pairing window is closed, 429 when too many requests wait (at most 5, 2 per client), 400 for invalid input. A request expires after 5 minutes.
   - `GET /v1/pair/status/{id}` (no token; header `X-Pair-Secret: <secret>`): `{"state":"pending"}`, then once approved `{"state":"approved","token","role","label"}` exactly one time (afterwards `done`), or `denied`/`expired`. A wrong secret or unknown id is 404.
-  - With a token of role both: `GET /v1/pair/pending` (open/closed and the waiting requests with their codes), `POST /v1/pair/{id}/approve|deny`, `POST /v1/pair/open` (`{"minutes":1-60}`) and `/v1/pair/close`, `GET /v1/devices`, `DELETE /v1/devices/{label}` (revoke).
-  - The owner compares the six digits on the device with the ones on the server's page or the Mac app before approving; that comparison is what authenticates the new device. The server keeps only the token's hash (in the tokens file) and releases the plaintext only to the holder of the secret; a token that was approved but never fetched is revoked after 5 minutes.
-- Token roles. A server holds only SHA-256 hashes of its tokens, each with a role: `upload` (may call only `PUT /inbox/{id}` and `GET /v1/ping`), `pull` (list and long poll, `GET` and `DELETE` of inbox files, and ping) or `both`. A call outside the token's role gets 403. A phone that only sends gets an `upload` token, so a stolen phone cannot read or delete anything; revoking it means removing its line and reloading the server. Tokens are random, at least 32 bytes. Failed authentication attempts are counted per client address and answered 429 when over a limit; a valid token is never blocked by that limiter.
-- Server-side sealing (`PUT /inbox` with headers) is the old mode B convenience. It makes the server see plaintext, so it is off unless the operator enables it; with it off the server must not hold `inbox_pub` or `K_auth` and refuses to start if its configuration contains them.
-- Later ("mode A", optional): the server writes `.inb` files directly into `vault/inbox/` on the real storage. No format change is needed. If you do this, give the server only a limited credential (e.g. Drive `drive.file` scope or a separate account with access to the inbox folder), because a compromised server could delete or overwrite files even though it can't read them.
-- In both modes the server's K_auth is what makes uploads authentic (section 7); transport authentication (Tailscale-only, bearer token, or mTLS) additionally limits who can reach the server. Since K_auth cannot be rotated in v1, a K_auth leak matters most in mode A, where the inbox lives on storage others can write to.
+  - With a token of role both: `GET /v1/pair/pending`, `POST /v1/pair/{id}/approve|deny`, `POST /v1/pair/open` (`{"minutes":1-60}`) and `/v1/pair/close`, `GET /v1/devices`, `DELETE /v1/devices/{label}` (revoke the token).
+  - The owner compares the six digits on the device with the ones on the server's page or the Mac app before approving. The server keeps only the token's hash and releases the plaintext only to the holder of the secret; a token that was approved but never fetched is revoked after 5 minutes.
+- Token roles. A server holds only SHA-256 hashes of its tokens, each with a role: `upload` (may call only `PUT /inbox/{id}` and `GET /v1/ping`), `pull` (list and long poll, `GET` and `DELETE` of inbox files, and ping) or `both`. A call outside the token's role gets 403. There is no shared legacy token. Tokens are random, at least 32 bytes. Failed authentication attempts are counted per client address and answered 429 when over a limit; a valid token is never blocked by that limiter.
+- Server tokens limit who can reach the server; they authenticate nothing about content. What makes an upload authentic is the sending device's K_auth_d (section 7).
 
 ## 9. Platform notes
 
@@ -417,12 +467,12 @@ Deployment (v1, "mode B", chosen first):
 ## 11. Build order
 
 1. **Spec + test vectors.** A reference generator (Go), in test-only code behind the `ndes_testvectors` build tag, with fixed seeds (fixed VK, file_ids, FKs, nonces). Regenerating needs `-tags ndes_testvectors`; the verification and negative tests read the committed vector files and run without the tag. Vector files give every field in hex; vault.json is also committed as-is (base64 as the format requires) with a hex breakdown next to it.
-   - Positive vectors: vault.json, recovery key (with checksum; valid and invalid inputs), K_auth, a passphrase given in NFD and in NFC that derive the same KEK, a tiny object, a multi-chunk object (3 full chunks plus a partial), an exact-multiple-of-chunk-size object, an empty file, an inbox file and the object produced by ingesting it, an object whose name is NFD (accepted; tools warn), and metadata encodings using å, ä, ö, é, a Hangul syllable, and one NFD input that must come out as NFC. At least one mtime is above 2^53.
-   - Negative vectors: flipped bit, truncated final chunk, truncated at a chunk boundary, dropped middle chunk, swapped chunks, wrong passphrase, wrong file_id, tampered header; each of the three structural-check rejections (section 5.3); metadata with a duplicate key, invalid UTF-8, wrong key order, an extra key, an escaped `/`, a float mtime, a leading zero, non-space padding, rev 0; a renamed file (file_id mismatch), a wrong prefix directory, an uppercase hex name; an inbox file built without K_auth and one built with a wrong K_auth.
+   - Positive vectors (format `ndes-testvectors-v4`, see `testvectors/README.md`): vault.json (unbound, and bound with its device secret, kid, Argon2id output, KEK and `config_aad`), recovery keys (valid and invalid inputs), the K_auth_d of four devices, a passphrase given in NFD and in NFC that derive the same KEK, state records of every type (device, revoke, tombstone, a 32-byte label, a negative `created`), a tiny object, a multi-chunk object (3 full chunks plus a partial), an exact-multiple-of-chunk-size object, an empty file, an inbox file from a paired device with every step of its FK (DH, ikm, salt) and the re-encrypted object ingest makes of it (its ingest id, fresh FK, nonces and `Inbox/<label>/` metadata), an object whose name is NFD (accepted; tools warn), and metadata encodings using å, ä, ö, é, a Hangul syllable, and one NFD input that must come out as NFC. At least one mtime is above 2^53.
+   - Negative vectors: flipped bit, truncated final chunk, truncated at a chunk boundary, dropped middle chunk, swapped chunks, wrong passphrase, wrong file_id, tampered header; each of the three structural-check rejections (section 5.3); metadata with a duplicate key, invalid UTF-8, wrong key order, an extra key, an escaped `/`, a float mtime, a leading zero, non-space padding, rev 0; a renamed file, a wrong prefix directory, an uppercase hex name. vault.json: `inbox_pub` present, an `m_kib` below the floor (64 MiB, and 1048575), values that wrap at 32 bits, forged version 1, 2 and 3 files and the versions 0, 3 and 5, `bind` stripped or added, a tampered or short kid, a missing or wrong device secret. Inbox files: no K_auth, a wrong K_auth, the vault-wide v1-v3 style K_auth, another device's K_auth, a changed device_id, an unknown device, a revoked device, a tombstoned replay, a zero `eph_pub`, a version 0x02 file. Objects: an ingested object that was not re-encrypted (the inbox FK and `meta_blob` copied), one wrapping the inbox FK, a version 0x02 file. State records: a flipped bit, a renamed record, truncated, wrong version or kind, another vault's record, unknown type 0 and 4, non-zero padding, invalid labels (with `/`, `.`, empty, 33 bytes).
    - Round trips for 0, 1, 65535, 65536, 65537 bytes and 3 full chunks + 1 byte.
-2. **Go core library + CLI** (macOS and Linux): `init`, `add`, `ls`, `get`, `ingest`, `verify`, `passwd` (change passphrase), `recover` (section 4.5), `server-config` (section 3).
+2. **Go core library + CLI** (macOS and Linux): `init`, `add`, `ls`, `get`, `rm`, `ingest`, `pull`, `verify`, `passwd`, `bind`, `unbind`, `recover` (section 4.5), `recovery-key`, `device add|list|revoke` (section 6.4).
 3. **Swift core library**: must decrypt every Go vector and re-encrypt to identical bytes.
-4. **Inbox server (Go)**: streaming upload, seal, store. API from section 8.
+4. **Inbox server (Go)**: sealed upload, store, serve. API from section 8.
 5. **Mac app.**
 6. **iPhone app + File Provider extension.**
 
@@ -430,12 +480,12 @@ Do not start step N+1 until step N passes its tests. The owner has decided not t
 
 ## 12. Open questions
 
-All four are deferred by the owner (D-DF1). None is needed for the current single-device Mac app plus VPS inbox. They stay open, with no code or format change planned.
+Deferred by the owner (D-DF1), with no code or format change planned.
 
-- Deletion semantics: tombstones vs plain delete, and what happens when sync resurrects a deleted file. Revisit when a second device (the iPhone) can write to the vault.
-- Conflict policy when two devices rewrite the same file_id (use `rev`; probably keep both, surface to the user). Revisit when a second device (the iPhone) can write to the vault.
-- K_auth rotation (inbox epochs, section 3). Revisit after a suspected leak of K_auth. (The trigger "when client-sealed upload exists" has already been met: the Mac app now holds K_auth and seals on the device, section 8.)
-- Whether the Mac app uses loopback WebDAV or a File Provider (iOS needs a File Provider regardless). Revisit only when the iPhone app starts; no Mac integration work before then.
+- Conflict policy when two devices rewrite the same object (use `rev`; probably keep both, surface to the user). Today only the Mac writes objects; senders only create new ones.
+- Whether the Mac app uses loopback WebDAV or a File Provider (iOS needs a File Provider regardless).
+
+Resolved in v4: deletion semantics (tombstones, section 4.8) and K_auth rotation (per-device keys and revocation, sections 3 and 6.4).
 
 ## 13. Resolved decisions
 
@@ -518,8 +568,29 @@ A log of what was decided after the first draft and where each rule now lives. T
 | K2-S | Session unlock: KDF once, VK on stdin (`--vault-key-stdin`) for every later job; wiped on lock | 4.6 |
 | B1 | vault.json version 3: optional binding to a device secret (KEK = HKDF of the Argon2id output with the secret as salt; `bind.kid` in the file and in `config_aad`, label `ndes-config-v3`); refused before the KDF without the secret (`device_bound`); recovery and session keys unaffected; owner decision D-B1 | 3, 4.2, 4.3, 4.7 |
 | B1-W | `bind` needs the passphrase and the recovery key; `unbind`; `passwd` and `upgrade-kdf` keep the binding; `passwd --unbind` after a recovery-key unlock; `recover` writes version 2 | 4.4, 4.6, 4.7 |
+| V4 | Format v4, one format only, no readers or migration for older files (owner decision D-V4) | 1, 4.2, 5.1, 15 |
+| M8 | No `inbox_pub` in vault.json; `config_aad` binds every field; vault-key unlock verified by a state record or an object | 3, 4.2, 4.3 |
+| M1 | Per-device sender keys K_auth_d, device_id in the inbox header and FK; unknown and revoked devices refused | 3, 6, 6.4 |
+| M2 | Ingest re-encrypts under a fresh FK to a VK-derived object id; files go under `Inbox/<label>/`; `pull` ingests from private scratch, nothing staged in the vault; mode A dropped | 6.3, 8 |
+| M3 | State records (device, revoke, tombstone); `rm` writes a tombstone; a tombstoned replay is refused | 4.8, 5.4, 6.3 |
+| R3-01 | Session-key writers need `--expect-config-sha256`; `config_changed` | 4.4, 4.6 |
+| R3-02 | `passwd --vault-key-stdin` keeps a binding when the device secret is supplied | 4.4, 4.7 |
+| R3-18 | Refuse an `m_kib` above half the physical memory before the KDF (`kdf-memory`) | 4.3 |
+| L2 | `pull --token-stdin` | 4.6, 8 |
+| L15c | `add` opens its source with no-follow | 5.4 |
+| D-PAIR3 | Pairing payload `ndes-sender3:` with a 64-bit fingerprint over every field | 6.4 |
 
 ## 14. Changelog from the original draft
+
+Format v4 (owner decision D-V4, 2026-12-12; second security audit, findings M1, M2, M3, M8, R3-01, R3-02, R3-18):
+- One format. vault.json `"v": 4` only; object, inbox and state-record files at version byte 0x03. Readers for vault.json versions 1 to 3 and for version 0x02 files are removed, with no migration. `upgrade-kdf`, `server-config` and the sender payloads `ndes-sender:` and `ndes-sender2:` are removed.
+- All HKDF labels are `ndes/v4/*`; `config_aad` label `ndes-config-v4`, a new 52/68-byte layout with the salt and a bound flag and without `inbox_pub`. The `m_kib` floor is 1 GiB (the new-vault cost).
+- Section 3: per-device K_auth_d (salt = device_id), K_state, ingest id; `inbox_pub` leaves vault.json.
+- Section 4.3: vault-key unlock is verified by a state record or an object; R3-18 memory check. Section 4.4/4.6: config pin (R3-01), binding kept under a session key (R3-02), stdin order. Section 4.8 added: state records.
+- Section 5.1: the metadata AAD is the 22-byte prefix with the kind (it was 21 bytes without it, to let ingest copy `meta_blob`). Section 5.4: `rm` and tombstones; `add` no-follow.
+- Section 6: inbox header gains the device_id (74-byte header); FK salt includes it; ingest checks the device, re-encrypts, refuses tombstoned replays; pairing payload `ndes-sender3:`.
+- Sections 7 and 8: the server holds no key and cannot seal; mode A and server sealing removed; `pull` ingests from its scratch directory; `--token-stdin`.
+- Vectors regenerated as `ndes-testvectors-v4` (section 11).
 
 - Section 2: added the NFC normalization dependency; noted libsodium's p=1 support.
 - Section 3: HKDF salt rule for all derivations; clamping spelled out; `inbox_pub` binding and server configuration; recovery key fixed to base32 (word list removed) with exact format and input rules.
@@ -632,7 +703,8 @@ Pre-release re-baseline (owner decision R1):
 - **Content padding (owner decision D-P1).** The padded format is version 0x02 for object and inbox files, with v1 object and inbox files unsupported by design (pre-release, so no compatibility reader). vault.json is untouched. The freeze rules apply again from the tag that carries it.
 - **vault.json version 2 (K2; owner decision D-K2, approved 2026-12-12).** A format change by the rules below: new accepted inputs (version 2), a new `config_aad` label, and one negative vector whose bytes changed (`vault_version`). The owner approved it with one condition: no silent upgrade anywhere. Version 1 vault.json files keep working unchanged and are upgraded in place only when the user confirms it (section 4.6); new vaults are created at version 2 directly. Object and inbox files are unaffected. The freeze rules apply again from the tag that carries it.
 - **Device binding, vault.json version 3 (B1; owner decision D-B1, approved 2026-12-12 as an opt-in setting).** A format change by the rules below: new accepted inputs (version 3 with `bind`), a new `config_aad` label and layout for that version, a new HKDF use with a non-empty salt, and one negative vector whose bytes changed (`vault_version`). Off by default; the user turns it on in the Mac app, which demands the recovery key first, and older tools refuse a bound file as unsupported instead of misreporting it. Versions 1 and 2, object and inbox files are unaffected. The freeze rules apply again from the tag that carries it.
-- **Format changes.** A format change is any change that alters the bytes of a committed vector, changes which inputs a reader accepts or rejects, or changes a derivation, label, AAD, field, or layout. Every format change requires a new format version byte (0x02) and a new spec section. v1 readers must keep working. A v1 file is never silently reinterpreted.
+- **Format v4 (owner decision D-V4, 2026-12-12).** A re-baseline after the second security audit: new vault.json version, new version byte 0x03, new labels and layouts, regenerated vectors. No backwards compatibility: there is one user and no production data, every reader of an older format was deleted, and the owner creates a fresh vault. The freeze rules apply again from the tag that carries it. The entries above it are history.
+- **Format changes.** A format change is any change that alters the bytes of a committed vector, changes which inputs a reader accepts or rejects, or changes a derivation, label, AAD, field, or layout. Every format change requires a new format version (vault.json `v` and, for files, the version byte) and a spec section. A file of another version is rejected as unsupported, never silently reinterpreted.
 - **Clarifications.** A clarification that changes no behaviour (wording, examples, an added vector that both implementations already agree on) is allowed. It must be listed in the changelog (section 14) and checked against every implementation.
 - **Tool fixes.** Bugs in CLI plumbing (path handling, signals, messages, commands) are normal fixes. They must not touch `testvectors/`.
 - **Ambiguities and flaws.** If an implementation (for example the Swift port) finds an ambiguity or flaw in the spec, nobody silently picks an interpretation. It is written down and decided by the project owner.

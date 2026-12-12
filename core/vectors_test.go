@@ -4,26 +4,48 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 )
 
 // These tests read the committed vectors and run without the build tag.
 
+// vectorKeys derives the vector vault's keys from its VK (TestVectorVault
+// checks that the passphrase unlocks to it).
 func vectorKeys(t *testing.T, v *vectorFile) *VaultKeys {
 	t.Helper()
-	c, err := ParseConfig(readVectorFile(t, v.Vault.File))
+	keys, err := DeriveVaultKeys([KeySize]byte(v.Vault.VK))
 	if err != nil {
-		t.Fatalf("parse vault.json: %v", err)
-	}
-	keys, err := Unlock(c, v.Vault.Passphrase)
-	if err != nil {
-		t.Fatalf("unlock: %v", err)
+		t.Fatal(err)
 	}
 	return keys
 }
 
+// vectorState merges the state records of vectors.json.
+func vectorState(t *testing.T, v *vectorFile, keys *VaultKeys) *State {
+	t.Helper()
+	st := &State{}
+	for _, r := range v.State {
+		rec, err := OpenRecord(readVectorFile(t, r.File), FileID(r.RecordID), keys)
+		if err != nil {
+			t.Fatalf("%s: %v", r.File, err)
+		}
+		st.Add(FileID(r.RecordID), rec)
+	}
+	return st
+}
+
+// skipKDF skips the 1 GiB Argon2id under the race detector.
+func skipKDF(t *testing.T) {
+	t.Helper()
+	if raceEnabled {
+		t.Skip("1 GiB Argon2id: checked in the run without -race")
+	}
+}
+
 func TestVectorVault(t *testing.T) {
+	withProductionFloor(t)
 	v := loadVectors(t)
 	vv := v.Vault
 	data := readVectorFile(t, vv.File)
@@ -34,182 +56,154 @@ func TestVectorVault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vv.T != kdfV1T || vv.MKiB != kdfV1MKiB || vv.P != kdfP || !bytes.Equal(vv.PassphraseHex, []byte(vv.Passphrase)) {
-		t.Fatal("vector parameters")
+	if c.Bound || c.KDF != (KDFParams{T: uint32(vv.T), MKiB: uint32(vv.MKiB)}) || vv.P != 1 || !bytes.Equal(c.Salt[:], vv.Salt) ||
+		!bytes.Equal(c.WrappedVK[:], vv.WrappedVK) || !bytes.Equal(c.WrappedVK[:NonceSize], vv.WrapNonce) {
+		t.Fatal("parsed fields")
 	}
-	if c.V != 1 || c.KDF != v1KDF {
-		t.Fatalf("parsed v%d %+v", c.V, c.KDF)
+	if c.KDF != DefaultKDF() {
+		t.Fatal("the vault vector is not at the default (floor) cost")
 	}
-	kek := deriveKEK(vv.PassphraseHex, &c.Salt, c.KDF)
-	keys, err := Unlock(c, vv.Passphrase)
+	if !bytes.Equal(c.configAAD(), vv.ConfigAAD) || len(vv.ConfigAAD) != 52 {
+		t.Fatalf("config_aad %x", c.configAAD())
+	}
+	vk := [KeySize]byte(vv.VK)
+	keys, err := DeriveVaultKeys(vk)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pn := vv.PassphraseNormalization
-	if bytes.Equal(pn.NFD, pn.NFC) {
-		t.Error("normalization vector: NFD and NFC inputs are equal")
+	unclamped := hkdf32(vk[:], nil, infoInboxX25519)
+	if !bytes.Equal(keys.Wrap[:], vv.KWrap) || !bytes.Equal(keys.State[:], vv.KState) || !bytes.Equal(unclamped[:], vv.InboxPrivUnclamped) ||
+		!bytes.Equal(keys.InboxPriv[:], vv.InboxPriv) || !bytes.Equal(keys.InboxPub[:], vv.InboxPub) {
+		t.Fatal("derived keys")
 	}
-	for _, in := range []hexBytes{pn.NFD, pn.NFC} {
-		p, err := normalizePassphrase(string(in))
+	if EncodeRecoveryKey(vk) != vv.RecoveryKey || !bytes.Equal(recoveryChecksum(&vk), vv.RecoveryChecksum) {
+		t.Fatal("recovery key")
+	}
+	if bytes.Contains(data, []byte("inbox_pub")) {
+		t.Fatal("vault.json names inbox_pub")
+	}
+	// Normalization: a KDF-only vector at a cheap cost.
+	pn := vv.PassphraseNormalization
+	for _, p := range [][]byte{pn.NFD, pn.NFC} {
+		norm, err := normalizePassphrase(string(p))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if k := deriveKEK(p, &c.Salt, c.KDF); !bytes.Equal(k[:], pn.KEK) || !bytes.Equal(p, pn.NFC) {
-			t.Errorf("passphrase %x: KEK %x, want %x", in, k, pn.KEK)
+		k := deriveKEK(norm, (*[SaltSize]byte)(pn.Salt), KDFParams{T: uint32(pn.T), MKiB: uint32(pn.MKiB)})
+		if !bytes.Equal(k[:], pn.KEK) {
+			t.Fatal("passphrase normalization KEK")
 		}
 	}
-	unclamped := hkdf32(keys.VK[:], nil, infoInboxX25519)
-	checks := []struct {
-		name      string
-		got, want []byte
-	}{
-		{"salt", c.Salt[:], vv.Salt},
-		{"kek", kek[:], vv.KEK},
-		{"vk", keys.VK[:], vv.VK},
-		{"wrap_nonce", c.WrappedVK[:NonceSize], vv.WrapNonce},
-		{"config_aad", c.configAAD(), vv.ConfigAAD},
-		{"wrapped_vk", c.WrappedVK[:], vv.WrappedVK},
-		{"k_wrap", keys.Wrap[:], vv.KWrap},
-		{"k_auth", keys.InboxAuth[:], vv.KAuth},
-		{"recovery_checksum", recoveryChecksum(&keys.VK), vv.RecoveryChecksum},
-		{"inbox_priv_unclamped", unclamped[:], vv.InboxPrivUnclamped},
-		{"inbox_priv", keys.InboxPriv[:], vv.InboxPriv},
-		{"inbox_pub", keys.InboxPub[:], vv.InboxPub},
-	}
-	for _, ch := range checks {
-		if !bytes.Equal(ch.got, ch.want) {
-			t.Errorf("%s: got %x, want %x", ch.name, ch.got, ch.want)
-		}
-	}
-	if len(vv.ConfigAAD) != 83 {
-		t.Errorf("config_aad is %d bytes", len(vv.ConfigAAD))
-	}
-	if got := EncodeRecoveryKey(keys.VK); got != vv.RecoveryKey {
-		t.Errorf("recovery key: got %s, want %s", got, vv.RecoveryKey)
-	}
-	rebuilt, _ := newConfig(1, v1KDF, vv.PassphraseHex, &keys.VK, vv.Salt, vv.WrapNonce, &keys.InboxPub)
-	if !bytes.Equal(rebuilt.Marshal(), data) {
-		t.Error("re-encrypting vault.json gives different bytes")
-	}
-}
-
-func TestVectorVaultV2(t *testing.T) {
-	v := loadVectors(t)
-	vv := v.VaultV2
-	data := readVectorFile(t, vv.File)
-	if !bytes.Equal(data, vv.VaultJSONHex) {
-		t.Fatal("vault_v2.json differs from vault_json_hex")
-	}
-	c, err := ParseConfig(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := KDFParams{T: uint32(vv.T), MKiB: uint32(vv.MKiB)}
-	if c.V != 2 || c.KDF != want || vv.P != kdfP || c.KDF == v1KDF {
-		t.Fatalf("parsed v%d %+v, vector t=%d m_kib=%d p=%d", c.V, c.KDF, vv.T, vv.MKiB, vv.P)
-	}
+	skipKDF(t)
 	kek := deriveKEK([]byte(vv.Passphrase), &c.Salt, c.KDF)
-	keys, err := Unlock(c, vv.Passphrase)
-	if err != nil {
-		t.Fatal(err)
+	if !bytes.Equal(kek[:], vv.KEK) {
+		t.Fatal("KEK")
 	}
-	defer keys.Wipe()
-	aad := c.configAAD()
-	for _, ch := range []struct {
-		name      string
-		got, want []byte
-	}{
-		{"salt", c.Salt[:], vv.Salt},
-		{"kek", kek[:], vv.KEK},
-		{"vk", keys.VK[:], vv.VK},
-		{"vk (same as v1)", keys.VK[:], v.Vault.VK},
-		{"wrap_nonce", c.WrappedVK[:NonceSize], vv.WrapNonce},
-		{"config_aad", aad, vv.ConfigAAD},
-		{"config_aad label", aad[:14], []byte("ndes-config-v2")},
-		{"wrapped_vk", c.WrappedVK[:], vv.WrappedVK},
-		{"inbox_pub", keys.InboxPub[:], vv.InboxPub},
-	} {
-		if !bytes.Equal(ch.got, ch.want) {
-			t.Errorf("%s: got %x, want %x", ch.name, ch.got, ch.want)
-		}
+	got, err := openConfig(c, &kek)
+	if err != nil || got.VK != vk {
+		t.Fatalf("unwrap: %v", err)
 	}
-	if len(aad) != 83 {
-		t.Errorf("config_aad is %d bytes", len(aad))
-	}
-	rebuilt, _ := newConfig(2, c.KDF, []byte(vv.Passphrase), &keys.VK, vv.Salt, vv.WrapNonce, &keys.InboxPub)
-	if !bytes.Equal(rebuilt.Marshal(), data) {
-		t.Error("re-encrypting vault_v2.json gives different bytes")
+	if re := seal(&kek, vv.WrapNonce, vk[:], vv.ConfigAAD); !bytes.Equal(re, vv.WrappedVK[NonceSize:]) {
+		t.Fatal("re-wrap differs")
 	}
 }
 
-func TestVectorVaultV3(t *testing.T) {
+func TestVectorVaultBound(t *testing.T) {
+	withProductionFloor(t)
 	v := loadVectors(t)
-	vv := v.VaultV3
-	data := readVectorFile(t, vv.File)
-	if !bytes.Equal(data, vv.VaultJSONHex) {
-		t.Fatal("vault_v3_bound.json differs from vault_json_hex")
+	bv := v.VaultBound
+	data := readVectorFile(t, bv.File)
+	if !bytes.Equal(data, bv.VaultJSONHex) {
+		t.Fatal("file differs from vault_json_hex")
 	}
 	c, err := ParseConfig(data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := KDFParams{T: uint32(vv.T), MKiB: uint32(vv.MKiB)}
-	if c.V != 3 || !c.Bound() || c.KDF != want || vv.P != kdfP {
-		t.Fatalf("parsed v%d %+v, vector t=%d m_kib=%d p=%d", c.V, c.KDF, vv.T, vv.MKiB, vv.P)
-	}
-	var secret DeviceSecret
-	copy(secret[:], vv.DeviceSecret)
+	secret := (*DeviceSecret)(bv.DeviceSecret)
 	kid := secret.KID()
-	argon := deriveKEK([]byte(vv.Passphrase), &c.Salt, c.KDF)
+	if !c.Bound || !bytes.Equal(c.KID[:], bv.KID) || !bytes.Equal(kid[:], bv.KID) || !bytes.Equal(c.Salt[:], bv.Salt) {
+		t.Fatal("kid or salt")
+	}
+	if !bytes.Equal(c.configAAD(), bv.ConfigAAD) || len(bv.ConfigAAD) != 68 {
+		t.Fatalf("config_aad %x", c.configAAD())
+	}
+	if _, err := Unlock(c, bv.Passphrase); !errors.Is(err, ErrDeviceBound) {
+		t.Fatalf("without the secret: %v", err)
+	}
+	skipKDF(t)
+	argon := deriveKEK([]byte(bv.Passphrase), &c.Salt, c.KDF)
+	if !bytes.Equal(argon[:], bv.ArgonOut) {
+		t.Fatal("argon2id_out")
+	}
 	kek := argon
-	bindKEK(&kek, &secret)
-	if _, err := Unlock(c, vv.Passphrase); !errors.Is(err, ErrDeviceBound) {
-		t.Fatalf("unlock without the device secret: %v", err)
+	bindKEK(&kek, secret)
+	if !bytes.Equal(kek[:], bv.KEK) {
+		t.Fatal("KEK")
 	}
-	keys, err := UnlockBound(c, vv.Passphrase, &secret)
-	if err != nil {
-		t.Fatal(err)
+	got, err := openConfig(c, &kek)
+	if err != nil || !bytes.Equal(got.VK[:], bv.VK) {
+		t.Fatalf("unwrap: %v", err)
 	}
-	defer keys.Wipe()
-	aad := c.configAAD()
-	for _, ch := range []struct {
-		name      string
-		got, want []byte
-	}{
-		{"kid", kid[:], vv.KID},
-		{"kid in file", c.KID[:], vv.KID},
-		{"salt", c.Salt[:], vv.Salt},
-		{"argon2id_out", argon[:], vv.ArgonOut},
-		{"kek", kek[:], vv.KEK},
-		{"vk", keys.VK[:], vv.VK},
-		{"vk (same as v1)", keys.VK[:], v.Vault.VK},
-		{"wrap_nonce", c.WrappedVK[:NonceSize], vv.WrapNonce},
-		{"config_aad", aad, vv.ConfigAAD},
-		{"config_aad label", aad[:14], []byte("ndes-config-v3")},
-		{"config_aad kid", aad[83:], vv.KID},
-		{"wrapped_vk", c.WrappedVK[:], vv.WrappedVK},
-		{"inbox_pub", keys.InboxPub[:], vv.InboxPub},
-	} {
-		if !bytes.Equal(ch.got, ch.want) {
-			t.Errorf("%s: got %x, want %x", ch.name, ch.got, ch.want)
-		}
+	if re := seal(&kek, bv.WrapNonce, bv.VK, bv.ConfigAAD); !bytes.Equal(re, bv.WrappedVK[NonceSize:]) {
+		t.Fatal("re-wrap differs")
 	}
-	if len(aad) != 99 {
-		t.Errorf("config_aad is %d bytes", len(aad))
-	}
-	rebuilt, _ := newConfigBound(3, c.KDF, []byte(vv.Passphrase), &keys.VK, vv.Salt, vv.WrapNonce, &keys.InboxPub, &secret)
-	if !bytes.Equal(rebuilt.Marshal(), data) {
-		t.Error("re-encrypting vault_v3_bound.json gives different bytes")
-	}
-	// The recovery key needs no device secret (SPEC 4.7).
-	rk, err := UnlockWithRecoveryKey(c, v.Vault.RecoveryKey, nil)
-	if err != nil {
-		t.Fatalf("recovery key on the bound vault: %v", err)
-	}
-	rk.Wipe()
 }
 
-func checkEncryptedFile(t *testing.T, e *encryptedFile, file []byte, plain []byte) {
+func TestVectorDevices(t *testing.T) {
+	v := loadVectors(t)
+	keys := vectorKeys(t, v)
+	if len(v.Devices) < 4 {
+		t.Fatal("device vectors missing")
+	}
+	for _, d := range v.Devices {
+		k := keys.SenderKey(DeviceID(d.DeviceID))
+		if !bytes.Equal(k[:], d.KAuth) {
+			t.Errorf("K_auth of %s", d.Label)
+		}
+	}
+}
+
+func TestVectorState(t *testing.T) {
+	v := loadVectors(t)
+	keys := vectorKeys(t, v)
+	types := map[string]RecordType{"device": RecordDevice, "revoke": RecordRevoke, "tombstone": RecordTombstone}
+	for _, r := range v.State {
+		t.Run(r.File, func(t *testing.T) {
+			data := readVectorFile(t, r.File)
+			id, err := ParseRecordName(r.Path[len(StateDir)+1:])
+			if err != nil || !bytes.Equal(id[:], r.RecordID) || !bytes.Equal(data, r.FileHex) || len(data) != RecordFileSize {
+				t.Fatalf("path, id or bytes: %v", err)
+			}
+			if !bytes.Equal(headerPrefix(KindRecord, id), r.AAD) {
+				t.Fatal("aad")
+			}
+			rec, err := OpenRecord(data, id, keys)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := Record{Type: types[r.Type], Label: r.Label}
+			copy(want.Device[:], r.DeviceID)
+			copy(want.Object[:], r.ObjectID)
+			if r.Created != "" {
+				want.Created, _ = strconv.ParseInt(r.Created, 10, 64)
+			}
+			if rec != want {
+				t.Fatalf("record %+v, want %+v", rec, want)
+			}
+			plain, _ := rec.encode()
+			if !bytes.Equal(plain, r.Plaintext) {
+				t.Fatal("plaintext")
+			}
+			re, err := sealRecord(keys, rec, id, r.Nonce)
+			if err != nil || !bytes.Equal(re, data) {
+				t.Fatal("re-seal differs")
+			}
+		})
+	}
+}
+
+func checkEncryptedFile(t *testing.T, kind byte, e *encryptedFile, file []byte, plain []byte) {
 	t.Helper()
 	if s := sha256.Sum256(file); !bytes.Equal(s[:], e.FileSHA256) {
 		t.Error("file sha256")
@@ -237,7 +231,7 @@ func checkEncryptedFile(t *testing.T, e *encryptedFile, file []byte, plain []byt
 	}
 	var id FileID
 	copy(id[:], e.FileID)
-	if !bytes.Equal(metaAAD(id), e.MetaAAD) {
+	if !bytes.Equal(metaAAD(kind, id), e.MetaAAD) {
 		t.Error("meta_aad")
 	}
 	metaPlain, err := open(&fkeys.meta, e.MetaNonce, e.MetaBlob[NonceSize:], e.MetaAAD)
@@ -271,7 +265,7 @@ func TestVectorObjects(t *testing.T) {
 		t.Run(o.File, func(t *testing.T) {
 			file := readVectorFile(t, o.File)
 			want := readVectorFile(t, o.PlaintextFile)
-			checkEncryptedFile(t, &o.encryptedFile, file, want)
+			checkEncryptedFile(t, KindObject, &o.encryptedFile, file, want)
 
 			id, err := ParseObjectPath(o.Path)
 			if err != nil {
@@ -312,70 +306,84 @@ func TestVectorObjects(t *testing.T) {
 func TestVectorInbox(t *testing.T) {
 	v := loadVectors(t)
 	keys := vectorKeys(t, v)
+	st := vectorState(t, v, keys)
 	for _, iv := range v.Inbox {
 		t.Run(iv.File, func(t *testing.T) {
 			file := readVectorFile(t, iv.File)
 			plain := readVectorFile(t, iv.PlaintextFile)
-			checkEncryptedFile(t, &iv.encryptedFile, file, plain)
+			checkEncryptedFile(t, KindInbox, &iv.encryptedFile, file, plain)
 
-			id, err := ParseInboxName(strings.TrimPrefix(iv.Path, InboxDir+"/"))
+			id, err := ParseInboxName(iv.Path)
 			if err != nil || !bytes.Equal(id[:], iv.FileID) {
 				t.Fatalf("path %s: %v", iv.Path, err)
 			}
-			in, err := openInbox(bytes.NewReader(file), int64(len(file)), id, keys)
+			in, err := openInbox(bytes.NewReader(file), int64(len(file)), id, keys, st)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !bytes.Equal(in.fk[:], iv.FK) || !bytes.Equal(in.hdr.ephPub[:], iv.EphPub) || !bytes.Equal(iv.InboxPub, keys.InboxPub[:]) {
-				t.Fatal("fk, eph_pub or inbox_pub")
+			device := DeviceID(iv.DeviceID)
+			if !bytes.Equal(in.fk[:], iv.FK) || !bytes.Equal(in.hdr.ephPub[:], iv.EphPub) || !bytes.Equal(iv.InboxPub, keys.InboxPub[:]) || in.hdr.device != device {
+				t.Fatal("fk, eph_pub, inbox_pub or device_id")
 			}
 			dh, _ := x25519(keys.InboxPriv[:], iv.EphPub)
-			if !bytes.Equal(dh, iv.DH) || !bytes.Equal(iv.HKDFSalt, append(append([]byte{}, iv.EphPub...), iv.InboxPub...)) {
-				t.Fatal("dh or hkdf_salt")
-			}
-			if !bytes.Equal(iv.KAuth, keys.InboxAuth[:]) || !bytes.Equal(iv.HKDFIKM, append(append([]byte{}, dh...), iv.KAuth...)) {
-				t.Fatal("k_auth or hkdf_ikm")
+			kAuth := keys.SenderKey(device)
+			if !bytes.Equal(dh, iv.DH) || !bytes.Equal(iv.KAuth, kAuth[:]) ||
+				!bytes.Equal(iv.HKDFSalt, concatB(iv.EphPub, iv.InboxPub, iv.DeviceID)) || !bytes.Equal(iv.HKDFIKM, concatB(dh, iv.KAuth)) {
+				t.Fatal("dh, k_auth, hkdf_salt or hkdf_ikm")
 			}
 
-			// Server side: re-seal with the same values.
-			var ephPriv, inboxPub [KeySize]byte
-			copy(ephPriv[:], iv.EphPriv)
-			copy(inboxPub[:], iv.InboxPub)
+			// Sender side: re-seal with the same values.
 			var re bytes.Buffer
-			if err := sealInbox(&re, &inboxPub, iv.KAuth, iv.MetaPlaintext, bytes.NewReader(plain), int64(len(plain)), id, &ephPriv, iv.MetaNonce); err != nil {
+			if err := sealInbox(&re, (*[KeySize]byte)(iv.InboxPub), device, iv.KAuth, iv.MetaPlaintext, bytes.NewReader(plain), int64(len(plain)), id,
+				(*[KeySize]byte)(iv.EphPriv), iv.MetaNonce); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(re.Bytes(), file) {
 				t.Fatal("re-sealing gives different bytes")
 			}
 
-			// Ingest with the same wrap nonce.
-			wantObj := readVectorFile(t, iv.Ingest.File)
+			// Ingest with the same FK and nonces.
+			ing := iv.Ingest
+			wantObj := readVectorFile(t, ing.File)
+			oid := keys.IngestID(id)
+			if !bytes.Equal(oid[:], ing.ObjectID) || ObjectPath(oid) != ing.Path {
+				t.Fatal("ingest id")
+			}
 			var obj bytes.Buffer
-			if _, _, err := ingestInbox(bytes.NewReader(file), int64(len(file)), id, keys, &obj, iv.Ingest.WrapNonce); err != nil {
+			if _, err := ingestInbox(bytes.NewReader(file), int64(len(file)), id, keys, st, &obj, (*[KeySize]byte)(ing.FK), ing.WrapNonce, ing.MetaNonce); err != nil {
 				t.Fatal(err)
 			}
-			if !bytes.Equal(obj.Bytes(), wantObj) || !bytes.HasPrefix(wantObj, iv.Ingest.Header) ||
-				!bytes.Equal(wantObj[34:82], iv.Ingest.WrappedFK) || !bytes.Equal(wrapAAD(id), iv.Ingest.WrapAAD) {
+			if !bytes.Equal(obj.Bytes(), wantObj) || !bytes.HasPrefix(wantObj, ing.Header) {
 				t.Fatal("ingested object differs")
 			}
-			if s := sha256.Sum256(wantObj); !bytes.Equal(s[:], iv.Ingest.FileSHA256) {
+			if s := sha256.Sum256(wantObj); !bytes.Equal(s[:], ing.FileSHA256) {
 				t.Fatal("ingested object sha256")
 			}
-			// Body is copied, not re-encrypted.
-			if !bytes.Equal(wantObj[len(iv.Ingest.Header):], file[len(iv.Header):]) {
-				t.Fatal("ingested chunks are not byte-identical")
+			if bytes.Contains(wantObj, file[len(iv.Header):len(iv.Header)+64]) {
+				t.Fatal("ingested chunks are copied, not re-encrypted")
 			}
 			var got bytes.Buffer
-			meta, err := DecryptObject(bytes.NewReader(wantObj), int64(len(wantObj)), id, keys, &got)
+			meta, err := DecryptObject(bytes.NewReader(wantObj), int64(len(wantObj)), oid, keys, &got)
 			if err != nil || !bytes.Equal(got.Bytes(), plain) {
 				t.Fatalf("decrypt ingested object: %v", err)
 			}
-			if wantMeta, _ := iv.Meta.metadata(); meta != wantMeta {
-				t.Fatal("ingested metadata")
+			wantMeta, _ := ing.Meta.metadata()
+			if meta != wantMeta || meta.Dir != "Inbox/phone/Scans" {
+				t.Fatalf("ingested metadata %+v", meta)
+			}
+			if mp, _, _ := EncodeMetadata(meta); !bytes.Equal(mp, ing.MetaPlaintext) {
+				t.Fatal("ingested meta_plaintext")
 			}
 		})
 	}
+}
+
+func concatB(parts ...[]byte) []byte {
+	var out []byte
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
 }
 
 func TestVectorMetadata(t *testing.T) {
@@ -407,9 +415,14 @@ func TestVectorMetadata(t *testing.T) {
 	}
 }
 
+// kdfNegatives are the vault cases whose rejection needs the KDF to run.
+func kdfNegative(expect string) bool { return expect == "wrong_passphrase" }
+
 func TestVectorNegative(t *testing.T) {
+	withProductionFloor(t)
 	v := loadVectors(t)
 	keys := vectorKeys(t, v)
+	st := vectorState(t, v, keys)
 	seen := map[string]bool{}
 	for _, nv := range v.Negative {
 		seen[nv.Name] = true
@@ -418,12 +431,14 @@ func TestVectorNegative(t *testing.T) {
 			var err error
 			switch nv.Kind {
 			case "vault":
+				if kdfNegative(nv.Expect) {
+					skipKDF(t)
+				}
 				var c *Config
 				if c, err = ParseConfig(data); err == nil {
 					var secret *DeviceSecret
 					if nv.DeviceSecret != nil {
-						secret = new(DeviceSecret)
-						copy(secret[:], nv.DeviceSecret)
+						secret = (*DeviceSecret)(nv.DeviceSecret)
 					}
 					var k *VaultKeys
 					if k, err = UnlockBound(c, nv.Passphrase, secret); err == nil {
@@ -436,13 +451,18 @@ func TestVectorNegative(t *testing.T) {
 					_, err = DecryptObject(bytes.NewReader(data), int64(len(data)), id, keys, &bytes.Buffer{})
 				}
 			case "inbox":
-				name, ok := strings.CutPrefix(nv.Path, InboxDir+"/")
+				var id FileID
+				if id, err = ParseInboxName(nv.Path); err == nil {
+					_, err = IngestInbox(bytes.NewReader(data), int64(len(data)), id, keys, st, &bytes.Buffer{})
+				}
+			case "record":
+				name, ok := strings.CutPrefix(nv.Path, StateDir+"/")
 				if !ok {
-					t.Fatalf("bad inbox path %s", nv.Path)
+					t.Fatalf("bad record path %s", nv.Path)
 				}
 				var id FileID
-				if id, err = ParseInboxName(name); err == nil {
-					_, err = IngestInbox(bytes.NewReader(data), int64(len(data)), id, keys, &bytes.Buffer{})
+				if id, err = ParseRecordName(name); err == nil {
+					_, err = OpenRecord(data, id, keys)
 				}
 			default:
 				t.Fatalf("unknown kind %q", nv.Kind)
@@ -467,8 +487,10 @@ func TestVectorNegative(t *testing.T) {
 		"obj_tampered_version", "obj_ct_less_than_16", "obj_ct_residue_5", "obj_empty_final_after_full",
 		"meta_duplicate_key", "meta_invalid_utf8", "meta_wrong_key_order", "meta_extra_key",
 		"meta_escaped_slash", "meta_float_mtime", "meta_leading_zero", "meta_non_space_padding",
-		"inb_no_k_auth", "inb_wrong_k_auth",
-		"meta_rev_zero", "path_renamed_object", "path_wrong_prefix", "path_uppercase_name",
+		"inb_no_k_auth", "inb_wrong_k_auth", "inb_wrong_device_id", "inb_unknown_device", "inb_revoked_device",
+		"inb_tombstoned_replay", "obj_ingest_not_reencrypted", "vault_with_inbox_pub", "vault_m_kib_64mib",
+		"vault_legacy_v1", "vault_legacy_v2", "vault_legacy_v3", "vault_bind_stripped", "obj_legacy_v2", "inb_legacy_v2",
+		"meta_rev_zero", "path_renamed_object", "path_wrong_prefix", "path_uppercase_name", "rec_flipped_bit",
 	} {
 		if !seen[name] {
 			t.Errorf("missing negative vector %s", name)

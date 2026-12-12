@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"crypto/subtle"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +24,7 @@ import (
 func (a *app) cmdInit(args []string) (retErr error) {
 	fs := a.flags("init", false, true)
 	jsonFlag := fs.Bool("json", false, "machine-readable output for the Mac app")
+	labelFlag := fs.String("device-label", "mac", "label of this Mac's own device record (SPEC 4.8)")
 	js := jsonLines{a.stdout}
 	// With --json the recovery key is printed as a record and the run ends
 	// with one "end" or "error" record (D-A4b).
@@ -43,6 +43,9 @@ func (a *app) cmdInit(args []string) (retErr error) {
 		return errors.New("init: --json needs --passphrase-stdin")
 	}
 	dir := pos[0]
+	if !core.ValidLabel(*labelFlag) {
+		return fmt.Errorf("%w: --device-label must be 1 to 32 letters, digits, '.', '_' or '-', starting with a letter or digit", core.ErrMalformed)
+	}
 	// Open the target (or its nearest existing parent) before any prompt;
 	// everything is created relative to this handle (SPEC 8).
 	base, missing, err := openInitTarget(dir)
@@ -126,14 +129,35 @@ func (a *app) cmdInit(args []string) (retErr error) {
 		handles = append(handles, h)
 		vd = h
 	}
-	for _, name := range []string{core.ObjectsDir, core.InboxDir} {
-		h, err := mkdir(vd, name)
-		if err != nil {
-			removeCreated()
-			return err
-		}
+	if h, err := mkdir(vd, core.ObjectsDir); err != nil {
+		removeCreated()
+		return err
+	} else {
 		h.Close()
 	}
+	// The vault's first state record: this Mac as a device (SPEC 4.8). It
+	// also lets a vault key be checked from the first unlock on (SPEC 4.3).
+	stateD, err := mkdir(vd, core.StateDir)
+	if err != nil {
+		removeCreated()
+		return err
+	}
+	handles = append(handles, stateD)
+	deviceID := core.NewDeviceID()
+	recID, rec, err := core.SealRecord(keys, core.Record{Type: core.RecordDevice, Device: deviceID, Label: *labelFlag, Created: time.Now().UnixNano()})
+	if err == nil {
+		err = writeAt(stateD, core.RecordName(recID), writeOpts{}, func(w io.Writer) error {
+			_, err := w.Write(rec)
+			return err
+		})
+	}
+	if err != nil {
+		removeCreated()
+		return err
+	}
+	mu.Lock()
+	undo = append(undo, func() { stateD.unlink(core.RecordName(recID)) })
+	mu.Unlock()
 	check := configChecker(pass, nil, keys)
 	err = writeAt(vd, core.ConfigFile, writeOpts{check: func(r *os.File) error {
 		if initTestHook != nil {
@@ -152,7 +176,8 @@ func (a *app) cmdInit(args []string) (retErr error) {
 	}
 	unhook() // vault.json is committed: keep the directories from now on
 	if *jsonFlag {
-		js.rec("end")
+		js.rec("device", "device_id", deviceID.String(), "label", *labelFlag)
+		js.rec("end", "config_sha256", configSHA256(data))
 		return nil
 	}
 	if _, err := fmt.Fprintf(a.stdout, "Created vault in %s. Unlock self-check passed.\n", dir); err != nil {
@@ -211,7 +236,7 @@ func notEmptyError(d *dirHandle, entries []os.DirEntry, dir string) error {
 	for _, e := range entries {
 		n := e.Name()
 		switch {
-		case (n == core.ObjectsDir || n == core.InboxDir) && e.IsDir():
+		case (n == core.ObjectsDir || n == core.StateDir) && e.IsDir():
 			sub, err := d.openSub(n)
 			if err != nil {
 				interrupted = false
@@ -219,8 +244,14 @@ func notEmptyError(d *dirHandle, entries []os.DirEntry, dir string) error {
 			}
 			inside, err := sub.list()
 			sub.Close()
-			if err != nil || len(inside) > 0 {
+			if err != nil {
 				interrupted = false
+			}
+			for _, f := range inside {
+				// init writes one state record before vault.json.
+				if _, rerr := core.ParseRecordName(f.Name()); n != core.StateDir || rerr != nil || len(inside) > 1 {
+					interrupted = false
+				}
 			}
 		case strings.HasPrefix(n, ".ndes-") && strings.HasSuffix(n, core.PartSuffix) && e.Type().IsRegular():
 		default:
@@ -289,8 +320,13 @@ func (a *app) cmdAdd(args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
-	src, err := os.OpenFile(pos[0], os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	// O_NOFOLLOW (L15c): a symlink is refused, not followed to whatever it
+	// points at now.
+	src, err := os.OpenFile(pos[0], os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return fmt.Errorf("%s is a symlink; add the file it points to instead", display(pos[0]))
+		}
 		return err
 	}
 	defer src.Close()
@@ -418,7 +454,7 @@ func (a *app) cmdLs(args []string) error {
 		return fail(err)
 	}
 	defer keys.Wipe()
-	s, err := scanVault(v)
+	s, st, err := a.vaultState(v, keys)
 	if err != nil {
 		return fail(err)
 	}
@@ -435,6 +471,13 @@ func (a *app) cmdLs(args []string) error {
 		}
 	}
 	for _, f := range s.objects {
+		if st.Tombstoned(f.id) {
+			fmt.Fprintf(a.stderr, "warning: %s was deleted but its file is still there; run `ndes rm %s` to finish\n", f.id, f.id)
+			if *jsonFlag {
+				js.rec("warning", "code", "tombstoned", "id", f.id.String())
+			}
+			continue
+		}
 		info, err := readObjectInfo(v, f, keys)
 		if err != nil {
 			problems++
@@ -541,7 +584,11 @@ func (a *app) cmdGet(args []string) error {
 		return err
 	}
 	defer keys.Wipe()
-	t, err := a.openTarget(v, pos[0], keys)
+	_, st, err := a.vaultState(v, keys)
+	if err != nil {
+		return err
+	}
+	t, err := a.openTarget(v, pos[0], keys, st)
 	if err != nil {
 		return err
 	}
@@ -612,8 +659,11 @@ func checkDefaultName(name string) error {
 
 // openTarget resolves a file_id or a path inside the vault and opens the
 // object once.
-func (a *app) openTarget(v *dirHandle, arg string, keys *core.VaultKeys) (*openedTarget, error) {
+func (a *app) openTarget(v *dirHandle, arg string, keys *core.VaultKeys, st *core.State) (*openedTarget, error) {
 	open := func(f vaultFile) (*openedTarget, error) {
+		if st.Tombstoned(f.id) {
+			return nil, fmt.Errorf("%w: %s was deleted", core.ErrTombstoned, f.id)
+		}
 		file, size, err := v.openFileRel(f.rel)
 		if err != nil {
 			return nil, err
@@ -631,6 +681,9 @@ func (a *app) openTarget(v *dirHandle, arg string, keys *core.VaultKeys) (*opene
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("no object with id %s", id)
 		}
+		if errors.Is(err, core.ErrTombstoned) {
+			return nil, err
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", rel, err)
 		}
@@ -644,6 +697,9 @@ func (a *app) openTarget(v *dirHandle, arg string, keys *core.VaultKeys) (*opene
 	var matches []*openedTarget
 	unreadable := 0
 	for _, f := range s.objects {
+		if st.Tombstoned(f.id) {
+			continue
+		}
 		t, err := open(f)
 		if err != nil {
 			unreadable++
@@ -675,9 +731,12 @@ func (a *app) openTarget(v *dirHandle, arg string, keys *core.VaultKeys) (*opene
 
 func (a *app) cmdIngest(args []string) error {
 	fs := a.flags("ingest", true, false)
-	inboxFlag := fs.String("inbox", "", "inbox directory (default <vault>/inbox)")
+	inboxFlag := fs.String("inbox", "", "directory of inbox files (.inb) to ingest")
 	if _, err := parse(fs, args, 0, 0); err != nil {
 		return err
+	}
+	if *inboxFlag == "" {
+		return errors.New("ingest: --inbox <dir> is required (a vault has no inbox; ndes pull ingests from the server directly)")
 	}
 	v, err := a.openVault(a.vaultDir())
 	if err != nil {
@@ -686,14 +745,7 @@ func (a *app) cmdIngest(args []string) error {
 	defer v.Close()
 	// The inbox is opened before the prompt too; inbox files are opened and
 	// deleted relative to this handle.
-	var inboxD *dirHandle
-	relPrefix := core.InboxDir
-	if *inboxFlag == "" {
-		inboxD, err = v.openSub(core.InboxDir)
-	} else {
-		inboxD, err = openDir(*inboxFlag)
-		relPrefix = *inboxFlag
-	}
+	inboxD, err := openDir(*inboxFlag)
 	if err != nil {
 		return err
 	}
@@ -703,11 +755,15 @@ func (a *app) cmdIngest(args []string) error {
 		return err
 	}
 	defer keys.Wipe()
-	s, err := scanInboxDir(inboxD, relPrefix)
+	_, st, err := a.vaultState(v, keys)
 	if err != nil {
 		return err
 	}
-	var ingested, already, failed int
+	s, err := scanInboxDir(inboxD, *inboxFlag)
+	if err != nil {
+		return err
+	}
+	var ingested, already, replays, failed int
 	report := func(msg string) {
 		failed++
 		fmt.Fprintf(a.stderr, "error: %s\n", msg)
@@ -716,72 +772,117 @@ func (a *app) cmdIngest(args []string) error {
 		report(u + " (kept)")
 	}
 	for _, f := range s.inbox {
-		result, err := ingestOne(v, inboxD, f, keys)
+		result, err := ingestFile(v, inboxD, f, keys, st)
 		switch {
-		case errors.Is(err, core.ErrAuth):
-			report(fmt.Sprintf("%s: not authentic (made without this vault's K_auth, or damaged): %v (inbox file kept)", display(f.rel), err))
 		case err != nil:
-			report(fmtProblem(f.rel, err) + " (inbox file kept)")
-		case result == "already":
+			report(ingestProblem(f.rel, err) + " (inbox file kept)")
+			continue
+		case result == ingestReplay:
+			replays++
+			fmt.Fprintf(a.stderr, "warning: %s: a replay of a deleted file (its object has a tombstone); removed\n", display(f.rel))
+		case result == ingestAlready:
 			already++
 		default:
 			ingested++
 		}
+		if err := inboxD.unlink(f.name); err != nil {
+			fmt.Fprintf(a.stderr, "warning: %s: %v\n", display(f.rel), err)
+		}
 	}
-	fmt.Fprintf(a.stdout, "ingested %d, already ingested %d, failed %d\n", ingested, already, failed)
+	fmt.Fprintf(a.stdout, "ingested %d, already ingested %d, replays removed %d, failed %d\n", ingested, already, replays, failed)
 	if failed > 0 {
 		return fmt.Errorf("%d inbox file(s) could not be ingested", failed)
 	}
 	return nil
 }
 
-// ingestOne ingests one inbox file (SPEC 6.3). The inbox file is deleted
-// only after the object has been read back from its final path and fully
-// authenticated, or when the existing object is its ingest result.
-func ingestOne(v, inboxD *dirHandle, f vaultFile, keys *core.VaultKeys) (string, error) {
-	rel := core.ObjectPath(f.id)
-	inName := f.name
-	in, inSize, err := inboxD.openFile(inName)
+// ingestProblem words an ingest failure.
+func ingestProblem(rel string, err error) string {
+	switch {
+	case errors.Is(err, core.ErrUnknownDevice):
+		return fmtProblem(rel, fmt.Errorf("%w (add the device with ndes device add, or it was never paired)", err))
+	case errors.Is(err, core.ErrDeviceRevoked):
+		return fmtProblem(rel, fmt.Errorf("%w (sent by a revoked device)", err))
+	case errors.Is(err, core.ErrAuth):
+		return fmtProblem(rel, fmt.Errorf("not authentic (not sealed with its device's key, or damaged): %w", err))
+	}
+	return fmtProblem(rel, err)
+}
+
+type ingestResult int
+
+const (
+	ingestNew     ingestResult = iota + 1
+	ingestAlready              // the object exists and is this file's ingest result
+	ingestReplay               // the ingest id has a tombstone: nothing written
+)
+
+// ingestFile ingests the inbox file f in inboxD.
+func ingestFile(v, inboxD *dirHandle, f vaultFile, keys *core.VaultKeys, st *core.State) (ingestResult, error) {
+	in, inSize, err := inboxD.openFile(f.name)
 	if err != nil {
-		return "", err
+		return 0, err
 	}
 	defer in.Close()
+	return ingestOne(v, in, inSize, f.id, keys, st)
+}
+
+// ingestOne ingests one inbox file (SPEC 6.3) straight into objects/: the
+// object gets the id keys.IngestID(id) and is re-encrypted under a fresh
+// FK. It is read back from its final path and fully authenticated before
+// this returns ingestNew; only then may the caller delete the inbox file
+// (or the server's copy). An existing object at the ingest id counts only
+// if it is this file's ingest result (ingestAlready). A tombstoned ingest
+// id is a replay (ingestReplay); nothing is written.
+func ingestOne(v *dirHandle, in io.Reader, inSize int64, id core.FileID, keys *core.VaultKeys, st *core.State) (ingestResult, error) {
+	oid := keys.IngestID(id)
+	rel := core.ObjectPath(oid)
 	// objects/<xx>/ is opened from the vault's handle without following
 	// symlinks, and every step below happens relative to it (SPEC 8).
-	xx, name, err := objectsDirFor(v, f.id)
+	xx, name, err := objectsDirFor(v, oid)
 	if err != nil {
-		return "", err
+		return 0, err
 	}
 	defer xx.Close()
+	if st.Tombstoned(oid) {
+		// Only an authentic file from a known device counts as a replay.
+		if _, err := core.IngestInbox(bufio.NewReaderSize(in, core.StoredChunkSize), inSize, id, keys, st, io.Discard); errors.Is(err, core.ErrTombstoned) {
+			return ingestReplay, nil
+		} else if err != nil {
+			return 0, err
+		}
+		return 0, fmt.Errorf("%w: tombstoned but ingested", core.ErrConflict)
+	}
 	if _, err := xx.lstat(name); err == nil {
 		obj, objSize, err := xx.openFile(name)
 		if err != nil {
-			return "", fmt.Errorf("%w: existing %s: %v", core.ErrConflict, rel, err)
+			return 0, fmt.Errorf("%w: existing %s: %v", core.ErrConflict, rel, err)
 		}
 		defer obj.Close()
-		if err := core.CheckAlreadyIngested(in, inSize, obj, objSize, f.id, keys); err != nil {
-			return "", err
+		if err := core.CheckAlreadyIngested(in, inSize, obj, objSize, id, keys, st); err != nil {
+			return 0, err
 		}
-		in.Close()
-		return "already", inboxD.unlink(inName)
+		return ingestAlready, nil
 	}
 	err = writeAt(xx, name, writeOpts{}, func(w io.Writer) error {
 		bw := bufio.NewWriterSize(w, core.StoredChunkSize)
-		if _, err := core.IngestInbox(bufio.NewReaderSize(in, core.StoredChunkSize), inSize, f.id, keys, bw); err != nil {
+		if _, err := core.IngestInbox(bufio.NewReaderSize(in, core.StoredChunkSize), inSize, id, keys, st, bw); err != nil {
 			return err
 		}
 		return bw.Flush()
 	})
+	if errors.Is(err, core.ErrTombstoned) {
+		return ingestReplay, nil
+	}
 	if err != nil {
-		return "", err
+		return 0, err
 	}
-	// Read the object back from its final place before deleting the inbox file.
-	if err := verifyObjectAt(xx, name, f.id, keys); err != nil {
+	// Read the object back from its final place before the inbox file goes.
+	if err := verifyObjectAt(xx, name, oid, keys); err != nil {
 		xx.unlink(name)
-		return "", fmt.Errorf("read-back of %s failed, object removed: %w", rel, err)
+		return 0, fmt.Errorf("read-back of %s failed, object removed: %w", rel, err)
 	}
-	in.Close()
-	return "ingested", inboxD.unlink(inName)
+	return ingestNew, nil
 }
 
 func verifyObjectAt(d *dirHandle, name string, id core.FileID, keys *core.VaultKeys) error {
@@ -814,6 +915,7 @@ func (a *app) cmdVerify(args []string) error {
 	if err != nil {
 		return err
 	}
+	st, recordProblems := loadState(v, s, keys)
 	w := bufio.NewWriter(a.stdout)
 	defer w.Flush()
 	problems := 0
@@ -827,47 +929,40 @@ func (a *app) cmdVerify(args []string) error {
 	for _, u := range s.unexpected {
 		problem(u)
 	}
+	for _, p := range recordProblems {
+		problem(p)
+	}
 	// Paths that differ only in normalization form coexist (SPEC 5.2).
 	byNFC := map[string]map[string]bool{}
-	check := func(f vaultFile, verify func(io.Reader, int64) (core.Metadata, error)) {
+	for _, f := range s.objects {
+		if st.Tombstoned(f.id) {
+			fmt.Fprintf(w, "warn  %s: deleted (tombstone) but still present; run ndes rm %s\n", display(f.rel), f.id)
+			continue
+		}
 		r, size, err := v.openFileRel(f.rel)
 		var meta core.Metadata
 		if err == nil {
-			meta, err = verify(bufio.NewReaderSize(r, core.StoredChunkSize), size)
+			meta, err = core.VerifyObject(bufio.NewReaderSize(r, core.StoredChunkSize), size, f.id, keys)
 			r.Close()
 		}
 		switch {
-		case errors.Is(err, core.ErrAuth) && strings.HasPrefix(f.rel, core.InboxDir+"/"):
-			problem(fmtProblem(f.rel, fmt.Errorf("not authentic or damaged: %w", err)))
 		case err != nil:
 			problem(fmtProblem(f.rel, err))
+			continue
 		case !meta.IsNFC():
 			fmt.Fprintf(w, "warn  %s: name or dir is not NFC (readable; written by another tool?)\n", display(f.rel))
 		}
-	}
-	for _, f := range s.objects {
-		check(f, func(r io.Reader, size int64) (core.Metadata, error) {
-			meta, err := core.VerifyObject(r, size, f.id, keys)
-			if err == nil {
-				p := logicalPath(meta)
-				k := norm.NFC.String(p)
-				if byNFC[k] == nil {
-					byNFC[k] = map[string]bool{}
-				}
-				byNFC[k][p] = true
-			}
-			return meta, err
-		})
+		p := logicalPath(meta)
+		k := norm.NFC.String(p)
+		if byNFC[k] == nil {
+			byNFC[k] = map[string]bool{}
+		}
+		byNFC[k][p] = true
 	}
 	for k, forms := range byNFC {
 		if len(forms) > 1 {
 			fmt.Fprintf(w, "warn  %d files have paths that differ only in Unicode normalization (%s); get them by id\n", len(forms), display(k))
 		}
-	}
-	for _, f := range s.inbox {
-		check(f, func(r io.Reader, size int64) (core.Metadata, error) {
-			return core.VerifyInbox(r, size, f.id, keys)
-		})
 	}
 	for _, p := range s.partial {
 		fmt.Fprintf(w, "note  %s: incomplete write (ignored)\n", p)
@@ -875,7 +970,7 @@ func (a *app) cmdVerify(args []string) error {
 	for _, j := range s.junk {
 		fmt.Fprintf(w, "note  %s: OS junk (ignored)\n", j)
 	}
-	fmt.Fprintf(w, "checked %d object(s) and %d inbox file(s): %d problem(s), %d junk file(s) ignored\n", len(s.objects), len(s.inbox), problems, len(s.junk))
+	fmt.Fprintf(w, "checked %d object(s) and %d state record(s): %d problem(s), %d junk file(s) ignored\n", len(s.objects), len(s.records), problems, len(s.junk))
 	if err := w.Flush(); err != nil {
 		return err
 	}
@@ -885,12 +980,27 @@ func (a *app) cmdVerify(args []string) error {
 	return nil
 }
 
-func (a *app) cmdPasswd(args []string) error {
+// cmdPasswd sets a new passphrase. The new vault.json keeps the old one's
+// KDF cost (SPEC 4.4). A bound vault stays bound when the device secret
+// that its kid names is supplied (R3-02), also after unlocking with
+// --vault-key-stdin; --unbind is only for when that secret is unavailable
+// (the vault was opened with the recovery key on another Mac), and writes
+// it unbound. Under --vault-key-stdin, --expect-config-sha256 is required
+// (R3-01).
+func (a *app) cmdPasswd(args []string) (retErr error) {
 	fs := a.flags("passwd", true, true)
-	unbind := fs.Bool("unbind", false, "write the new vault.json unbound (a vault bound to a Mac, opened with the recovery key)")
+	unbind := fs.Bool("unbind", false, "write the new vault.json unbound (a bound vault whose device key is not available)")
+	jsonFlag := fs.Bool("json", false, "one JSON object per line (for the Mac app)")
+	js := jsonLines{a.stdout}
+	defer func() {
+		if *jsonFlag && retErr != nil {
+			js.rec("error", "code", rewriteErrCode(retErr))
+		}
+	}()
 	if _, err := parse(fs, args, 0, 0); err != nil {
 		return err
 	}
+	a.writesConfig = true
 	v, err := a.openVault(a.vaultDir())
 	if err != nil {
 		return err
@@ -901,28 +1011,22 @@ func (a *app) cmdPasswd(args []string) error {
 		return err
 	}
 	defer keys.Wipe()
+	var secret *core.DeviceSecret
+	switch c := a.config; {
+	case c.Bound && c.SecretMatches(a.deviceSecret):
+		if *unbind {
+			return errors.New("passwd: --unbind is for a bound vault whose device key is not available; with the device key, use ndes unbind (passphrase not changed)")
+		}
+		secret = a.deviceSecret
+	case c.Bound && !*unbind:
+		return fmt.Errorf("%w; passphrase not changed (supply this Mac's device key with --device-secret-stdin, or pass --unbind to set a new passphrase that works without it)", core.ErrDeviceBound)
+	}
 	pass, err := a.newPassphrase()
 	if err != nil {
 		return err
 	}
-	// The new file keeps the old one's version and cost (SPEC 4.4): raising
-	// the cost is upgrade-kdf's job, and needs the user's say-so (SPEC 4.6).
-	// A bound vault stays bound, which needs its device secret; without it
-	// (opened with the recovery key on another Mac) only --unbind writes it,
-	// as version 2 at the same cost (SPEC 4.7).
-	var data []byte
-	var secret *core.DeviceSecret
-	switch {
-	case a.config.Bound() && *unbind:
-		data, err = core.UnbindVaultKey(keys, pass, a.config)
-	case a.config.Bound():
-		if data, err = core.RewrapKeepingCost(keys, pass, a.config, a.deviceSecret); errors.Is(err, core.ErrDeviceBound) {
-			return fmt.Errorf("%w; passphrase not changed (pass --unbind to set a new passphrase that works without that Mac)", err)
-		}
-		secret = a.deviceSecret
-	default:
-		data, err = core.RewrapKeepingCost(keys, pass, a.config, nil)
-	}
+	// The same KDF cost, bound to secret or (--unbind, or never bound) not.
+	data, err := core.WrapVaultKey(keys, pass, a.config.KDF, secret)
 	if err != nil {
 		return err
 	}
@@ -935,7 +1039,7 @@ func (a *app) cmdPasswd(args []string) error {
 		return fmt.Errorf("%w; passphrase not changed, run passwd again", err)
 	}
 	sweepStaleTemps(v)
-	if err := a.showGeneratedPassphrase(pass, false); err != nil {
+	if err := a.showGeneratedPassphrase(pass, *jsonFlag); err != nil {
 		return err
 	}
 	if err := replaceConfigIfUnchanged(v, data, pass, secret, keys, a.configBytes); err != nil {
@@ -943,6 +1047,12 @@ func (a *app) cmdPasswd(args []string) error {
 			return fmt.Errorf("%w; passphrase not changed, run passwd again", err)
 		}
 		return fmt.Errorf("%w; passphrase not changed", err)
+	}
+	if *jsonFlag {
+		if err := js.rec("passwd", "bound", secret != nil, "config_sha256", configSHA256(data)); err != nil {
+			return err
+		}
+		return js.rec("end")
 	}
 	_, err = fmt.Fprintln(a.stdout, "Passphrase changed.")
 	return err
@@ -971,10 +1081,14 @@ func replaceConfigIfUnchanged(v *dirHandle, data []byte, pass string, secret *co
 func (a *app) cmdRecover(args []string) error {
 	fs := a.flags("recover", false, true)
 	force := fs.Bool("force", false, "replace an existing vault.json")
+	labelFlag := fs.String("device-label", "mac", "label of the device record written when no state record confirms the key")
 	unverifiedKey := fs.Bool("unverified-key", false, "write vault.json even if nothing in the vault can confirm the key")
 	pos, err := parse(fs, args, 1, 1)
 	if err != nil {
 		return err
+	}
+	if !core.ValidLabel(*labelFlag) {
+		return fmt.Errorf("%w: --device-label must be 1 to 32 letters, digits, '.', '_' or '-'", core.ErrMalformed)
 	}
 	v, err := a.openVault(pos[0])
 	if err != nil {
@@ -997,7 +1111,7 @@ func (a *app) cmdRecover(args []string) error {
 	if err != nil {
 		return err
 	}
-	samples := recoverySamples(v, s)
+	samples := vaultSamples(v, s)
 
 	// SPEC 4.5: check the key before asking for a passphrase.
 	rc, err := core.CheckRecoveryKey(rk, samples)
@@ -1009,8 +1123,8 @@ func (a *app) cmdRecover(args []string) error {
 	case err != nil:
 		return fmt.Errorf("%w; nothing written", err)
 	case rc.How == core.ChecksumOnly:
-		fmt.Fprintln(a.stderr, "warning: the vault has no objects or inbox files, so only the recovery key's checksum vouches for it")
-	case rc.How == core.VerifiedByObject && rc.Unwrapped < rc.Readable:
+		fmt.Fprintln(a.stderr, "warning: the vault has no state records or objects, so only the recovery key's checksum vouches for it")
+	case rc.Unwrapped < rc.Readable:
 		fmt.Fprintf(a.stderr, "note: %d of %d objects do not unwrap with this key; run verify after recovery\n", rc.Readable-rc.Unwrapped, rc.Readable)
 	}
 	verif := rc.How
@@ -1043,11 +1157,17 @@ func (a *app) cmdRecover(args []string) error {
 	if err := replaceConfig(v, data, pass, keys); err != nil {
 		return err
 	}
+	if rc.Records == 0 {
+		// No state record opens with this key: write one, so the vault key
+		// can be checked from now on (SPEC 4.3, 4.5).
+		if _, err := writeRecord(v, keys, core.Record{Type: core.RecordDevice, Device: core.NewDeviceID(), Label: *labelFlag, Created: time.Now().UnixNano()}); err != nil {
+			fmt.Fprintf(a.stderr, "warning: vault.json is rebuilt, but no device record could be written (%v); the app cannot unlock with the vault key until one exists\n", err)
+		}
+	}
 	how := map[core.Verification]string{
-		core.VerifiedByObject: "verified against an object",
-		core.VerifiedByInbox:  "verified against an inbox file",
-		core.Unverifiable:     "NOT verified (--unverified-key)",
-		core.ChecksumOnly:     "checked by its checksum only",
+		core.Verified:     "verified against the vault's files",
+		core.Unverifiable: "NOT verified (--unverified-key)",
+		core.ChecksumOnly: "checked by its checksum only",
 	}[verif]
 	if _, err := fmt.Fprintf(a.stdout, "vault.json rebuilt from the recovery key (%s).\n", how); err != nil {
 		return err
@@ -1056,51 +1176,6 @@ func (a *app) cmdRecover(args []string) error {
 		_, err = fmt.Fprintln(a.stdout, "Run `ndes ls`. If every file fails with an authentication error, the key was probably wrong: run recover again with the right key and --force. If only some files fail, those objects may be damaged: run `ndes verify`.")
 	}
 	return err
-}
-
-// recoverySamples reads the start of every object and inbox file. A file
-// that cannot be opened still counts, as an unreadable one (SPEC 4.5).
-func recoverySamples(v *dirHandle, s *scan) core.RecoverySamples {
-	var out core.RecoverySamples
-	for _, f := range s.objects {
-		p, size := readPrefix(v, f.rel, 86)
-		out.Objects = append(out.Objects, core.ObjectSample{Prefix: p, Size: size, ID: f.id})
-	}
-	// L1: inbox files are the ones a host can plant by the thousand, so only their size is kept;
-	// the prefix is read into one shared buffer when the key is checked and dropped again.
-	for _, f := range s.inbox {
-		size := fileSize(v, f.rel)
-		rel := f.rel
-		out.Inbox = append(out.Inbox, core.InboxSample{Size: size, ID: f.id, Load: func(buf []byte) []byte {
-			return readPrefixInto(v, rel, buf)
-		}})
-	}
-	return out
-}
-
-// fileSize is the size of a regular vault file, 0 if it cannot be opened.
-func fileSize(v *dirHandle, rel string) int64 {
-	r, size, err := v.openFileRel(rel)
-	if err != nil {
-		return 0
-	}
-	r.Close()
-	return size
-}
-
-// readPrefixInto fills buf with the start of a regular vault file and returns the filled
-// part, or nil if the file cannot be read. It allocates nothing that outlives the call.
-func readPrefixInto(v *dirHandle, rel string, buf []byte) []byte {
-	r, _, err := v.openFileRel(rel)
-	if err != nil {
-		return nil
-	}
-	defer r.Close()
-	k, err := io.ReadFull(r, buf)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return nil
-	}
-	return buf[:k]
 }
 
 // readPrefix returns up to the first n bytes of a regular vault file and its
@@ -1119,39 +1194,11 @@ func readPrefix(v *dirHandle, rel string, n int) ([]byte, int64) {
 	return b[:k], size
 }
 
-func (a *app) cmdServerConfig(args []string) error {
-	fs := a.flags("server-config", true, false)
-	if _, err := parse(fs, args, 0, 0); err != nil {
-		return err
-	}
-	v, err := a.openVault(a.vaultDir())
-	if err != nil {
-		return err
-	}
-	defer v.Close()
-	keys, err := a.unlock(v)
-	if err != nil {
-		return err
-	}
-	defer keys.Wipe()
-	// A redirect to a regular file gets mode 0600 before the secret is written.
-	if f, ok := a.stdout.(*os.File); ok {
-		if st, err := f.Stat(); err == nil && st.Mode().IsRegular() {
-			if err := f.Chmod(0o600); err != nil {
-				return fmt.Errorf("could not restrict the output file to mode 0600: %w", err)
-			}
-		}
-	}
-	fmt.Fprintln(a.stderr, "warning: k_auth is a secret. Give it only to the inbox server: anyone holding it can add files that ingest accepts as authentic, and it cannot be rotated in v1. It cannot decrypt anything.")
-	b64 := base64.StdEncoding
-	_, err = fmt.Fprintf(a.stdout, "inbox_pub: %s\nk_auth: %s\n", b64.EncodeToString(keys.InboxPub[:]), b64.EncodeToString(keys.InboxAuth[:]))
-	return err
-}
-
 // cmdRecoveryKey prints the recovery key of an unlocked vault. The key is VK in
 // another encoding (SPEC 3), so nothing extra is stored to show it again. The
 // Mac app runs it with --json once per unlock and hands the key back with
-// --vault-key-stdin for the rest of the session (SPEC 4.6).
+// --vault-key-stdin for the rest of the session, with config_sha256 as the
+// --expect-config-sha256 pin of commands that write vault.json (R3-01).
 func (a *app) cmdRecoveryKey(args []string) (retErr error) {
 	fs := a.flags("recovery-key", true, false)
 	jsonFlag := fs.Bool("json", false, "one JSON object per line (for the Mac app)")
@@ -1175,7 +1222,7 @@ func (a *app) cmdRecoveryKey(args []string) (retErr error) {
 	}
 	defer keys.Wipe()
 	if *jsonFlag {
-		if err := js.rec("recovery-key", "key", core.EncodeRecoveryKey(keys.VK), "kdf_upgrade_available", a.kdfUpgradeAvailable()); err != nil {
+		if err := js.rec("recovery-key", "key", core.EncodeRecoveryKey(keys.VK), "config_sha256", configSHA256(a.configBytes)); err != nil {
 			return err
 		}
 		return js.rec("end")

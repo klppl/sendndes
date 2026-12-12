@@ -31,17 +31,19 @@ func (h *hexBytes) UnmarshalJSON(b []byte) error {
 }
 
 type vectorFile struct {
-	RecoveryKeys []recoveryVector `json:"recovery_keys"`
 	Format       string           `json:"format"`
+	RecoveryKeys []recoveryVector `json:"recovery_keys"`
 	Vault        vaultVector      `json:"vault"`
-	VaultV2      vaultV2Vector    `json:"vault_v2"`
-	VaultV3      vaultV3Vector    `json:"vault_v3_bound"`
+	VaultBound   boundVector      `json:"vault_bound"`
+	Devices      []deviceVector   `json:"devices"`
+	State        []recordVector   `json:"state"`
 	Objects      []objectVector   `json:"objects"`
 	Inbox        []inboxVector    `json:"inbox"`
 	Metadata     []metadataVector `json:"metadata"`
 	Negative     []negativeVector `json:"negative"`
 }
 
+// vaultVector is the unbound vault.json and every key derived from its VK.
 type vaultVector struct {
 	File               string   `json:"file"`
 	Passphrase         string   `json:"passphrase"`
@@ -56,43 +58,30 @@ type vaultVector struct {
 	ConfigAAD          hexBytes `json:"config_aad"`
 	WrappedVK          hexBytes `json:"wrapped_vk"`
 	KWrap              hexBytes `json:"k_wrap"`
-	KAuth              hexBytes `json:"k_auth"`
+	KState             hexBytes `json:"k_state"`
 	InboxPrivUnclamped hexBytes `json:"inbox_priv_unclamped"`
 	InboxPriv          hexBytes `json:"inbox_priv"`
 	InboxPub           hexBytes `json:"inbox_pub"`
 	RecoveryKey        string   `json:"recovery_key"`
 	RecoveryChecksum   hexBytes `json:"recovery_checksum"`
 	VaultJSONHex       hexBytes `json:"vault_json_hex"`
-	// The same passphrase in NFD and NFC must give the same KEK (with Salt).
+	// The same passphrase in NFD and NFC must give the same Argon2id output
+	// (with these parameters, cheaper than a vault's: this is a KDF vector,
+	// not a vault.json).
 	PassphraseNormalization struct {
-		NFD hexBytes `json:"nfd_hex"`
-		NFC hexBytes `json:"nfc_hex"`
-		KEK hexBytes `json:"kek"`
+		NFD  hexBytes `json:"nfd_hex"`
+		NFC  hexBytes `json:"nfc_hex"`
+		Salt hexBytes `json:"salt"`
+		T    int      `json:"t"`
+		MKiB int      `json:"m_kib"`
+		KEK  hexBytes `json:"kek"`
 	} `json:"passphrase_normalization"`
 }
 
-// vaultV2Vector is a version 2 vault.json (SPEC 4.2) for the same VK as the
-// v1 vault, with KDF parameters other than the v1 ones.
-type vaultV2Vector struct {
-	File         string   `json:"file"`
-	Passphrase   string   `json:"passphrase"`
-	Salt         hexBytes `json:"salt"`
-	T            int      `json:"t"`
-	MKiB         int      `json:"m_kib"`
-	P            int      `json:"p"`
-	KEK          hexBytes `json:"kek"`
-	VK           hexBytes `json:"vk"`
-	WrapNonce    hexBytes `json:"wrap_nonce"`
-	ConfigAAD    hexBytes `json:"config_aad"`
-	WrappedVK    hexBytes `json:"wrapped_vk"`
-	InboxPub     hexBytes `json:"inbox_pub"`
-	VaultJSONHex hexBytes `json:"vault_json_hex"`
-}
-
-// vaultV3Vector is a version 3 (device-bound) vault.json (SPEC 4.7) for the
-// same VK. ArgonOut is Argon2id(passphrase); KEK is HKDF of it with the
-// device secret as salt.
-type vaultV3Vector struct {
+// boundVector is a device-bound vault.json (SPEC 4.7) for the same VK.
+// ArgonOut is Argon2id(passphrase); KEK is HKDF of it with the device secret
+// as salt.
+type boundVector struct {
 	File         string   `json:"file"`
 	Passphrase   string   `json:"passphrase"`
 	DeviceSecret hexBytes `json:"device_secret"`
@@ -107,8 +96,32 @@ type vaultV3Vector struct {
 	WrapNonce    hexBytes `json:"wrap_nonce"`
 	ConfigAAD    hexBytes `json:"config_aad"`
 	WrappedVK    hexBytes `json:"wrapped_vk"`
-	InboxPub     hexBytes `json:"inbox_pub"`
 	VaultJSONHex hexBytes `json:"vault_json_hex"`
+}
+
+// deviceVector is K_auth_d for one device_id (SPEC 3).
+type deviceVector struct {
+	DeviceID hexBytes `json:"device_id"`
+	Label    string   `json:"label"`
+	KAuth    hexBytes `json:"k_auth"`
+}
+
+// recordVector is one state record (SPEC 4.8). Together the records of
+// vectors.json are the vault state that the inbox vectors are ingested with.
+type recordVector struct {
+	Description string   `json:"description"`
+	File        string   `json:"file"`
+	Path        string   `json:"path"`
+	RecordID    hexBytes `json:"record_id"`
+	Nonce       hexBytes `json:"nonce"`
+	AAD         hexBytes `json:"aad"`
+	Plaintext   hexBytes `json:"plaintext"`
+	FileHex     hexBytes `json:"file_hex"`
+	Type        string   `json:"type"` // device, revoke, tombstone
+	DeviceID    hexBytes `json:"device_id,omitempty"`
+	Label       string   `json:"label,omitempty"`
+	Created     string   `json:"created,omitempty"` // decimal
+	ObjectID    hexBytes `json:"object_id,omitempty"`
 }
 
 // metaFields gives metadata values: strings as UTF-8 hex, integers as
@@ -198,20 +211,26 @@ type objectVector struct {
 
 type inboxVector struct {
 	encryptedFile
+	DeviceID hexBytes `json:"device_id"`
 	InboxPub hexBytes `json:"inbox_pub"`
 	EphPriv  hexBytes `json:"eph_priv"`
 	EphPub   hexBytes `json:"eph_pub"`
 	DH       hexBytes `json:"dh"`
-	KAuth    hexBytes `json:"k_auth"`
-	HKDFIKM  hexBytes `json:"hkdf_ikm"` // DH | K_auth
-	HKDFSalt hexBytes `json:"hkdf_salt"`
-	Ingest   struct {
-		File       string   `json:"file"`
-		FileSHA256 hexBytes `json:"file_sha256"`
-		WrapNonce  hexBytes `json:"wrap_nonce"`
-		WrapAAD    hexBytes `json:"wrap_aad"`
-		WrappedFK  hexBytes `json:"wrapped_fk"`
-		Header     hexBytes `json:"header"`
+	KAuth    hexBytes `json:"k_auth"`    // K_auth_d of the sender
+	HKDFIKM  hexBytes `json:"hkdf_ikm"`  // DH | K_auth_d
+	HKDFSalt hexBytes `json:"hkdf_salt"` // eph_pub | inbox_pub | device_id
+	// Ingest is the object ingest writes, with fixed FK and nonces.
+	Ingest struct {
+		ObjectID      hexBytes   `json:"object_id"`
+		Path          string     `json:"path"`
+		File          string     `json:"file"`
+		FileSHA256    hexBytes   `json:"file_sha256"`
+		FK            hexBytes   `json:"fk"`
+		WrapNonce     hexBytes   `json:"wrap_nonce"`
+		MetaNonce     hexBytes   `json:"meta_nonce"`
+		Meta          metaFields `json:"meta"`
+		MetaPlaintext hexBytes   `json:"meta_plaintext"`
+		Header        hexBytes   `json:"header"`
 	} `json:"ingest"`
 }
 
@@ -235,9 +254,9 @@ type metadataVector struct {
 type negativeVector struct {
 	Name          string   `json:"name"`
 	Description   string   `json:"description"`
-	Kind          string   `json:"kind"` // vault, object, inbox
+	Kind          string   `json:"kind"` // vault, object, inbox, record
 	File          string   `json:"file"`
-	Path          string   `json:"path,omitempty"` // vault path for object and inbox cases
+	Path          string   `json:"path,omitempty"` // object: vault path; inbox: file name; record: vault path
 	Passphrase    string   `json:"passphrase,omitempty"`
 	DeviceSecret  hexBytes `json:"device_secret,omitempty"` // vault cases: this device's secret, if any
 	MetaPlaintext hexBytes `json:"meta_plaintext,omitempty"`
@@ -247,15 +266,17 @@ type negativeVector struct {
 // errorClasses maps the "expect" and "error" strings in vectors.json to the
 // package's error classes.
 var errorClasses = map[string]error{
-	"malformed":          ErrMalformed,
-	"unsupported":        ErrUnsupported,
-	"auth":               ErrAuth,
-	"metadata":           ErrMetadata,
-	"wrong_passphrase":   ErrWrongPassphrase,
-	"inbox_key_mismatch": ErrInboxKeyMismatch,
-	"path":               ErrPathMismatch,
-	"recovery_typo":      ErrRecoveryKeyTypo,
-	"device_bound":       ErrDeviceBound,
+	"malformed":        ErrMalformed,
+	"unsupported":      ErrUnsupported,
+	"auth":             ErrAuth,
+	"metadata":         ErrMetadata,
+	"wrong_passphrase": ErrWrongPassphrase,
+	"unknown_device":   ErrUnknownDevice,
+	"revoked_device":   ErrDeviceRevoked,
+	"tombstoned":       ErrTombstoned,
+	"path":             ErrPathMismatch,
+	"recovery_typo":    ErrRecoveryKeyTypo,
+	"device_bound":     ErrDeviceBound,
 }
 
 func errorClass(err error) string {

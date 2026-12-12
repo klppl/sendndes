@@ -13,9 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"path"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -37,15 +35,13 @@ type pullOpts struct {
 	ioTimeout        time.Duration
 }
 
-var (
-	pullPartRE        = regexp.MustCompile(`^\.ndes-[0-9a-f]{16}\.part$`)
-	pullTestTransport http.RoundTripper // set only by in-process tests
-)
+var pullTestTransport http.RoundTripper // set only by in-process tests
 
 func (a *app) cmdPull(args []string) error {
 	fs := a.flags("pull", true, false)
 	serverFlag := fs.String("server", "", "ndesd server base URL (or $NDES_SERVER)")
 	tokenFileFlag := fs.String("token-file", "", "file containing the bearer token")
+	tokenStdin := fs.Bool("token-stdin", false, "read the bearer token from stdin, after the passphrase or key lines")
 	allowInsecure := fs.Bool("allow-insecure-http", false, "allow plain HTTP to a non-loopback, non-Tailscale host")
 	maxDownloadBytes := fs.Int64("max-download-bytes", defaultMaxPullDownloadBytes, "maximum size in bytes per downloaded inbox file")
 	maxTotalBytes := fs.Int64("max-total-bytes", defaultMaxPullTotalBytes, "maximum total bytes downloaded in one pull")
@@ -96,21 +92,20 @@ func (a *app) cmdPull(args []string) error {
 	if err := checkTailscaleRoute(baseURL, extraIfaces); err != nil {
 		return fail("route", fmt.Errorf("pull: %w", err))
 	}
-	if *tokenFileFlag == "" {
-		return fail("token-file", errors.New("pull: --token-file is required"))
+	var token string
+	switch {
+	case (*tokenFileFlag == "") == !*tokenStdin:
+		return fail("token-file", errors.New("pull: needs exactly one of --token-file and --token-stdin"))
+	case *tokenStdin:
+		// L2: the token is the last stdin line, so every secret before it
+		// (device key, passphrase or vault key) comes from stdin too.
+		a.passStdin = true
+	default:
+		if token, err = readPullTokenFile(*tokenFileFlag); err != nil {
+			return fail("token-file", fmt.Errorf("pull: %w", err))
+		}
 	}
-	token, err := readPullTokenFile(*tokenFileFlag)
-	if err != nil {
-		return fail("token-file", fmt.Errorf("pull: %w", err))
-	}
-	if *jsonFlag {
-		// The token file has been read and closed; no network request yet.
-		js.rec("started")
-	}
-	defer func() {
-		// Strings are immutable in Go, but we keep token scoped to cmdPull.
-		token = ""
-	}()
+	defer func() { token = "" }()
 
 	// Open the vault directory once before any passphrase prompt (SPEC 8).
 	v, err := a.openVault(a.vaultDir())
@@ -118,22 +113,28 @@ func (a *app) cmdPull(args []string) error {
 		return fail("", err)
 	}
 	defer v.Close()
-
-	inboxD, err := v.openSub(core.InboxDir)
-	if err != nil {
-		return fail("vault-unreadable", err)
-	}
-	defer inboxD.Close()
-
-	// Recommendation #4 (D-R2): clean up stale .ndes-*.part files in <vault>/inbox/
-	// left by any earlier crashed pull before prompting or downloading.
-	cleanStaleInboxParts(inboxD)
-
 	keys, err := a.unlock(v)
 	if err != nil {
 		return fail("", err)
 	}
 	defer keys.Wipe()
+	if *tokenStdin {
+		line, err := a.readSecret("")
+		if err == nil {
+			token, err = checkPullToken(line)
+		}
+		if err != nil {
+			return fail("token-file", fmt.Errorf("pull: --token-stdin: %w", err))
+		}
+	}
+	if *jsonFlag {
+		// The token has been read; no network request yet.
+		js.rec("started")
+	}
+	_, st, err := a.vaultState(v, keys)
+	if err != nil {
+		return fail("vault-unreadable", err)
+	}
 
 	var rt http.RoundTripper = newPullTransport(opts.ioTimeout)
 	if pullTestTransport != nil {
@@ -153,6 +154,9 @@ func (a *app) cmdPull(args []string) error {
 		return fail("", fmt.Errorf("pull: %w", err))
 	}
 
+	// Downloads go to a private temp directory outside the vault and are
+	// ingested from there straight into objects/: nothing unauthenticated,
+	// and no inbox file, ever enters the synced vault (SPEC 6.3).
 	scratch, err := os.MkdirTemp("", "ndes-pull-") // 0700, unpredictable name, local temp (not the vault)
 	if err != nil {
 		return fail("", fmt.Errorf("pull: %w", err))
@@ -161,7 +165,7 @@ func (a *app) cmdPull(args []string) error {
 	defer func() { removeHook(); os.RemoveAll(scratch) }()
 	totalLeft := opts.maxTotalBytes
 
-	var ingested, already, failed, deleteFailed int
+	var ingested, already, replays, failed, deleteFailed int
 	// report counts a failed file; typ/id/code feed the --json record (id ""
 	// when the server's id was not valid).
 	report := func(msg, typ, id, code string) {
@@ -187,52 +191,57 @@ func (a *app) cmdPull(args []string) error {
 			report(fmt.Sprintf("server returned invalid file_id %s: %v", display(idStr), err), "error", "", "invalid-id")
 			continue
 		}
-		inName := core.InboxName(id)
-		rel := path.Join(core.InboxDir, inName)
+		rel := core.InboxName(id)
 		// H1: the route can change after sleep; check again before each file and never
 		// fall back to another route.
 		if err := checkTailscaleRoute(baseURL, extraIfaces); err != nil {
 			return fail("route", fmt.Errorf("pull: %w (this and the remaining files stay on the server)", err))
 		}
-
-		// M2: a download is authenticated in a private temp directory outside the
-		// vault first. Only a file that passes is copied into <vault>/inbox/. A file
-		// already in the inbox (an earlier run, or `ndes ingest` input) is used as is.
-		if _, lerr := inboxD.lstat(inName); errors.Is(lerr, os.ErrNotExist) {
-			if totalLeft <= 0 {
-				report(fmt.Sprintf("%s: --max-total-bytes (%d) reached; remaining files stay on the server", display(rel), opts.maxTotalBytes), "error", id.String(), "too-large")
-				break
-			}
-			n, err := fetchAuthenticated(client, baseURL, token, id, keys, inboxD, inName, scratch, opts, totalLeft)
-			totalLeft -= n
-			if errors.Is(err, errNotAuthentic) {
-				report(fmt.Sprintf("%s: not authentic (made without this vault's K_auth, or damaged): %v (left on the server, nothing stored in the vault)", display(rel), err), "not-authentic", id.String(), "")
-				continue
-			}
-			if err != nil {
-				report(fmt.Sprintf("%s: download failed: %v", display(rel), err), "error", id.String(), "download")
-				continue
-			}
-		} else if lerr != nil {
-			report(fmt.Sprintf("%s: %v", display(rel), lerr), "error", id.String(), "local")
+		if totalLeft <= 0 {
+			report(fmt.Sprintf("%s: --max-total-bytes (%d) reached; remaining files stay on the server", display(rel), opts.maxTotalBytes), "error", id.String(), "too-large")
+			break
+		}
+		f, n, err := fetchToScratch(client, baseURL, token, id, scratch, opts, totalLeft)
+		totalLeft -= n
+		if err != nil {
+			report(fmt.Sprintf("%s: download failed: %v", display(rel), err), "error", id.String(), "download")
 			continue
 		}
-
-		// Authenticate and ingest into <vault>/objects/<xx>/<id>.obj (with
-		// read-back verification or CheckAlreadyIngested, SPEC 6.3).
-		f := vaultFile{rel: rel, name: inName, id: id}
-		result, err := ingestOne(v, inboxD, f, keys)
+		// Authenticate the whole download before anything is written in the
+		// vault, so a rogue server leaves no trace there (not even a prefix
+		// directory).
+		_, err = core.VerifyInbox(bufio.NewReaderSize(f, core.StoredChunkSize), n, id, keys, st)
+		if err == nil {
+			_, err = f.Seek(0, io.SeekStart)
+		}
+		var result ingestResult
+		if err == nil {
+			result, err = ingestOne(v, f, n, id, keys, st)
+		}
+		f.Close()
 		switch {
-		case errors.Is(err, core.ErrAuth):
-			report(fmt.Sprintf("%s: not authentic (made without this vault's K_auth, or damaged): %v (inbox file kept, not deleted from server)", display(rel), err), "not-authentic", id.String(), "")
+		case errors.Is(err, core.ErrAuth), errors.Is(err, core.ErrMalformed), errors.Is(err, core.ErrUnsupported), errors.Is(err, core.ErrPathMismatch):
+			report(fmtProblem(rel, fmt.Errorf("not authentic (not sealed with a paired device's key, or damaged): %w", err))+" (left on the server, nothing stored in the vault)", "not-authentic", id.String(), "")
+			continue
+		case errors.Is(err, core.ErrUnknownDevice):
+			report(ingestProblem(rel, err)+" (left on the server)", "error", id.String(), "unknown-device")
+			continue
+		case errors.Is(err, core.ErrDeviceRevoked):
+			report(ingestProblem(rel, err)+" (left on the server)", "error", id.String(), "revoked-device")
 			continue
 		case errors.Is(err, core.ErrConflict):
-			report(fmtProblem(rel, err)+" (inbox file kept, not deleted from server)", "conflict", id.String(), "")
+			report(fmtProblem(rel, err)+" (left on the server)", "conflict", id.String(), "")
 			continue
 		case err != nil:
-			report(fmtProblem(rel, err)+" (inbox file kept, not deleted from server)", "error", id.String(), "ingest")
+			report(fmtProblem(rel, err)+" (left on the server)", "error", id.String(), "ingest")
 			continue
-		case result == "already":
+		case result == ingestReplay:
+			replays++
+			fmt.Fprintf(a.stderr, "warning: %s: a replay of a deleted file (its object has a tombstone); deleting it from the server\n", id)
+			if *jsonFlag {
+				js.rec("replay", "id", id.String())
+			}
+		case result == ingestAlready:
 			already++
 			if *jsonFlag {
 				js.rec("already-ingested", "id", id.String())
@@ -245,8 +254,9 @@ func (a *app) cmdPull(args []string) error {
 		}
 
 		// CRITICAL GATE (SPEC 6.3, 8): DELETE /inbox/{id} on the server is called
-		// ONLY after ingestOne has succeeded with nil error (meaning either
-		// verified read-back of the new object or verified CheckAlreadyIngested).
+		// ONLY after ingestOne has succeeded with nil error (a verified read-back
+		// of the new object, a verified CheckAlreadyIngested, or an authentic
+		// file whose ingest id has a tombstone).
 		if err := deleteRemoteInboxFile(client, baseURL, token, id, opts); err != nil {
 			deleteFailed++
 			fmt.Fprintf(a.stderr, "warning: %s ingested locally, but server delete failed (%v); next pull will absorb it via idempotency\n", id, err)
@@ -254,9 +264,9 @@ func (a *app) cmdPull(args []string) error {
 	}
 
 	if *jsonFlag {
-		js.rec("end", "ingested", ingested, "already", already, "failed", failed, "delete_failed", deleteFailed)
+		js.rec("end", "ingested", ingested, "already", already, "replays", replays, "failed", failed, "delete_failed", deleteFailed)
 	} else {
-		fmt.Fprintf(a.stdout, "ingested %d, already ingested %d, failed %d\n", ingested, already, failed)
+		fmt.Fprintf(a.stdout, "ingested %d, already ingested %d, replays removed %d, failed %d\n", ingested, already, replays, failed)
 	}
 	if failed > 0 {
 		return fmt.Errorf("%d inbox file(s) could not be pulled", failed)
@@ -275,18 +285,6 @@ func newPullTransport(ioTimeout time.Duration) *http.Transport {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: ioTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
-	}
-}
-
-func cleanStaleInboxParts(inboxD *dirHandle) {
-	entries, err := inboxD.list()
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		if pullPartRE.MatchString(e.Name()) && e.Type().IsRegular() {
-			inboxD.removeIfStale(e.Name()) // only old, unlocked leftovers (L10)
-		}
 	}
 }
 
@@ -325,13 +323,22 @@ func readPullTokenFile(p string) (string, error) {
 	if len(data) > maxPullTokenFileSize {
 		return "", fmt.Errorf("%s: larger than %d bytes", display(p), maxPullTokenFileSize)
 	}
-	tok := strings.TrimRight(string(data), "\r\n")
+	tok, err := checkPullToken(strings.TrimRight(string(data), "\r\n"))
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", display(p), err)
+	}
+	return tok, nil
+}
+
+// checkPullToken checks a bearer token: 1 to 512 printable ASCII
+// characters without spaces.
+func checkPullToken(tok string) (string, error) {
 	if tok == "" || len(tok) > 512 {
-		return "", fmt.Errorf("%s: invalid token length", display(p))
+		return "", errors.New("invalid token length")
 	}
 	for i := 0; i < len(tok); i++ {
 		if tok[i] <= 0x20 || tok[i] >= 0x7f {
-			return "", fmt.Errorf("%s: token contains invalid characters", display(p))
+			return "", errors.New("token contains invalid characters")
 		}
 	}
 	return tok, nil
@@ -399,49 +406,30 @@ func (p *pullProgressReader) Read(buf []byte) (int, error) {
 	return n, err
 }
 
-var errNotAuthentic = errors.New("not authentic")
-
-// fetchAuthenticated downloads inbox file id into scratch (outside the vault),
-// authenticates it with core.VerifyInbox, and only then copies it to
-// <vault>/inbox/<inName>. It returns the bytes downloaded (for the total cap).
-// A file that fails authentication returns core.ErrAuth and leaves no trace.
-func fetchAuthenticated(client *http.Client, baseURL, token string, id core.FileID, keys *core.VaultKeys, inboxD *dirHandle, inName, scratch string, opts pullOpts, totalLeft int64) (int64, error) {
+// fetchToScratch downloads inbox file id into a new file in scratch
+// (outside the vault) and returns it open, rewound, with its length. The
+// file's name is removed at once; only the open handle keeps it.
+func fetchToScratch(client *http.Client, baseURL, token string, id core.FileID, scratch string, opts pullOpts, totalLeft int64) (*os.File, int64, error) {
 	var nameBytes [8]byte
 	if _, err := rand.Read(nameBytes[:]); err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	tmp := filepath.Join(scratch, hex.EncodeToString(nameBytes[:])+".dl")
 	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
-	defer os.Remove(tmp)
-	defer f.Close()
+	os.Remove(tmp)
 	limit := min(opts.maxDownloadBytes, totalLeft)
 	n, err := downloadInboxFile(client, baseURL, token, id, f, limit, opts)
+	if err == nil {
+		_, err = f.Seek(0, io.SeekStart)
+	}
 	if err != nil {
-		return n, err
+		f.Close()
+		return nil, n, err
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return n, err
-	}
-	if _, err := core.VerifyInbox(bufio.NewReaderSize(f, core.StoredChunkSize), n, id, keys); err != nil {
-		if errors.Is(err, core.ErrAuth) || errors.Is(err, core.ErrMalformed) || errors.Is(err, core.ErrUnsupported) {
-			return n, fmt.Errorf("%w: %v", errNotAuthentic, err)
-		}
-		return n, err
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return n, err
-	}
-	err = writeAt(inboxD, inName, writeOpts{overwrite: false}, func(w io.Writer) error {
-		bw := bufio.NewWriterSize(w, core.StoredChunkSize)
-		if _, err := io.Copy(bw, f); err != nil {
-			return err
-		}
-		return bw.Flush()
-	})
-	return n, err
+	return f, n, nil
 }
 
 // downloadInboxFile streams GET /inbox/{id} into dst, at most limit bytes.

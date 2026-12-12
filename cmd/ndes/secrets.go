@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -186,12 +188,14 @@ func errBoundHint(err error) error {
 }
 
 // unlock reads vault.json through the vault handle and unlocks it: with the
-// passphrase (never rewriting vault.json; an interactive unlock of a vault
-// below newVaultKDF gets a hint to run upgrade-kdf, SPEC 4.6), and for a
-// vault bound to a Mac with the device secret from --device-secret-stdin
-// (SPEC 4.7), or with --vault-key-stdin from the vault key in recovery-key
-// form, which runs no KDF and needs no device secret (SPEC 4.3 recovery-key
-// unlock).
+// passphrase (and for a vault bound to a Mac with the device secret from
+// --device-secret-stdin, SPEC 4.7), or with --vault-key-stdin from the vault
+// key in recovery-key form, which runs no KDF and needs no device secret
+// (SPEC 4.3). vault.json holds nothing that checks a vault key, so that key
+// must be confirmed by a state record or an object of the vault. With
+// --expect-config-sha256, vault.json must be exactly the file the caller
+// unlocked or wrote last (R3-01); a command that writes vault.json under
+// --vault-key-stdin requires it.
 func (a *app) unlock(v *dirHandle) (*core.VaultKeys, error) {
 	data, err := v.readConfig()
 	if err != nil {
@@ -199,6 +203,9 @@ func (a *app) unlock(v *dirHandle) (*core.VaultKeys, error) {
 			return nil, &notVaultError{msg: fmt.Sprintf("no %s in %s (not a vault?)", core.ConfigFile, display(v.path))}
 		}
 		return nil, fmt.Errorf("%s: %w", core.ConfigFile, err)
+	}
+	if err := a.checkConfigPin(data); err != nil {
+		return nil, err
 	}
 	c, err := core.ParseConfig(data)
 	if err != nil {
@@ -214,9 +221,13 @@ func (a *app) unlock(v *dirHandle) (*core.VaultKeys, error) {
 		if err != nil {
 			return nil, err
 		}
-		return core.UnlockWithRecoveryKey(c, key, nil)
+		s, err := scanVault(v)
+		if err != nil {
+			return nil, err
+		}
+		return core.UnlockWithVaultKey(key, vaultSamples(v, s))
 	}
-	if c.Bound() && a.deviceSecret == nil {
+	if c.Bound && a.deviceSecret == nil {
 		// Before asking for a passphrase that cannot work on its own.
 		return nil, errBoundHint(core.ErrDeviceBound)
 	}
@@ -231,8 +242,35 @@ func (a *app) unlock(v *dirHandle) (*core.VaultKeys, error) {
 		}
 		return nil, err
 	}
-	if a.interactive() && a.kdfUpgradeAvailable() {
-		fmt.Fprintln(a.stderr, upgradeHint)
-	}
 	return keys, nil
+}
+
+// errConfigChanged: vault.json is not the file the caller expected, or it
+// changed while this command ran. Its JSON code is config_changed.
+var errConfigChanged = errors.New("config_changed: vault.json is not the file that was unlocked (it changed since)")
+
+// configSHA256 is the pin of a vault.json (R3-01): lowercase hex of the
+// SHA-256 of its exact bytes.
+func configSHA256(data []byte) string {
+	h := sha256.Sum256(data)
+	return hex.EncodeToString(h[:])
+}
+
+// checkConfigPin enforces --expect-config-sha256 (R3-01).
+func (a *app) checkConfigPin(data []byte) error {
+	if a.writesConfig && a.vaultKeyStdin && a.expectConfig == "" {
+		return errors.New("--vault-key-stdin with a command that writes vault.json needs --expect-config-sha256=<hex> (the SHA-256 of the vault.json the passphrase unlocked)")
+	}
+	if a.expectConfig == "" {
+		return nil
+	}
+	want, err := hex.DecodeString(a.expectConfig)
+	if err != nil || len(want) != sha256.Size || hex.EncodeToString(want) != a.expectConfig {
+		return fmt.Errorf("%w: --expect-config-sha256 needs 64 lowercase hex digits", core.ErrMalformed)
+	}
+	got := sha256.Sum256(data)
+	if subtle.ConstantTimeCompare(got[:], want) != 1 {
+		return errConfigChanged
+	}
+	return nil
 }

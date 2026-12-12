@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -11,18 +10,20 @@ import (
 
 // Header constants (SPEC 5.1, 6.1).
 const (
-	Magic         = "NDES"
-	FormatVersion = 2 // object and inbox files (SPEC 5.1, 6.1)
-	// VaultConfigVersion is the "v" that new vault.json files get (SPEC 4.2).
-	// Version 1 (fixed KDF parameters) is still read and is upgraded to this
-	// version after a passphrase unlock (SPEC 4.6).
-	VaultConfigVersion = 2
-	KindObject         = 0x01
-	KindInbox          = 0x02
-	FileIDSize         = 16
+	Magic = "NDES"
+	// FormatVersion is the version byte of object, inbox and state record
+	// files (SPEC 5.1, 6.1, 4.8). Any other value is unsupported.
+	FormatVersion = 3
+	KindObject    = 0x01
+	KindInbox     = 0x02
+	KindRecord    = 0x03
+	FileIDSize    = 16
 
+	// prefixSize is magic | version | kind | id, the AAD of wrapped_fk, of
+	// every meta_blob and of a state record (SPEC 5.1, 6.1, 4.8).
+	prefixSize        = 22
 	objectFixedHeader = 86
-	inboxFixedHeader  = 58
+	inboxFixedHeader  = 74
 	wrappedFKSize     = KeySize + TagSize
 )
 
@@ -37,17 +38,18 @@ func newFileID() FileID {
 	return id
 }
 
-// wrapAAD is bytes 0..22 of an object header.
-func wrapAAD(id FileID) []byte {
-	out := append(append(make([]byte, 0, 22), Magic...), FormatVersion, KindObject)
+// headerPrefix is magic | version | kind | id: bytes 0..22 of every object,
+// inbox and state record file.
+func headerPrefix(kind byte, id FileID) []byte {
+	out := append(append(make([]byte, 0, prefixSize), Magic...), FormatVersion, kind)
 	return append(out, id[:]...)
 }
 
-// metaAAD is magic | version | file_id, without the kind.
-func metaAAD(id FileID) []byte {
-	out := append(append(make([]byte, 0, 21), Magic...), FormatVersion)
-	return append(out, id[:]...)
-}
+// wrapAAD is bytes 0..22 of an object header.
+func wrapAAD(id FileID) []byte { return headerPrefix(KindObject, id) }
+
+// metaAAD is bytes 0..22 of the file's header, kind included (SPEC 5.1).
+func metaAAD(kind byte, id FileID) []byte { return headerPrefix(kind, id) }
 
 // checkPrefix checks magic, version and kind, and returns the file_id.
 func checkPrefix(b []byte, kind byte) (FileID, error) {
@@ -61,7 +63,7 @@ func checkPrefix(b []byte, kind byte) (FileID, error) {
 	if b[5] != kind {
 		return id, fmt.Errorf("%w: kind %d, want %d", ErrMalformed, b[5], kind)
 	}
-	copy(id[:], b[6:22])
+	copy(id[:], b[6:prefixSize])
 	return id, nil
 }
 
@@ -158,9 +160,9 @@ func (s *ObjectSample) unwrapFK(keys *VaultKeys) ([KeySize]byte, error) {
 	return h.unwrapFK(keys)
 }
 
-// decryptMeta decrypts and checks a meta_blob.
-func decryptMeta(blob []byte, key *[KeySize]byte, id FileID) (Metadata, error) {
-	plain, err := open(key, blob[:NonceSize], blob[NonceSize:], metaAAD(id))
+// decryptMeta decrypts and checks a meta_blob of a file of the given kind.
+func decryptMeta(blob []byte, key *[KeySize]byte, kind byte, id FileID) (Metadata, error) {
+	plain, err := open(key, blob[:NonceSize], blob[NonceSize:], metaAAD(kind, id))
 	if err != nil {
 		return Metadata{}, fmt.Errorf("%w: meta_blob", ErrAuth)
 	}
@@ -168,8 +170,8 @@ func decryptMeta(blob []byte, key *[KeySize]byte, id FileID) (Metadata, error) {
 	return DecodeMetadata(plain)
 }
 
-func encryptMeta(plain []byte, key *[KeySize]byte, id FileID, nonce []byte) []byte {
-	return append(append([]byte{}, nonce...), seal(key, nonce, plain, metaAAD(id))...)
+func encryptMeta(plain []byte, key *[KeySize]byte, kind byte, id FileID, nonce []byte) []byte {
+	return append(append([]byte{}, nonce...), seal(key, nonce, plain, metaAAD(kind, id))...)
 }
 
 // openedObject is an object whose header passed the structural check and
@@ -207,7 +209,7 @@ func openObject(r io.Reader, size int64, expected FileID, keys *VaultKeys) (*ope
 		return nil, err
 	}
 	o.keys = deriveFileKeys(&o.fk)
-	if o.meta, err = decryptMeta(hdr.metaBlob, &o.keys.meta, hdr.fileID); err != nil {
+	if o.meta, err = decryptMeta(hdr.metaBlob, &o.keys.meta, KindObject, hdr.fileID); err != nil {
 		o.wipe()
 		return nil, err
 	}
@@ -353,8 +355,11 @@ func (o *NewObject) Encrypt(w io.Writer, keys *VaultKeys, content io.Reader) err
 	return encryptObject(w, keys, o.metaPlain, content, o.meta.Size, o.id, &o.fk, o.wrapNonce[:], o.metaNonce[:])
 }
 
-// Wipe zeroes the FK.
-func (o *NewObject) Wipe() { clear(o.fk[:]) }
+// Wipe zeroes the FK and the metadata plaintext.
+func (o *NewObject) Wipe() {
+	clear(o.fk[:])
+	clear(o.metaPlain)
+}
 
 // EncryptObject writes a new object file for content to w, with a new random
 // file_id and FK. meta.Name and meta.Dir are NFC-normalized.
@@ -372,23 +377,11 @@ func EncryptObject(w io.Writer, keys *VaultKeys, meta Metadata, content io.Reade
 func encryptObject(w io.Writer, keys *VaultKeys, metaPlain []byte, content io.Reader, size int64, id FileID, fk *[KeySize]byte, wrapNonce, metaNonce []byte) error {
 	fkeys := deriveFileKeys(fk)
 	defer fkeys.wipe()
-	h := &objectHeader{fileID: id, metaBlob: encryptMeta(metaPlain, &fkeys.meta, id, metaNonce)}
+	h := &objectHeader{fileID: id, metaBlob: encryptMeta(metaPlain, &fkeys.meta, KindObject, id, metaNonce)}
 	copy(h.wrapNonce[:], wrapNonce)
 	copy(h.wrappedFK[:], seal(&keys.Wrap, wrapNonce, fk[:], wrapAAD(id)))
 	if _, err := w.Write(h.marshal()); err != nil {
 		return err
 	}
 	return encryptChunks(w, &fkeys.content, id, content, size)
-}
-
-// sameBytes reports whether r yields exactly want next.
-func sameBytes(r io.Reader, want []byte, buf []byte) (bool, error) {
-	got := buf[:len(want)]
-	if _, err := io.ReadFull(r, got); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return false, nil
-		}
-		return false, err
-	}
-	return bytes.Equal(got, want), nil
 }

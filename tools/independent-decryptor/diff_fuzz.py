@@ -20,6 +20,8 @@ from dec import (
     decrypt_object_bytes,
     decrypt_inbox_bytes,
     decode_recovery_key,
+    ingest_id,
+    load_state,
     NdesError
 )
 
@@ -311,7 +313,7 @@ def run_differential_fuzzing():
     mutations_b.append(("inb_magic_zeroed", b"\x00\x00\x00\x00" + seed_inb_bytes[4:]))
     mutations_b.append(("inb_version_1", seed_inb_bytes[:4] + b"\x01" + seed_inb_bytes[5:]))
     mutations_b.append(("inb_kind_1_obj", seed_inb_bytes[:5] + b"\x01" + seed_inb_bytes[6:]))
-    mutations_b.append(("inb_eph_pub_zeroes", seed_inb_bytes[:22] + b"\x00"*32 + seed_inb_bytes[54:]))
+    mutations_b.append(("inb_eph_pub_zeroes", seed_inb_bytes[:38] + b"\x00"*32 + seed_inb_bytes[70:]))
     
     # eph_pub bitflips
     for off in [22, 25, 35, 53]:
@@ -320,18 +322,18 @@ def run_differential_fuzzing():
         mutations_b.append((f"inb_eph_pub_flip_{off}", bytes(mut)))
 
     # meta_len mutations
-    mutations_b.append(("inb_meta_len_0", seed_inb_bytes[:54] + (0).to_bytes(4, 'big') + seed_inb_bytes[58:]))
-    mutations_b.append(("inb_meta_len_539", seed_inb_bytes[:54] + (539).to_bytes(4, 'big') + seed_inb_bytes[58:]))
-    mutations_b.append(("inb_meta_len_65565", seed_inb_bytes[:54] + (65565).to_bytes(4, 'big') + seed_inb_bytes[58:]))
+    mutations_b.append(("inb_meta_len_0", seed_inb_bytes[:70] + (0).to_bytes(4, 'big') + seed_inb_bytes[74:]))
+    mutations_b.append(("inb_meta_len_539", seed_inb_bytes[:70] + (539).to_bytes(4, 'big') + seed_inb_bytes[74:]))
+    mutations_b.append(("inb_meta_len_65565", seed_inb_bytes[:70] + (65565).to_bytes(4, 'big') + seed_inb_bytes[74:]))
 
     # meta_blob & chunk bitflips
-    inb_meta_len = int.from_bytes(seed_inb_bytes[54:58], 'big')
-    for off in [58, 62, 70, 58 + 12 + 5, 58 + inb_meta_len - 1]:
+    inb_meta_len = int.from_bytes(seed_inb_bytes[70:74], 'big')
+    for off in [74, 78, 86, 74 + 12 + 5, 74 + inb_meta_len - 1]:
         mut = bytearray(seed_inb_bytes)
         mut[off] ^= 0x40
         mutations_b.append((f"inb_meta_blob_flip_{off}", bytes(mut)))
 
-    for trunc_len in [10, 50, 57, 58, 100, len(seed_inb_bytes) - 1, len(seed_inb_bytes) - 10]:
+    for trunc_len in [10, 50, 73, 74, 100, len(seed_inb_bytes) - 1, len(seed_inb_bytes) - 10]:
         mutations_b.append((f"inb_trunc_{trunc_len}", seed_inb_bytes[:trunc_len]))
 
     # Structural residues
@@ -340,7 +342,7 @@ def run_differential_fuzzing():
 
     # Random chunk bitflips
     for i in range(12):
-        pos = random.randint(58 + inb_meta_len, len(seed_inb_bytes) - 1)
+        pos = random.randint(74 + inb_meta_len, len(seed_inb_bytes) - 1)
         mut = bytearray(seed_inb_bytes)
         mut[pos] ^= random.randint(1, 255)
         mutations_b.append((f"inb_random_chunk_flip_{i}_{pos}", bytes(mut)))
@@ -355,7 +357,7 @@ def run_differential_fuzzing():
         
         py_ok = False
         try:
-            decrypt_inbox_bytes(mutated_bytes, seed_inb_rel, subkeys["inbox_priv"], subkeys["k_auth"], subkeys["inbox_pub"])
+            decrypt_inbox_bytes(mutated_bytes, seed_inb_rel, subkeys, load_state(WORK_DIR, subkeys["k_state"]))
             py_ok = True
         except NdesError:
             py_ok = False
@@ -366,7 +368,8 @@ def run_differential_fuzzing():
             mismatches += 1
             print(f"  [MISMATCH] {desc}: Go={go_ok}, Swift={swift_ok}, Python={py_ok}")
         # Clean up any ingested object created on accept so subsequent tests start fresh
-        ingested_obj = os.path.join(WORK_DIR, f"objects/{inb_file_id[:2]}/{inb_file_id}.obj")
+        oid = ingest_id(vk, bytes.fromhex(inb_file_id)).hex()
+        ingested_obj = os.path.join(WORK_DIR, f"objects/{oid[:2]}/{oid}.obj")
         if os.path.exists(ingested_obj):
             os.remove(ingested_obj)
 

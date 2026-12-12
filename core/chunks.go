@@ -1,7 +1,7 @@
 package core
 
 import (
-	"bufio"
+	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -126,78 +126,120 @@ func (p *paddedReader) Read(b []byte) (int, error) {
 }
 
 // encryptChunks stream-encrypts size bytes of r, padded to PaddedSize(size),
-// with one chunk of lookahead.
+// with one chunk of lookahead. Both plaintext buffers are wiped on return.
 func encryptChunks(w io.Writer, key *[KeySize]byte, id FileID, content io.Reader, size int64) error {
 	r := newPaddedReader(content, size)
 	aead, err := chacha20poly1305.New(key[:])
 	if err != nil {
 		return err
 	}
-	br := bufio.NewReaderSize(r, ChunkSize)
-	buf := make([]byte, ChunkSize)
+	cur := make([]byte, ChunkSize)
+	next := make([]byte, ChunkSize)
+	defer clear(cur)
+	defer clear(next)
 	out := make([]byte, 0, StoredChunkSize)
-	defer clear(buf)
+	readFull := func(b []byte) (int, error) {
+		n, err := io.ReadFull(r, b)
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			err = nil
+		}
+		return n, err
+	}
+	n, err := readFull(cur)
+	if err != nil {
+		return err
+	}
 	for index := uint64(0); ; index++ {
-		n, err := io.ReadFull(br, buf)
-		final := false
-		switch {
-		case err == io.EOF || err == io.ErrUnexpectedEOF:
-			final = true
-		case err != nil:
-			return err
-		default:
-			if _, perr := br.Peek(1); perr == io.EOF {
-				final = true
-			} else if perr != nil {
-				return perr
+		m := 0
+		if n == ChunkSize {
+			if m, err = readFull(next); err != nil {
+				return err
 			}
 		}
+		final := m == 0
 		nonce := chunkNonce(index, final)
-		out = aead.Seal(out[:0], nonce[:], buf[:n], id[:])
+		out = aead.Seal(out[:0], nonce[:], cur[:n], id[:])
 		if _, err := w.Write(out); err != nil {
 			return err
 		}
 		if final {
 			return nil
 		}
+		cur, next, n = next, cur, m
 	}
 }
+
+// chunkReader authenticates the chunks of one file in order (SPEC 5.3). The
+// structural check runs when it is made. Call wipe when done.
+type chunkReader struct {
+	r         io.Reader
+	aead      cipher.AEAD
+	id        FileID
+	n, i      int64
+	remaining int64
+	buf       []byte
+	plain     []byte
+}
+
+func newChunkReader(r io.Reader, ctTotal int64, key *[KeySize]byte, id FileID) (*chunkReader, error) {
+	n, err := chunkCount(ctTotal)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := chacha20poly1305.New(key[:])
+	if err != nil {
+		return nil, err
+	}
+	return &chunkReader{r: r, aead: aead, id: id, n: n, remaining: ctTotal,
+		buf: make([]byte, StoredChunkSize), plain: make([]byte, 0, ChunkSize)}, nil
+}
+
+// next returns the next chunk's stored bytes and its authenticated
+// plaintext, valid until the next call, or io.EOF after the last chunk.
+func (c *chunkReader) next() (stored, plain []byte, err error) {
+	if c.i == c.n {
+		return nil, nil, io.EOF
+	}
+	chunk := c.buf[:min(StoredChunkSize, c.remaining)]
+	if _, err := io.ReadFull(c.r, chunk); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, nil, fmt.Errorf("%w: content ends early", ErrMalformed)
+		}
+		return nil, nil, err
+	}
+	nonce := chunkNonce(uint64(c.i), c.i == c.n-1)
+	c.plain, err = c.aead.Open(c.plain[:0], nonce[:], chunk, c.id[:])
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: chunk %d", ErrAuth, c.i)
+	}
+	c.i++
+	c.remaining -= int64(len(chunk))
+	return chunk, c.plain, nil
+}
+
+func (c *chunkReader) wipe() { clear(c.plain[:cap(c.plain)]) }
 
 // readChunks reads ct_total bytes of chunks from r, authenticates each one
 // and passes its stored bytes and plaintext to fn. The structural check runs
 // first.
 func readChunks(r io.Reader, ctTotal int64, key *[KeySize]byte, id FileID, fn func(stored, plain []byte) error) error {
-	n, err := chunkCount(ctTotal)
+	cr, err := newChunkReader(r, ctTotal, key, id)
 	if err != nil {
 		return err
 	}
-	aead, err := chacha20poly1305.New(key[:])
-	if err != nil {
-		return err
-	}
-	buf := make([]byte, StoredChunkSize)
-	plain := make([]byte, 0, ChunkSize)
-	defer clear(plain[:cap(plain)])
-	remaining := ctTotal
-	for i := int64(0); i < n; i++ {
-		chunk := buf[:min(StoredChunkSize, remaining)]
-		if _, err := io.ReadFull(r, chunk); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return fmt.Errorf("%w: content ends early", ErrMalformed)
-			}
-			return err
+	defer cr.wipe()
+	for {
+		stored, plain, err := cr.next()
+		if err == io.EOF {
+			return nil
 		}
-		nonce := chunkNonce(uint64(i), i == n-1)
-		plain, err = aead.Open(plain[:0], nonce[:], chunk, id[:])
 		if err != nil {
-			return fmt.Errorf("%w: chunk %d", ErrAuth, i)
-		}
-		if err := fn(chunk, plain); err != nil {
 			return err
 		}
-		remaining -= int64(len(chunk))
+		if err := fn(stored, plain); err != nil {
+			return err
+		}
 	}
-	return nil
 }
 
 // padSplitter separates a padded plaintext stream into the real content (the

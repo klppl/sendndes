@@ -2,18 +2,20 @@
 //
 // Usage:
 //
-//	ndes init <vault-dir>
+//	ndes init <vault-dir> [--device-label <l>]
 //	ndes add <file> [--dir <path>] [--name <name>]
 //	ndes ls [--dir <path>]
 //	ndes get <id-or-path> [-o <out>] [--force] [--unverified-stream]
-//	ndes ingest [--inbox <dir>]
-//	ndes pull --server <url> --token-file <file>
+//	ndes rm <id>
+//	ndes ingest --inbox <dir>
+//	ndes pull --server <url> (--token-file <file> | --token-stdin)
 //	ndes verify
 //	ndes passwd [--unbind]
 //	ndes bind --device-secret-stdin
 //	ndes unbind --device-secret-stdin
 //	ndes recover <vault-dir> [--force]
-//	ndes server-config
+//	ndes recovery-key
+//	ndes device add --label <l> --server <url> | list | revoke <id|label>
 //
 // Every command except init and recover finds the vault through --vault,
 // then $NDES_VAULT, then the current directory. Passphrases are read from the
@@ -22,11 +24,10 @@
 // Test seams in production code (package-level variables that only tests set; nothing in the
 // command line or the environment can reach them):
 //
-//	initTestHook          commands.go  runs inside init after vault.json is written (failure injection)
-//	newVaultKDF           upgrade.go   the Argon2id cost of new and upgraded vault.json files (tests lower it)
-//	upgradeTestHook       upgrade.go   runs inside the KDF upgrade just before the rename (failure injection)
-//	pullTestTransport     pull.go      replaces the HTTP transport of `ndes pull` with an in-process handler
-//	routeInterfaceLookup  route.go     replaces the OS route lookup of the Tailscale check (H1)
+//	initTestHook          commands.go     runs inside init after vault.json is written (failure injection)
+//	newVaultKDF           configwrite.go  the Argon2id cost of new vault.json files (tests lower it)
+//	pullTestTransport     pull.go         replaces the HTTP transport of `ndes pull` with an in-process handler
+//	routeInterfaceLookup  route.go        replaces the OS route lookup of the Tailscale check (H1)
 package main
 
 import (
@@ -43,26 +44,30 @@ import (
 const usage = `usage: ndes <command> [arguments]
 
 commands:
-  init <vault-dir>                       create a new vault
-  add <file> [--dir <path>] [--name <n>] encrypt a file into the vault
+  init <vault-dir> [--device-label <l>]  create a new vault (and a device record for this Mac)
+  add <file> [--dir <path>] [--name <n>] encrypt a file into the vault (a symlink is refused)
   ls [--dir <path>]                      list files
   get <id-or-path> [-o <out>] [--force]  decrypt a file
-  ingest [--inbox <dir>]                 move sealed inbox files into the vault
-  pull --server <url> --token-file <f>   pull and ingest sealed files from a ndesd server
-  verify                                 authenticate every file in the vault
-  passwd [--unbind]                      change the passphrase (--unbind: of a vault bound
-                                         to a Mac, after unlocking with --vault-key-stdin)
+  rm <id>                                delete a file and write its tombstone
+  ingest --inbox <dir>                   ingest sealed inbox files (.inb) from a directory
+  pull --server <url> (--token-file <f> | --token-stdin)
+                                         pull and ingest sealed files from a ndesd server
+  verify                                 authenticate every file and state record
+  passwd [--unbind]                      change the passphrase (a bound vault stays bound when
+                                         the device key is given; --unbind only without it)
   recover <vault-dir> [--force] [--unverified-key]
                                          rebuild vault.json from the recovery key
   recovery-key                           print the recovery key (needs the passphrase)
-  upgrade-kdf                            raise vault.json's passphrase protection to
-                                         Argon2id 1 GiB (older ndes versions can't read it)
   bind --device-secret-stdin             bind vault.json to a device key (Mac app; stdin:
-                                         device key, passphrase, recovery key)
-  unbind --device-secret-stdin           remove the binding (stdin: device key, passphrase)
-  server-config                          print the inbox server's inbox_pub and K_auth
-  sender-config --server <https-url> --label <name> [--json]
-                                         pair a phone: print a QR payload and the server tokens-file line
+                                         device key, passphrase, recovery key; or with
+                                         --vault-key-stdin: device key, vault key, passphrase)
+  unbind --device-secret-stdin           remove the binding (stdin: device key, passphrase; or
+                                         device key, vault key, passphrase)
+  device add --label <l> --server <https-url> [--json]
+                                         pair a sender: write its device record and print
+                                         its ndes-sender3 payload (shown once)
+  device list [--json]                   list sender devices
+  device revoke <id|label>               revoke a sender device
 
 get writes to a temp file and moves it into place only after the whole file
 has been authenticated. It never writes inside the vault directory.
@@ -75,12 +80,18 @@ common flags:
   --passphrase-stdin        read passphrases from stdin, one per line
   --vault-key-stdin         read the vault key (recovery-key form) from stdin
                             instead of the passphrase; no KDF runs (Mac app). The
-                            recovery key is the vault key, so this also opens a vault
-                            bound to another Mac
+                            key must be confirmed by a state record or an object
+  --expect-config-sha256 <hex>
+                            refuse (config_changed) unless vault.json is exactly
+                            the file with this SHA-256; required by passwd, bind
+                            and unbind under --vault-key-stdin
   --device-secret-stdin     the first stdin line is the device key (base64, 32 bytes)
                             of a vault bound to this Mac (Mac app; SPEC 4.7)
-  --generate-passphrase    generate and show a new passphrase once (init, passwd, recover)
+  --generate-passphrase     generate and show a new passphrase once (init, passwd, recover)
   --allow-weak-passphrase   bypass the strength check for a new passphrase (tests)
+
+stdin order (one secret per line): device key, then passphrase or vault key,
+then the command's own lines (a new passphrase, a recovery key, the pull token).
 `
 
 func main() {
@@ -105,6 +116,11 @@ type app struct {
 	// device-bound vault (SPEC 4.7), read by readDeviceSecret.
 	deviceSecretStdin bool
 	deviceSecret      *core.DeviceSecret
+	// --expect-config-sha256: vault.json must have this SHA-256 (R3-01).
+	expectConfig string
+	// writesConfig: the command replaces vault.json, so --vault-key-stdin
+	// needs --expect-config-sha256.
+	writesConfig bool
 	// What unlock read and parsed.
 	config      *core.Config
 	configBytes []byte
@@ -124,21 +140,20 @@ func (a *app) run(args []string) int {
 		return 1
 	}
 	commands := map[string]func([]string) error{
-		"init":          a.cmdInit,
-		"add":           a.cmdAdd,
-		"ls":            a.cmdLs,
-		"get":           a.cmdGet,
-		"ingest":        a.cmdIngest,
-		"pull":          a.cmdPull,
-		"verify":        a.cmdVerify,
-		"passwd":        a.cmdPasswd,
-		"bind":          a.cmdBind,
-		"unbind":        a.cmdUnbind,
-		"recover":       a.cmdRecover,
-		"recovery-key":  a.cmdRecoveryKey,
-		"upgrade-kdf":   a.cmdUpgradeKDF,
-		"server-config": a.cmdServerConfig,
-		"sender-config": a.cmdSenderConfig,
+		"init":         a.cmdInit,
+		"add":          a.cmdAdd,
+		"ls":           a.cmdLs,
+		"get":          a.cmdGet,
+		"ingest":       a.cmdIngest,
+		"pull":         a.cmdPull,
+		"verify":       a.cmdVerify,
+		"passwd":       a.cmdPasswd,
+		"bind":         a.cmdBind,
+		"unbind":       a.cmdUnbind,
+		"recover":      a.cmdRecover,
+		"recovery-key": a.cmdRecoveryKey,
+		"rm":           a.cmdRm,
+		"device":       a.cmdDevice,
 	}
 	name := args[0]
 	if name == "help" || name == "-h" || name == "--help" {
@@ -178,6 +193,7 @@ func (a *app) flags(name string, withVault, newPass bool) *flag.FlagSet {
 		fs.StringVar(&a.vault, "vault", "", "vault directory")
 		fs.BoolVar(&a.vaultKeyStdin, "vault-key-stdin", false, "read the vault key instead of the passphrase from stdin")
 		fs.BoolVar(&a.deviceSecretStdin, "device-secret-stdin", false, "read the device key of a bound vault from stdin first")
+		fs.StringVar(&a.expectConfig, "expect-config-sha256", "", "refuse unless vault.json has this SHA-256 (hex)")
 	}
 	fs.BoolVar(&a.passStdin, "passphrase-stdin", false, "read passphrases from stdin")
 	if newPass {

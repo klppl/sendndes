@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -21,7 +22,7 @@ var errNotARecoveryKey = errors.New("that is not a recovery key (56 letters and 
 // errBoundElsewhere: bind found vault.json already bound to another device key.
 var errBoundElsewhere = errors.New("vault.json is already bound to another device key")
 
-// bindErrCode is upgradeErrCode plus bind's own failures.
+// bindErrCode is rewriteErrCode plus bind's own failures.
 func bindErrCode(err error) string {
 	switch {
 	case errors.Is(err, errRecoveryKeyNotThisVault), errors.Is(err, errNotARecoveryKey):
@@ -31,12 +32,14 @@ func bindErrCode(err error) string {
 	case errors.Is(err, errBoundElsewhere):
 		return "bound-elsewhere"
 	}
-	return upgradeErrCode(err)
+	return rewriteErrCode(err)
 }
 
 // readLockedConfig takes the vault lock and reads and parses vault.json. The
-// lock stays held (it goes with the handle) until the rename is done.
-func readLockedConfig(v *dirHandle) (*core.Config, []byte, error) {
+// lock stays held (it goes with the handle) until the rename is done. When
+// the command unlocked before (unlocked not nil), vault.json must still be
+// those bytes.
+func readLockedConfig(v *dirHandle, unlocked []byte) (*core.Config, []byte, error) {
 	if err := lockVault(v, true); err != nil {
 		return nil, nil, err
 	}
@@ -47,6 +50,9 @@ func readLockedConfig(v *dirHandle) (*core.Config, []byte, error) {
 		}
 		return nil, nil, fmt.Errorf("%s: %w", core.ConfigFile, err)
 	}
+	if unlocked != nil && !bytes.Equal(data, unlocked) {
+		return nil, nil, errConfigChanged
+	}
 	c, err := core.ParseConfig(data)
 	if err != nil {
 		return nil, nil, err
@@ -54,7 +60,7 @@ func readLockedConfig(v *dirHandle) (*core.Config, []byte, error) {
 	return c, data, nil
 }
 
-// rewriteErr words a failed rewriteConfig like upgrade-kdf does.
+// rewriteErr words a failed rewriteConfig.
 func rewriteErr(cmd string, err error) error {
 	if errors.Is(err, errConfigChanged) {
 		return fmt.Errorf("%w; nothing written, run %s again", err, cmd)
@@ -65,13 +71,99 @@ func rewriteErr(cmd string, err error) error {
 	return fmt.Errorf("%w; vault.json is unchanged", err)
 }
 
-// cmdBind binds vault.json to a device secret (SPEC 4.7): stdin carries the
-// device secret, the passphrase and the recovery key, one per line. The
-// recovery key must decode to this vault's VK, so nobody binds a vault
-// without holding the one key that still opens it elsewhere. VK is re-wrapped
-// as version 3 under the same passphrase and the device secret, at the same
-// KDF cost, and vault.json is replaced as upgrade-kdf does. Binding again to
-// the same secret changes nothing.
+// sameVK checks that pass opens c (with secret if c is bound) to keys' VK.
+func sameVK(c *core.Config, pass string, secret *core.DeviceSecret, keys *core.VaultKeys) error {
+	got, err := core.UnlockBound(c, pass, secret)
+	if err != nil {
+		return err
+	}
+	defer got.Wipe()
+	if subtle.ConstantTimeCompare(got.VK[:], keys.VK[:]) != 1 {
+		return core.ErrWrongPassphrase
+	}
+	return nil
+}
+
+// bindKeys unlocks for bind and unbind. With the passphrase (stdin: device
+// secret, passphrase[, recovery key]) it takes the lock, reads vault.json
+// and opens it. With --vault-key-stdin (stdin: device secret, vault key,
+// passphrase; R3-01 needs --expect-config-sha256) the vault key is checked
+// against the vault's own files and the passphrase against vault.json.
+// withRecoveryKey: the passphrase form also reads a recovery key, which
+// must be this vault's (bind).
+func (a *app) bindKeys(v *dirHandle, cmd string, withRecoveryKey bool) (*core.VaultKeys, *core.Config, []byte, string, error) {
+	if !a.deviceSecretStdin {
+		return nil, nil, nil, "", fmt.Errorf("%s: needs --device-secret-stdin", cmd)
+	}
+	if a.vaultKeyStdin {
+		a.writesConfig = true
+		keys, err := a.unlock(v)
+		if err != nil {
+			return nil, nil, nil, "", err
+		}
+		pass, err := a.readSecret("")
+		if err != nil {
+			keys.Wipe()
+			return nil, nil, nil, "", err
+		}
+		c, data, err := readLockedConfig(v, a.configBytes)
+		if err != nil {
+			keys.Wipe()
+			return nil, nil, nil, "", err
+		}
+		return keys, c, data, pass, nil
+	}
+	if err := a.readDeviceSecret(); err != nil {
+		return nil, nil, nil, "", err
+	}
+	pass, err := a.readSecret("")
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	var vk [core.KeySize]byte
+	if withRecoveryKey {
+		rk, err := a.readSecret("")
+		if err != nil {
+			return nil, nil, nil, "", err
+		}
+		vk, err = core.DecodeRecoveryKey(rk)
+		if errors.Is(err, core.ErrRecoveryKeyTypo) {
+			return nil, nil, nil, "", err
+		}
+		if err != nil {
+			return nil, nil, nil, "", fmt.Errorf("%w; nothing written", errNotARecoveryKey)
+		}
+		defer clear(vk[:])
+	}
+	c, data, err := readLockedConfig(v, nil)
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	if err := a.checkConfigPin(data); err != nil {
+		return nil, nil, nil, "", err
+	}
+	if c.Bound && !c.SecretMatches(a.deviceSecret) {
+		if withRecoveryKey {
+			return nil, nil, nil, "", fmt.Errorf("%w; turn the binding off on that Mac first, or open the vault with the recovery key and set a new passphrase", errBoundElsewhere)
+		}
+		return nil, nil, nil, "", errBoundHint(core.ErrDeviceBound)
+	}
+	keys, err := core.UnlockBound(c, pass, a.deviceSecret)
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	if withRecoveryKey && subtle.ConstantTimeCompare(vk[:], keys.VK[:]) != 1 {
+		keys.Wipe()
+		return nil, nil, nil, "", fmt.Errorf("%w; nothing written", errRecoveryKeyNotThisVault)
+	}
+	a.config, a.configBytes = c, data
+	return keys, c, data, pass, nil
+}
+
+// cmdBind binds vault.json to a device secret (SPEC 4.7). VK is re-wrapped
+// under the same passphrase and the device secret, at the same KDF cost,
+// and vault.json is replaced atomically. Binding again to the same secret
+// changes nothing.
 func (a *app) cmdBind(args []string) (retErr error) {
 	fs := a.flags("bind", true, false)
 	jsonFlag := fs.Bool("json", false, "one JSON object per line (for the Mac app)")
@@ -84,62 +176,39 @@ func (a *app) cmdBind(args []string) (retErr error) {
 	if _, err := parse(fs, args, 0, 0); err != nil {
 		return err
 	}
-	if a.vaultKeyStdin || !a.deviceSecretStdin {
-		return errors.New("bind: needs --device-secret-stdin and the passphrase, not --vault-key-stdin")
-	}
 	v, err := a.openVault(a.vaultDir())
 	if err != nil {
 		return err
 	}
 	defer v.Close()
-	if err := a.readDeviceSecret(); err != nil {
-		return err
-	}
-	pass, err := a.readSecret("")
-	if err != nil {
-		return err
-	}
-	rk, err := a.readSecret("")
-	if err != nil {
-		return err
-	}
-	vk, err := core.DecodeRecoveryKey(rk)
-	if errors.Is(err, core.ErrRecoveryKeyTypo) {
-		return err
-	}
-	if err != nil {
-		return fmt.Errorf("%w; nothing written", errNotARecoveryKey)
-	}
-	defer clear(vk[:])
-	c, data, err := readLockedConfig(v)
-	if err != nil {
-		return err
-	}
-	changed := !c.Bound()
-	if c.Bound() {
-		kid := a.deviceSecret.KID()
-		if subtle.ConstantTimeCompare(kid[:], c.KID[:]) != 1 {
-			return fmt.Errorf("%w; turn the binding off on that Mac first, or open the vault with the recovery key and set a new passphrase", errBoundElsewhere)
-		}
-	}
-	keys, err := core.UnlockBound(c, pass, a.deviceSecret)
+	keys, c, data, pass, err := a.bindKeys(v, "bind", true)
 	if err != nil {
 		return err
 	}
 	defer keys.Wipe()
-	if subtle.ConstantTimeCompare(vk[:], keys.VK[:]) != 1 {
-		return fmt.Errorf("%w; nothing written", errRecoveryKeyNotThisVault)
+	if c.Bound && !c.SecretMatches(a.deviceSecret) {
+		return fmt.Errorf("%w; turn the binding off on that Mac first, or set a new passphrase with passwd --unbind", errBoundElsewhere)
 	}
+	changed := !c.Bound
+	out := data
 	if changed {
+		if a.vaultKeyStdin {
+			// The passphrase must be the one vault.json holds now.
+			if err := sameVK(c, pass, nil, keys); err != nil {
+				return err
+			}
+		}
 		err := rewriteConfig(v, data, func() ([]byte, error) {
-			return core.BindVaultKey(keys, pass, c, a.deviceSecret)
+			var err error
+			out, err = core.WrapVaultKey(keys, pass, c.KDF, a.deviceSecret)
+			return out, err
 		})
 		if err != nil {
 			return rewriteErr("bind", err)
 		}
 	}
 	if *jsonFlag {
-		if err := js.rec("bind", "bound", true, "changed", changed); err != nil {
+		if err := js.rec("bind", "bound", true, "changed", changed, "config_sha256", configSHA256(out)); err != nil {
 			return err
 		}
 		return js.rec("end")
@@ -152,9 +221,9 @@ func (a *app) cmdBind(args []string) (retErr error) {
 	return err
 }
 
-// cmdUnbind removes the binding (SPEC 4.7): stdin carries the device secret
-// and the passphrase. VK is re-wrapped as version 2 under the same
-// passphrase at the same KDF cost. An unbound vault is left as it is.
+// cmdUnbind removes the binding (SPEC 4.7). VK is re-wrapped unbound under
+// the same passphrase at the same KDF cost. An unbound vault is left as it
+// is. Without the device secret, passwd --unbind sets a new passphrase.
 func (a *app) cmdUnbind(args []string) (retErr error) {
 	fs := a.flags("unbind", true, false)
 	jsonFlag := fs.Bool("json", false, "one JSON object per line (for the Mac app)")
@@ -167,44 +236,38 @@ func (a *app) cmdUnbind(args []string) (retErr error) {
 	if _, err := parse(fs, args, 0, 0); err != nil {
 		return err
 	}
-	if a.vaultKeyStdin || !a.deviceSecretStdin {
-		return errors.New("unbind: needs --device-secret-stdin and the passphrase (without the device key, use `ndes passwd --unbind --vault-key-stdin` with the recovery key)")
-	}
 	v, err := a.openVault(a.vaultDir())
 	if err != nil {
 		return err
 	}
 	defer v.Close()
-	if err := a.readDeviceSecret(); err != nil {
-		return err
-	}
-	pass, err := a.readSecret("")
+	keys, c, data, pass, err := a.bindKeys(v, "unbind", false)
 	if err != nil {
-		return err
-	}
-	c, data, err := readLockedConfig(v)
-	if err != nil {
-		return err
-	}
-	changed := c.Bound()
-	keys, err := core.UnlockBound(c, pass, a.deviceSecret)
-	if err != nil {
-		if errors.Is(err, core.ErrDeviceBound) {
-			return errBoundHint(err)
-		}
 		return err
 	}
 	defer keys.Wipe()
+	changed := c.Bound
+	out := data
 	if changed {
+		if !c.SecretMatches(a.deviceSecret) {
+			return errBoundHint(core.ErrDeviceBound)
+		}
+		if a.vaultKeyStdin {
+			if err := sameVK(c, pass, a.deviceSecret, keys); err != nil {
+				return err
+			}
+		}
 		err := rewriteConfig(v, data, func() ([]byte, error) {
-			return core.UnbindVaultKey(keys, pass, c)
+			var err error
+			out, err = core.WrapVaultKey(keys, pass, c.KDF, nil)
+			return out, err
 		})
 		if err != nil {
 			return rewriteErr("unbind", err)
 		}
 	}
 	if *jsonFlag {
-		if err := js.rec("bind", "bound", false, "changed", changed); err != nil {
+		if err := js.rec("bind", "bound", false, "changed", changed, "config_sha256", configSHA256(out)); err != nil {
 			return err
 		}
 		return js.rec("end")
