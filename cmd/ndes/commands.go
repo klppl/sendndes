@@ -63,7 +63,7 @@ func (a *app) cmdInit(args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
-	data, keys, recoveryKey, err := core.CreateVault(pass)
+	data, keys, recoveryKey, err := core.CreateVault(pass, newVaultKDF)
 	if err != nil {
 		return err
 	}
@@ -895,6 +895,7 @@ func (a *app) cmdPasswd(args []string) error {
 		return err
 	}
 	defer v.Close()
+	a.noUpgrade = true // passwd writes the raised cost itself
 	keys, err := a.unlock(v)
 	if err != nil {
 		return err
@@ -904,14 +905,22 @@ func (a *app) cmdPasswd(args []string) error {
 	if err != nil {
 		return err
 	}
-	data, err := core.ChangePassphrase(keys, pass)
+	// The new file keeps a higher cost and raises a lower one (SPEC 4.4, 4.6).
+	target, _ := core.UpgradeTarget(a.config, newVaultKDF)
+	data, err := core.WrapVaultKey(keys, pass, target)
 	if err != nil {
 		return err
 	}
 	if err := a.showGeneratedPassphrase(pass, false); err != nil {
 		return err
 	}
-	if err := replaceConfig(v, data, pass, keys); err != nil {
+	if err := lockVault(v, true); err != nil {
+		return err
+	}
+	if err := replaceConfigIfUnchanged(v, data, pass, keys, a.configBytes); err != nil {
+		if errors.Is(err, errConfigChanged) {
+			return fmt.Errorf("%w; passphrase not changed, run passwd again", err)
+		}
 		return err
 	}
 	_, err = fmt.Fprintln(a.stdout, "Passphrase changed.")
@@ -921,7 +930,18 @@ func (a *app) cmdPasswd(args []string) error {
 // replaceConfig writes vault.json through a temp file that is read back and
 // unlocked before it replaces the old one. No backup is kept (SPEC 4.4).
 func replaceConfig(v *dirHandle, data []byte, pass string, keys *core.VaultKeys) error {
-	return writeAt(v, core.ConfigFile, writeOpts{overwrite: true, check: configChecker(pass, keys)}, func(w io.Writer) error {
+	return replaceConfigIfUnchanged(v, data, pass, keys, nil)
+}
+
+// replaceConfigIfUnchanged is replaceConfig that, when read is not nil, also
+// refuses (errConfigChanged) if vault.json is no longer those bytes just
+// before the rename.
+func replaceConfigIfUnchanged(v *dirHandle, data []byte, pass string, keys *core.VaultKeys, read []byte) error {
+	opts := writeOpts{overwrite: true, check: configChecker(pass, keys)}
+	if read != nil {
+		opts.beforeRename = unchangedSince(v, read)
+	}
+	return writeAt(v, core.ConfigFile, opts, func(w io.Writer) error {
 		_, err := w.Write(data)
 		return err
 	})
@@ -982,7 +1002,7 @@ func (a *app) cmdRecover(args []string) error {
 	if err != nil {
 		return err
 	}
-	data, rc, err := core.RecoverVault(rk, pass, samples, *unverifiedKey)
+	data, rc, err := core.RecoverVault(rk, pass, newVaultKDF, samples, *unverifiedKey)
 	verif = rc.How
 	if err != nil {
 		return fmt.Errorf("%w; nothing written", err)
@@ -994,6 +1014,9 @@ func (a *app) cmdRecover(args []string) error {
 	}
 	defer keys.Wipe()
 	if err := a.showGeneratedPassphrase(pass, false); err != nil {
+		return err
+	}
+	if err := lockVault(v, true); err != nil {
 		return err
 	}
 	if err := replaceConfig(v, data, pass, keys); err != nil {
@@ -1105,9 +1128,18 @@ func (a *app) cmdServerConfig(args []string) error {
 }
 
 // cmdRecoveryKey prints the recovery key of an unlocked vault. The key is VK in
-// another encoding (SPEC 3), so nothing extra is stored to show it again.
-func (a *app) cmdRecoveryKey(args []string) error {
+// another encoding (SPEC 3), so nothing extra is stored to show it again. The
+// Mac app runs it with --json once per unlock and hands the key back with
+// --vault-key-stdin for the rest of the session (SPEC 4.6).
+func (a *app) cmdRecoveryKey(args []string) (retErr error) {
 	fs := a.flags("recovery-key", true, false)
+	jsonFlag := fs.Bool("json", false, "one JSON object per line (for the Mac app)")
+	js := jsonLines{a.stdout}
+	defer func() {
+		if *jsonFlag && retErr != nil {
+			js.rec("error", "code", jsonErrCode(retErr))
+		}
+	}()
 	if _, err := parse(fs, args, 0, 0); err != nil {
 		return err
 	}
@@ -1121,6 +1153,11 @@ func (a *app) cmdRecoveryKey(args []string) error {
 		return err
 	}
 	defer keys.Wipe()
+	if *jsonFlag {
+		js.rec("recovery-key", "key", core.EncodeRecoveryKey(keys.VK))
+		js.rec("end")
+		return nil
+	}
 	_, err = fmt.Fprintln(a.stdout, core.EncodeRecoveryKey(keys.VK))
 	return err
 }

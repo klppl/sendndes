@@ -9,7 +9,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,9 +22,26 @@ import (
 // itself with NDES_TEST_RUN_MAIN=1 and runs main.
 func TestMain(m *testing.M) {
 	if os.Getenv("NDES_TEST_RUN_MAIN") == "1" {
+		// New vaults get the cheapest legal cost so the tests stay fast;
+		// NDES_TEST_KDF_MKIB raises it (only this test binary reads it).
+		newVaultKDF = testKDF
+		if m, err := strconv.ParseUint(os.Getenv("NDES_TEST_KDF_MKIB"), 10, 32); err == nil {
+			newVaultKDF.MKiB = uint32(m)
+		}
+		// Kill the upgrade just before its rename (TestUpgradeInterrupted).
+		switch os.Getenv("NDES_TEST_UPGRADE_SIGNAL") {
+		case "KILL":
+			upgradeTestHook = func() error { return syscall.Kill(os.Getpid(), syscall.SIGKILL) }
+		case "TERM":
+			upgradeTestHook = func() error {
+				syscall.Kill(os.Getpid(), syscall.SIGTERM)
+				select {} // the signal handler cleans up and exits
+			}
+		}
 		main()
 		return
 	}
+	newVaultKDF = testKDF
 	os.Exit(m.Run())
 }
 
@@ -34,6 +53,12 @@ type result struct {
 type runOpt func(*exec.Cmd)
 
 func inDir(dir string) runOpt { return func(c *exec.Cmd) { c.Dir = dir } }
+
+// withEnv adds environment variables (after the NDES_* filter).
+func withEnv(kv ...string) runOpt { return func(c *exec.Cmd) { c.Env = append(c.Env, kv...) } }
+
+// testKDF is the cheapest legal v2 cost (SPEC 4.2).
+var testKDF = core.KDFParams{T: core.KDFMinT, MKiB: core.KDFMinMKiB}
 
 // ndesIn runs the CLI with stdin as its standard input.
 func ndesIn(t *testing.T, stdin string, opts []runOpt, args ...string) result {
