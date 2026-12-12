@@ -133,25 +133,25 @@
     {
       "name": "generic threshold passes",
       "passphrase": "F#r20QhH^C7?upVZ9!K_ewZ9%7bY",
-      "bits": 76,
+      "bits": 108,
       "refusal": null
     },
     {
       "name": "generic threshold refuses",
       "passphrase": "X4f!bP8?m9rV",
-      "bits": 34,
+      "bits": 48,
       "refusal": "Use a longer, less predictable passphrase."
     },
     {
       "name": "unicode nfc",
       "passphrase": "åßðÆ çóøýþñ ÉΩЯ勇🎈🌙🐋💎🐳🌿",
-      "bits": 66,
+      "bits": 70,
       "refusal": null
     },
     {
       "name": "unicode nfd",
       "passphrase": "åßðÆ çóøýþñ ÉΩЯ勇🎈🌙🐋💎🐳🌿",
-      "bits": 66,
+      "bits": 70,
       "refusal": null
     },
     {
@@ -225,6 +225,24 @@
       "passphrase": "tcnmeyjkpxgwdvr",
       "bits": 45,
       "refusal": "Use a longer, less predictable passphrase."
+    },
+    {
+      "name": "Apple Passwords style groups",
+      "passphrase": "xK9mPq-rT4vWz-bN7jLc",
+      "bits": 72,
+      "refusal": null
+    },
+    {
+      "name": "mixed character classes with punctuation",
+      "passphrase": "K9#mP2!qR7@vW4$bN8%z",
+      "bits": 72,
+      "refusal": null
+    },
+    {
+      "name": "mixed character classes with underscore",
+      "passphrase": "F#r20QhH^C7?upVZ9!K_ew",
+      "bits": 82,
+      "refusal": null
     }
   ]
 }

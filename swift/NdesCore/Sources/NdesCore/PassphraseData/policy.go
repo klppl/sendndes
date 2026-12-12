@@ -135,14 +135,14 @@ func Assess(input string) (int, string) {
 	if utf8.RuneCountInString(input) < minimumLength {
 		return 0, "Use at least 12 characters."
 	}
-	text := make([]rune, 0, scanLimit)
+	raw := make([]rune, 0, scanLimit)
 	for _, c := range input {
-		text = append(text, c+scalarInfo(c).lowerDelta)
-		if len(text) == scanLimit {
+		raw = append(raw, c)
+		if len(raw) == scanLimit {
 			break
 		}
 	}
-	text = []rune(norm.NFC.String(string(text)))
+	text, mixed := scoringText(raw)
 
 	compact := strings.Map(func(c rune) rune {
 		if separator(c) {
@@ -177,7 +177,7 @@ func Assess(input string) (int, string) {
 		}
 	}
 
-	result := score(text)
+	result := score(text, mixed)
 	if result.bits >= minimumBits {
 		return result.bits, ""
 	}
@@ -200,6 +200,49 @@ func Assess(input string) (int, string) {
 }
 
 func separator(c rune) bool { return c == ' ' || c == '-' || c == '_' }
+
+// Record diversity before lowercasing erases case. Normalize one run at a
+// time so the flag stays aligned even when case conversion changes NFC length.
+func scoringText(raw []rune) (text []rune, mixed []bool) {
+	const (
+		upper = 1 << iota
+		lower
+		number
+		symbol
+	)
+	for start := 0; start < len(raw); {
+		if separator(raw[start]) {
+			text = append(text, raw[start])
+			mixed = append(mixed, false)
+			start++
+			continue
+		}
+		end, classes := start, uint(0)
+		for end < len(raw) && !separator(raw[end]) {
+			c := raw[end]
+			info := scalarInfo(c)
+			switch {
+			case digit(c):
+				classes |= number
+			case info.letter && info.lowerDelta != 0:
+				classes |= upper
+			case info.letter:
+				classes |= lower
+			default:
+				classes |= symbol
+			}
+			raw[end] = c + info.lowerDelta
+			end++
+		}
+		diverse := bits.OnesCount(classes) >= 3
+		for _, c := range norm.NFC.String(string(raw[start:end])) {
+			text = append(text, c)
+			mixed = append(mixed, diverse)
+		}
+		start = end
+	}
+	return text, mixed
+}
 
 func leet(s string, one rune) string {
 	return strings.Map(func(c rune) rune {
@@ -243,7 +286,7 @@ var sequenceRows = strings.Fields("abcdefghijklmnopqrstuvwxyz 0123456789 qwertyu
 
 // Find the cheapest partition into recognizable patterns and individual
 // characters. Pattern widths and the prefix examined are bounded for live UI.
-func score(text []rune) estimate {
+func score(text []rune, mixed []bool) estimate {
 	best := make([]estimate, len(text)+1)
 	for i := 1; i < len(best); i++ {
 		best[i].bits = -1
@@ -254,6 +297,8 @@ func score(text []rune) estimate {
 		switch {
 		case separator(c):
 			bits = 0
+		case mixed[start]:
+			bits = 4
 		case digit(c) || scalarInfo(c).letter:
 			bits = 3
 		case c < 128:

@@ -109,10 +109,7 @@ public enum PassphrasePolicy {
         guard normalized.count >= minimumLength else {
             return Assessment(bits: 0, refusal: "Use at least 12 characters.")
         }
-        let lowercased = normalized.prefix(scanLimit).map {
-            UInt32(Int($0.value) + (scalarInfo($0.value)?.lowerDelta ?? 0))
-        }
-        let text = string(lowercased).precomposedStringWithCanonicalMapping.unicodeScalars.map(\.value)
+        let (text, mixed) = scoringText(normalized.prefix(scanLimit).map(\.value))
         let compact = string(text.filter { !separator($0) })
         if let cost = commonCost(compact) {
             return Assessment(bits: cost, refusal: "That passphrase is too common.")
@@ -131,7 +128,7 @@ public enum PassphrasePolicy {
             return Assessment(bits: bits, refusal: "Use more randomly chosen words.")
         }
 
-        let result = score(text)
+        let result = score(text, mixed: mixed)
         if result.bits >= minimumBits { return Assessment(bits: result.bits, refusal: nil) }
         let reason: String
         if !result.seen.intersection([.commonPassword, .dictionaryWord]).isEmpty && result.seen.contains(.date) {
@@ -159,6 +156,39 @@ public enum PassphrasePolicy {
 
     private static func separator(_ c: UInt32) -> Bool { c == 32 || c == 45 || c == 95 }
     private static func digit(_ c: UInt32) -> Bool { (48...57).contains(c) }
+
+    // Record diversity before lowercasing erases case. Normalize one run at a
+    // time so the flag stays aligned even when case conversion changes NFC length.
+    private static func scoringText(_ raw: [UInt32]) -> ([UInt32], [Bool]) {
+        let upper = 1 << 0, lower = 1 << 1, number = 1 << 2, symbol = 1 << 3
+        var text: [UInt32] = []
+        var mixed: [Bool] = []
+        var start = 0
+        while start < raw.count {
+            if separator(raw[start]) {
+                text.append(raw[start])
+                mixed.append(false)
+                start += 1
+                continue
+            }
+            var run: [UInt32] = []
+            var classes = 0
+            while start < raw.count && !separator(raw[start]) {
+                let c = raw[start]
+                let info = scalarInfo(c)
+                let delta = info?.lowerDelta ?? 0
+                if digit(c) { classes |= number }
+                else if info?.letter == true { classes |= delta == 0 ? lower : upper }
+                else { classes |= symbol }
+                run.append(UInt32(Int(c) + delta))
+                start += 1
+            }
+            let folded = string(run).precomposedStringWithCanonicalMapping.unicodeScalars
+            text.append(contentsOf: folded.map(\.value))
+            mixed.append(contentsOf: repeatElement(classes.nonzeroBitCount >= 3, count: folded.count))
+        }
+        return (text, mixed)
+    }
 
     private static func leet(_ c: UInt32, one: UInt32) -> UInt32 {
         switch c {
@@ -191,7 +221,7 @@ public enum PassphrasePolicy {
 
     // Find the cheapest partition into recognizable patterns and individual
     // characters. Pattern widths and the prefix examined are bounded for live UI.
-    private static func score(_ text: [UInt32]) -> Estimate {
+    private static func score(_ text: [UInt32], mixed: [Bool]) -> Estimate {
         var best = Array(repeating: Estimate(bits: -1), count: text.count + 1)
         best[0].bits = 0
         let leetI = text.map { leet($0, one: 105) }
@@ -199,6 +229,7 @@ public enum PassphrasePolicy {
         for (start, c) in text.enumerated() {
             let bits: Int
             if separator(c) { bits = 0 }
+            else if mixed[start] { bits = 4 }
             else if digit(c) || scalarInfo(c)?.letter == true { bits = 3 }
             else if c < 128 { bits = 2 }
             else { bits = 4 }
