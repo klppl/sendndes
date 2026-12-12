@@ -131,6 +131,21 @@ private struct SecurityTab: View {
                 }
             }
             Section {
+                LabeledContent("Vault protection") {
+                    HStack {
+                        Text(model.lockState != .unlocked ? "Unlock to see"
+                             : model.kdfUpgradeAvailable ? "Standard (64 MiB)" : "Strong (1 GiB)")
+                        if model.lockState == .unlocked, model.kdfUpgradeAvailable {
+                            Button("Upgrade…") { model.offerKDFUpgrade() }
+                                .disabled(model.kdfUpgrade != .hidden)
+                        }
+                    }
+                }
+            } footer: {
+                Text("How much work it takes to try one passphrase against a copy of vault.json (Argon2id memory). Strong is about 20 times slower to guess and takes about 3 seconds to unlock.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
                 ChangePassphrase(model: model)
             } header: {
                 Text("Passphrase")
@@ -148,6 +163,9 @@ private struct SecurityTab: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: Binding(get: { model.kdfUpgrade != .hidden && model.kdfUpgradeFromSettings }, set: { _ in })) {
+            KDFUpgradeView(model: model)
+        }
     }
 }
 

@@ -4,6 +4,17 @@ import Observation
 
 /// Holds the passphrase between unlock and lock. A Swift String cannot be wiped; dropping the
 /// reference is the most that can be done.
+/// Where the "Upgrade vault protection" sheet is.
+public enum KDFUpgradeState: Equatable, Sendable {
+    case hidden
+    case offered
+    case running
+    case succeeded
+    case failed(String)
+
+    public var isFailed: Bool { if case .failed = self { true } else { false } }
+}
+
 final class PassphraseBox: @unchecked Sendable {
     private let lock = NSLock()
     private var value: String?
@@ -121,6 +132,16 @@ public final class AppModel {
     public private(set) var verifyReport: VerifyReport?
     public var verifyMessage: String?
     public private(set) var changingPassphrase = false
+
+    /// vault.json is below the current Argon2id cost (64 MiB instead of 1 GiB): `ndes upgrade-kdf` would raise
+    /// it. Read at each unlock; Settings shows it as "standard" protection.
+    public private(set) var kdfUpgradeAvailable = false
+    /// The "Upgrade vault protection" sheet (SPEC 4.6): offered after an unlock that finds a vault below the
+    /// current cost (unless the user said not to ask again for this vault), or from Settings.
+    public private(set) var kdfUpgrade: KDFUpgradeState = .hidden
+    /// The sheet was opened from Settings (so it shows over the Settings window, not the main one).
+    public private(set) var kdfUpgradeFromSettings = false
+    public static let kdfUpgradeDeclinedKey = "kdfUpgradeDeclinedByVault"
     public var passphraseMessage: String?
 
     // Connect this Mac to the server by approval, and approve phones
@@ -401,6 +422,74 @@ public final class AppModel {
             b.remove(vault: vaultPath)
             refreshTouchID()
             vaultMessage = "The saved passphrase no longer works. Type the passphrase."
+        }
+    }
+
+    // MARK: KDF upgrade (SPEC 4.6)
+
+    /// "Don't ask again for this vault" was ticked for the open vault.
+    var kdfUpgradeDeclined: Bool {
+        (defaults.dictionary(forKey: Self.kdfUpgradeDeclinedKey) as? [String: Bool])?[vaultPath] == true
+    }
+
+    /// Settings > Security > "Upgrade…": opens the same sheet, whether or not the user declined before.
+    public func offerKDFUpgrade() {
+        guard lockState == .unlocked, kdfUpgradeAvailable, kdfUpgrade != .running else { return }
+        kdfUpgradeFromSettings = true
+        kdfUpgrade = .offered
+    }
+
+    /// "Not now": asked again at the next unlock, unless `dontAskAgain` (stored per vault path).
+    public func declineKDFUpgrade(dontAskAgain: Bool) {
+        guard kdfUpgrade == .offered || kdfUpgrade.isFailed else { return }
+        if dontAskAgain, !vaultPath.isEmpty {
+            var d = defaults.dictionary(forKey: Self.kdfUpgradeDeclinedKey) as? [String: Bool] ?? [:]
+            d[vaultPath] = true
+            defaults.set(d, forKey: Self.kdfUpgradeDeclinedKey)
+        }
+        kdfUpgrade = .hidden
+    }
+
+    /// Closes the sheet after the result was shown.
+    public func dismissKDFUpgrade() {
+        guard kdfUpgrade == .succeeded || kdfUpgrade.isFailed else { return }
+        kdfUpgrade = .hidden
+    }
+
+    /// "Upgrade": runs `ndes upgrade-kdf` with the passphrase this session was unlocked with. The helper re-wraps
+    /// the vault key at the current cost and replaces vault.json in one rename after checking the new file, so
+    /// a lock (which stops the helper) leaves either the old file or the new one, both valid.
+    public func upgradeKDF() async {
+        guard lockState == .unlocked, kdfUpgrade == .offered || kdfUpgrade.isFailed, !vaultPath.isEmpty else { return }
+        let gen = generation
+        kdfUpgrade = .running
+        let acc = KDFUpgradeAccumulator()
+        let result: KDFUpgradeState
+        do {
+            let o = try await runner.run(
+                args: ["upgrade-kdf", "--json", "--passphrase-stdin", "--vault=\(vaultPath)"],
+                passphrase: { [box] in box.get() },  // nil after a lock, so the job does not start
+                onLine: { acc.feed($0) })
+            if o.outputViolation {
+                result = .failed("The helper produced unexpected output. vault.json was not changed.")
+            } else if acc.succeeded {
+                result = .succeeded
+            } else {
+                result = .failed(Self.message(forKDFUpgradeError: acc.errorCode, exit: o.exitStatus))
+            }
+        } catch { result = .failed(Self.message(for: error)) }
+        guard gen == generation else { return } // locked meanwhile: lock() closed the sheet
+        if result == .succeeded { kdfUpgradeAvailable = false }
+        kdfUpgrade = result
+    }
+
+    static func message(forKDFUpgradeError code: String?, exit: Int32) -> String {
+        switch code {
+        case "read-only": return "The vault folder is read-only, so vault.json could not be replaced. Nothing was changed."
+        case "changed": return "vault.json changed while upgrading (another Mac or ndes?). Nothing was changed; try again."
+        case "wrong-passphrase": return "The passphrase no longer opens vault.json (was it changed elsewhere?). Lock and unlock again."
+        case nil: return "The upgrade failed (exit \(exit)). vault.json was not changed."
+        default: return "The upgrade failed. vault.json was not changed."
         }
     }
 
@@ -931,6 +1020,7 @@ public final class AppModel {
         case .success(let res) where res.endSeen && res.errorCode == nil:
             apply(res)
             lockState = .unlocked
+            if kdfUpgradeAvailable, !kdfUpgradeDeclined { kdfUpgradeFromSettings = false; kdfUpgrade = .offered }
             restartInboxWatcher()
             Task { await self.updateServerKeysFromVault() }
         case .success(let res):
@@ -946,8 +1036,8 @@ public final class AppModel {
         }
     }
 
-    /// Runs Argon2id once for this unlock: the helper unlocks with the passphrase (and raises vault.json's KDF
-    /// cost if it is below the current default, SPEC 4.6) and hands back the vault key, which every later job
+    /// Runs Argon2id once for this unlock: the helper unlocks with the passphrase, says whether vault.json is
+    /// below the current KDF cost (it never raises it by itself, SPEC 4.6), and hands back the vault key, which every later job
     /// of this session gets instead of the passphrase. Returns an error message, or nil once the key is held.
     private func openSession(generation gen: Int) async -> String? {
         let acc = InitAccumulator()
@@ -963,6 +1053,7 @@ public final class AppModel {
             }
             guard gen == generation else { return "Locked." } // never hold a key past a lock
             keyBox.set(key)
+            kdfUpgradeAvailable = acc.kdfUpgradeAvailable
             return nil
         } catch { return Self.message(for: error) }
     }
@@ -973,7 +1064,7 @@ public final class AppModel {
     /// True while something that uses the passphrase or the network is running. A pull the watcher started
     /// does not count: background work never keeps the vault unlocked (the lock cuts it off; the files that
     /// were not brought in stay on the server and come in after the next unlock).
-    public var workRunning: Bool { (pullRunning && !autoPullRunning) || busy || decrypting || adding || exporting || creating || verifying || changingPassphrase || pairingBusy || !sendQueue.isIdle }
+    public var workRunning: Bool { (pullRunning && !autoPullRunning) || busy || decrypting || adding || exporting || creating || verifying || changingPassphrase || kdfUpgrade == .running || pairingBusy || !sendQueue.isIdle }
 
     /// Called every few seconds. Locks after `autoLockMinutes` without input, but not while work is running
     /// (the lock then comes on the first tick after it finishes). Sleep, screen lock and session resign
@@ -1022,6 +1113,9 @@ public final class AppModel {
         verifyMessage = nil
         changingPassphrase = false
         passphraseMessage = nil
+        kdfUpgrade = .hidden          // closes the sheet; an upgrade in flight is stopped with the other jobs
+        kdfUpgradeFromSettings = false
+        kdfUpgradeAvailable = false
         entries = []
         listingProblems = 0
         listingStale = false
