@@ -10,12 +10,14 @@ struct SendView: View {
     private var sentCount: Int { queue.items.filter { $0.state == .sent }.count }
 
     private var subtitle: String {
-        if queue.items.isEmpty { return "Straight to your inbox server. No passphrase needed." }
+        if queue.items.isEmpty { return "Files are encrypted on this Mac before upload." }
         return "\(queue.items.count) in the queue · \(sentCount) sent."
     }
 
     var body: some View {
-        if !model.serverConfigured {
+        if model.lockState != .unlocked {
+            Text("Unlock the vault to send files.")
+        } else if !model.serverConfigured {
             ScrollView {
                 VStack(spacing: 16) {
                     Aster(mood: .oops, size: 100, interactive: true)
@@ -29,7 +31,7 @@ struct SendView: View {
                         ConnectBox(model: model)
                         Text("Press Connect, then approve the code on your server's web page.")
                             .font(.caption).foregroundStyle(Theme.inkSoft)
-                        DisclosureGroup("Advanced: type a token or let the server encrypt") {
+                        DisclosureGroup("Advanced: enter an access token") {
                             ServerForm(model: model, compact: false).padding(.top, 8)
                         }
                     }
@@ -66,21 +68,7 @@ struct SendView: View {
             } else {
                 TransferList(items: queue.items, activeText: "sending…", doneText: "sent!") { queue.retry($0) }
             }
-            HStack(spacing: 6) {
-                if model.hasServerKeys {
-                    Image(systemName: "lock.shield").foregroundStyle(Theme.mintText)
-                    Text("Encrypted on this Mac: the server only receives encrypted files and never sees contents or names.")
-                        .font(.caption).foregroundStyle(Theme.inkSoft)
-                    HelpTip(title: "How encrypting on your Mac works",
-                            text: "Files are encrypted on your Mac using the vault's inbox public key and upload authentication key. The server stores only the encrypted .inb file and never sees contents, names or directories.")
-                } else {
-                    Image(systemName: "eye").foregroundStyle(Theme.amberText)
-                    Text("Encrypted by the server: files are sent unencrypted, and the server sees each file and its name while it encrypts it.")
-                        .font(.caption).foregroundStyle(Theme.inkSoft)
-                    HelpTip(title: "How sending works",
-                            text: "Files go one at a time, straight from where they are (no copies). Don't send files that are still being written. The server encrypts each one for your vault and keeps it until your vault pulls it in, which happens when you unlock or press Check inbox. To encrypt on this Mac instead, choose that option in Settings → Server and paste the server keys.")
-                }
-            }
+
         }
         .padding(20)
         .overlay { if targeted && !queue.items.isEmpty { DropHint(title: "Drop to send").padding(10) } }
@@ -110,17 +98,13 @@ struct ServerForm: View {
     var compact = true
     @State private var url = ""
     @State private var token = ""
-    @State private var keysText = ""
-    @State private var sealMode: SealMode = .onMac
     @State private var error: String?
     @State private var saved = false
 
     private var tokenSaved: Bool { model.tokenIsSet && !model.tokenNeedsReentry }
     private var changed: Bool {
-        url.trimmingCharacters(in: .whitespaces) != model.serverURLText || !token.isEmpty || !keysText.isEmpty
-            || (sealMode == .byServer && model.hasServerKeys)
+        url.trimmingCharacters(in: .whitespaces) != model.serverURLText || !token.isEmpty
     }
-    private enum SealMode { case onMac, byServer }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -135,28 +119,6 @@ struct ServerForm: View {
                     .textFieldStyle(StickerFieldStyle(icon: "key.fill")).labelsHidden()
                     .onSubmit(save)
             }
-            FieldLabel(title: "How files are protected") {
-                VStack(spacing: 8) {
-                    SealChoice(selected: sealMode == .onMac, icon: "lock.shield", tint: Theme.mintText,
-                               title: "Encrypt on this Mac (recommended)",
-                               detail: "Files are encrypted here before they leave. The server only ever receives encrypted files and can't see contents or names.") {
-                        sealMode = .onMac; error = nil
-                    }
-                    SealChoice(selected: sealMode == .byServer, icon: "eye", tint: Theme.amberText,
-                               title: "Let the server encrypt them",
-                               detail: "Files are sent unencrypted and the server encrypts them on arrival. It sees each file and its name for a moment, so use Tailscale or https.") {
-                        sealMode = .byServer; error = nil
-                    }
-                }
-            }
-            if sealMode == .onMac {
-                FieldLabel(title: "Server keys") {
-                    SecureField("Server keys", text: $keysText,
-                                prompt: Text(model.hasServerKeys ? "Saved in your Keychain · paste to replace" : "Paste the two key lines from Settings → Server → Copy Server Keys"))
-                        .textFieldStyle(StickerFieldStyle(icon: "lock.shield")).labelsHidden()
-                        .onSubmit(save)
-                }
-            }
             if model.tokenNeedsReentry {
                 Banner(kind: .warn, text: "The saved token belongs to a different server address, so it isn't sent to this one. Paste it again.")
             }
@@ -166,7 +128,7 @@ struct ServerForm: View {
                     Label("Saved", systemImage: "checkmark.circle.fill").label(.callout).foregroundStyle(Theme.mintText)
                 }
                 HelpTip(title: "Plain http and Tailscale",
-                        text: "Plain http:// works only for this Mac or a Tailscale address (100.64–100.127), and only while the route really goes through Tailscale. Anything else needs https://. The token stays in your login keychain, is never synced to iCloud, and is bound to this address.")
+                        text: "Plain http:// works only for this Mac or a Tailscale address (100.64–100.127), and only while the route really goes through Tailscale. Anything else needs https://. The token stays in the data-protection keychain, is never synced to iCloud, and is bound to this address.")
                 Spacer()
                 Button(compact ? "Save" : "Connect", action: save)
                     .buttonStyle(.chunkyPrimary).disabled(!changed || url.isEmpty)
@@ -175,63 +137,16 @@ struct ServerForm: View {
         }
         .onAppear {
             url = model.serverURLText
-            sealMode = (model.hasServerKeys || model.serverURLText.isEmpty) ? .onMac : .byServer
         }
         .animation(.snappy(duration: 0.18), value: error)
     }
 
     private func save() {
         guard changed, !url.isEmpty else { return }
-        var parsedKeys: ServerKeys? = nil
-        if !keysText.isEmpty {
-            guard let k = ServerKeys(text: keysText) else {
-                error = "Invalid server keys. Paste the two lines from ndes server-config."
-                return
-            }
-            parsedKeys = k
-        }
-        if sealMode == .onMac, parsedKeys == nil, !model.hasServerKeys {
-            error = "Paste the server keys to encrypt files on this Mac, or choose “Let the server encrypt them”."
-            return
-        }
         do {
-            try model.saveSettings(serverURL: url, token: token.isEmpty ? nil : token,
-                                   serverKeys: sealMode == .onMac ? parsedKeys : nil,
-                                   clearServerKeys: sealMode == .byServer, vaultPath: model.vaultPath)
-            token = ""; keysText = ""; error = nil; saved = true
+            try model.saveSettings(serverURL: url, token: token.isEmpty ? nil : token, vaultPath: model.vaultPath)
+            token = ""; error = nil; saved = true
             url = model.serverURLText
         } catch let e as AppModel.SettingsError { error = e.message } catch { self.error = "Could not save." }
-    }
-}
-
-/// One selectable row of the "How files are protected" choice.
-private struct SealChoice: View {
-    let selected: Bool
-    let icon: String
-    let tint: Color
-    let title: String
-    let detail: String
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: selected ? "largecircle.fill.circle" : "circle")
-                    .foregroundStyle(selected ? tint : Theme.inkSoft)
-                VStack(alignment: .leading, spacing: 2) {
-                    Label(title, systemImage: icon).label(.callout).foregroundStyle(Theme.ink)
-                    Text(detail).font(.caption).foregroundStyle(Theme.inkSoft)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card.opacity(selected ? 1 : 0.55)))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(selected ? tint : Theme.ink.opacity(0.25), lineWidth: selected ? 2 : 1))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

@@ -25,7 +25,7 @@ struct DevicesTab: View {
             } header: {
                 Text("Add a phone")
             } footer: {
-                Text("The phone scans the code, then asks your server to connect and shows a code; you approve it here when the codes match. It gets its own upload-only access and can't read or delete anything. The QR code holds the server address and the vault's two public sealing keys, so show it only to the phone you are pairing. It disappears after a minute, when you close its window, when you lock the vault, or when this app loses focus. Copy pairing code puts the same text on the clipboard, for a phone that can't scan; it stays on the clipboard until you copy something else. The app asks macOS to keep the window out of screen sharing and screenshots, but macOS does not always honour that.")
+                Text("The phone scans the code, then asks your server to connect and shows a code; you approve it here when the codes match. It gets its own upload-only access and can't read or delete anything. The QR code holds the server address and the vault’s sealing credentials, so show it only to the phone you are pairing. It disappears after a minute, when you close its window, when you lock the vault, or when this app loses focus. The app asks macOS to keep the window out of screen sharing and screenshots, but macOS does not always honour that.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
@@ -114,17 +114,29 @@ final class PairingWindow: NSObject, NSWindowDelegate {
 
 private struct PairingView: View {
     @Bindable var model: AppModel
-    @State private var copied = false
+    @State private var privilegedRequest: PendingPair?
 
     var body: some View {
         Group {
             if let p = model.pairing { content(p) } else { Text("This code has been cleared.").label(.body).padding(40) }
         }
+        .alert("Approve elevated inbox access?", isPresented: Binding(
+            get: { privilegedRequest != nil }, set: { if !$0 { privilegedRequest = nil } }),
+            presenting: privilegedRequest) { request in
+                Button("Approve \(request.role) access") { approve(request) }
+                Button("Cancel", role: .cancel) {}
+            } message: { request in
+                Text("\(request.label) requested the \(request.role) role. Only approve it if you recognize this device and intend to grant that role.")
+            }
         .frame(width: 440)
         .background(Theme.paper)
         .tint(Theme.pink)
         .onChange(of: model.pairing) { _, new in if new == nil { PairingWindow.shared.close() } }
         .task { while !Task.isCancelled { await model.refreshDevices(); try? await Task.sleep(nanoseconds: 2_000_000_000) } }
+    }
+
+    private func approve(_ request: PendingPair) {
+        Task { await model.decidePair(request.id, approve: true, confirmedRole: request.role); model.clearPairing() }
     }
 
     @ViewBuilder private func content(_ p: DevicePairing) -> some View {
@@ -143,16 +155,6 @@ private struct PairingView: View {
                 Text(verbatim: p.fingerprint).font(.system(.title3, design: .monospaced).bold()).foregroundStyle(Theme.ink)
             }
             Text("The phone shows the same value before it saves anything.").label(.caption, weight: .medium).foregroundStyle(Theme.inkSoft)
-            // The same string the QR code holds, for the phone's "Paste pairing code instead" (no camera needed).
-            Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(p.payload, forType: .string)
-                copied = true
-            } label: {
-                Label(copied ? "Copied" : "Copy pairing code", systemImage: copied ? "checkmark" : "doc.on.doc")
-            }
-            .buttonStyle(.chunkyQuietSmall)
-            .help("Copies the text in the QR code. Paste it on the iPhone with Paste pairing code instead.")
             TimelineView(.periodic(from: .now, by: 1)) { ctx in
                 let left = max(0, Int(p.expires.timeIntervalSince(ctx.date).rounded(.up)))
                 Text("Hides in \(left) s").label(.callout, weight: .semibold).foregroundStyle(Theme.inkSoft)
@@ -167,8 +169,11 @@ private struct PairingView: View {
                         HStack(spacing: 10) {
                             Text(verbatim: r.spacedCode).font(.system(size: 26, weight: .heavy, design: .rounded)).monospacedDigit().foregroundStyle(Theme.ink)
                             Text(verbatim: r.label).label(.callout, weight: .semibold).foregroundStyle(Theme.inkSoft).lineLimit(1)
+                            Text("Role: \(r.role)").font(.caption)
                             Spacer()
-                            Button("Approve") { Task { await model.decidePair(r.id, approve: true); model.clearPairing() } }.buttonStyle(.chunkySmall)
+                            Button("Approve") {
+                                if r.isPhone { approve(r) } else { privilegedRequest = r }
+                            }.buttonStyle(.chunkySmall)
                             Button("Deny") { Task { await model.decidePair(r.id, approve: false) } }.buttonStyle(.chunkyQuietSmall)
                         }
                         .padding(8).sticker(radius: 12)

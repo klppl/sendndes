@@ -7,7 +7,7 @@ import Foundation
 /// Tailscale one (`utun*`, `tailscale*`, or a name the user listed). Fails closed. Loopback and https are
 /// not checked.
 public final class RouteGuard {
-    /// Local interface the OS would use to reach an IPv4 address, nil if it cannot be determined.
+    /// Local interface and Tailscale source address must agree. Returns the interface name or nil.
     public var lookup: (String) -> String?
     /// Extra interface names accepted as Tailscale (UserDefaults key `tailscaleInterfaces`, comma separated).
     public var extraInterfaces: () -> [String]
@@ -42,41 +42,50 @@ public final class RouteGuard {
 
     static func isTailscaleAddress(_ host: String) -> Bool {
         var v4 = in_addr()
-        guard inet_pton(AF_INET, host, &v4) == 1 else { return false }
-        return (UInt32(bigEndian: v4.s_addr) & 0xFFC0_0000) == 0x6440_0000
+        if inet_pton(AF_INET, host, &v4) == 1 {
+            return (UInt32(bigEndian: v4.s_addr) & 0xFFC0_0000) == 0x6440_0000
+        }
+        var v6 = in6_addr()
+        guard inet_pton(AF_INET6, host, &v6) == 1 else { return false }
+        return withUnsafeBytes(of: v6) { $0.prefix(6).elementsEqual([0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0]) }
     }
 
     public static let routeMessage = "The route to this address does not go through Tailscale; is Tailscale connected?"
 
     public static func systemLookup(_ host: String) -> String? {
-        var dst = sockaddr_in()
-        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        dst.sin_family = sa_family_t(AF_INET)
-        dst.sin_port = UInt16(9).bigEndian
-        guard inet_pton(AF_INET, host, &dst.sin_addr) == 1 else { return nil }
-        let s = socket(AF_INET, SOCK_DGRAM, 0)
+        var hints = addrinfo()
+        hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV
+        hints.ai_socktype = SOCK_DGRAM
+        var results: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, "9", &hints, &results) == 0, let dst = results else { return nil }
+        defer { freeaddrinfo(dst) }
+        let s = socket(dst.pointee.ai_family, SOCK_DGRAM, 0)
         guard s >= 0 else { return nil }
         defer { close(s) }
-        let rc = withUnsafePointer(to: &dst) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        guard connect(s, dst.pointee.ai_addr, dst.pointee.ai_addrlen) == 0 else { return nil }
+
+        func address(_ addr: UnsafePointer<sockaddr>) -> String? {
+            var name = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &name, socklen_t(name.count),
+                              nil, 0, NI_NUMERICHOST) == 0 else { return nil }
+            return String(cString: name)
         }
-        guard rc == 0 else { return nil }
-        var local = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let rc2 = withUnsafeMutablePointer(to: &local) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(s, $0, &len) }
+
+        var local = sockaddr_storage()
+        var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let source = withUnsafeMutablePointer(to: &local) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(s, $0, &len) == 0 ? address($0) : nil
+            }
         }
-        guard rc2 == 0, local.sin_addr.s_addr != 0 else { return nil }
+        guard let source, isTailscaleAddress(source) else { return nil }
         var list: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&list) == 0, let first = list else { return nil }
         defer { freeifaddrs(list) }
-        var p: UnsafeMutablePointer<ifaddrs>? = first
-        while let cur = p {
-            if let a = cur.pointee.ifa_addr, a.pointee.sa_family == sa_family_t(AF_INET) {
-                let same = a.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr == local.sin_addr.s_addr }
-                if same { return String(cString: cur.pointee.ifa_name) }
-            }
-            p = cur.pointee.ifa_next
+        var candidate: UnsafeMutablePointer<ifaddrs>? = first
+        while let entry = candidate {
+            if let addr = entry.pointee.ifa_addr, address(addr) == source { return String(cString: entry.pointee.ifa_name) }
+            candidate = entry.pointee.ifa_next
         }
         return nil
     }

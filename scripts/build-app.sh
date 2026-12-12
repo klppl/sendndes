@@ -1,11 +1,12 @@
 #!/bin/sh
-# Builds build/sendndes.app (arm64, ad-hoc signed) with the installed Go and Swift toolchains.
+# Builds build/sendndes.app (arm64) with the installed Go and Swift toolchains.
 #   scripts/build-app.sh
 # Steps: build the helper (scripts/build-linux.sh) -> sign it and hash it -> write the hash into a
 # build copy of the Swift package -> swift build -c release -> assemble -> sign the app -> re-hash
 # the helper and fail if it changed. Swift compiler output is kept in build/swift-build.log.
 #   SIGN_IDENTITY="Apple Development: Name (TEAMID)" scripts/build-app.sh   (stable identity: the Keychain
 #   keeps trusting the app across rebuilds; default "-" is ad-hoc and changes on every build)
+# Set NDES_PROVISIONING_PROFILE to an absolute profile path to sign with Keychain access.
 set -eu
 SIGN_IDENTITY=${SIGN_IDENTITY:--}
 # A real identity gets a secure timestamp (notarization requires it). It must happen here, before the
@@ -41,8 +42,10 @@ mkdir -p "$SRC"
 rsync -a --delete --exclude .build app/ "$SRC/"
 ln -sfn ../swift "$SRC/../swift"
 printf 'let helperSHA256: String? = "%s"\n' "$HASH" > "$SRC/Sources/sendndes/HelperHash.swift"
-(cd "$SRC" && swift build -c release --arch arm64) 2>&1 | tee build/swift-build.log
-BIN=$(cd "$SRC" && swift build -c release --arch arm64 --show-bin-path)
+SWIFT_SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/sendndes-app.XXXXXXXX")
+trap 'rm -rf "$SWIFT_SCRATCH"' EXIT
+(cd "$SRC" && swift build --scratch-path "$SWIFT_SCRATCH" -c release --arch arm64) 2>&1 | tee build/swift-build.log
+BIN=$(cd "$SRC" && swift build --scratch-path "$SWIFT_SCRATCH" -c release --arch arm64 --show-bin-path)
 cp "$BIN/sendndes" "$APP/Contents/MacOS/sendndes"
 cp -R "$BIN/NdesCore_NdesCore.bundle" "$APP/Contents/Resources/"
 
@@ -66,7 +69,14 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --options runtime $TS -s "$SIGN_IDENTITY" "$APP"
+if [ -n "${NDES_PROVISIONING_PROFILE:-}" ]; then
+    [ "$SIGN_IDENTITY" != "-" ] || { echo "A provisioning profile requires a signing identity." >&2; exit 1; }
+    cp "$NDES_PROVISIONING_PROFILE" "$APP/Contents/embedded.provisionprofile"
+    set -- --entitlements app/Resources/sendndes.entitlements
+else
+    set --
+fi
+codesign --force --options runtime $TS -s "$SIGN_IDENTITY" "$@" "$APP"
 AFTER=$(shasum -a 256 "$APP/Contents/Helpers/ndes" | cut -d' ' -f1)
 if [ "$HASH" != "$AFTER" ]; then
 	echo "error: helper changed while signing the app" >&2

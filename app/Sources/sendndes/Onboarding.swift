@@ -433,7 +433,7 @@ struct RecoveryKeyView: View {
                 ForEach(picks.indices, id: \.self) { i in
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Group \(picks[i] + 1)").label(.caption, weight: .semibold).foregroundStyle(Theme.inkSoft)
-                        TextField("", text: $typed[i], prompt: Text(verbatim: "····"))
+                        SecureField("", text: $typed[i], prompt: Text(verbatim: "····"))
                             .textFieldStyle(StickerFieldStyle(icon: ok[i] ? "checkmark.circle.fill" : nil))
                             .font(.system(.body, design: .monospaced)).autocorrectionDisabled()
                             .focused($focused, equals: i)
@@ -496,7 +496,7 @@ struct RecoveryKeyView: View {
         .padding(.trailing, 4).padding(.bottom, 4)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Recovery key")
-        .accessibilityValue(groups.joined(separator: ", "))
+        .accessibilityHidden(true)
     }
 }
 

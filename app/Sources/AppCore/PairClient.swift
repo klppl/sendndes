@@ -14,7 +14,7 @@ public enum PairFailure: Error, Equatable {
     case denied, expired
     case notOffered    // a server without pairing (turned off, or an older version)
     case adminPage     // the address of the server's admin page, not the one for devices
-    case tokenRejected
+    case tokenRejected, notTailscaleRoute, randomUnavailable
 
     public var message: String {
         switch self {
@@ -28,6 +28,8 @@ public enum PairFailure: Error, Equatable {
         case .expired: return "The request ran out of time (5 minutes). Press Connect to try again."
         case .notOffered: return "This server does not accept new devices: device pairing is turned off, or the server needs an update to the latest send n*des server."
         case .adminPage: return "That looks like the server's admin page. Use the address the server shows for devices (port 8485, or your https address)."
+        case .notTailscaleRoute: return RouteGuard.routeMessage
+        case .randomUnavailable: return "Could not generate a pairing secret."
         case .tokenRejected: return "The server rejected this device's token. Connect again."
         }
     }
@@ -71,14 +73,16 @@ public struct PairingState: Equatable, Sendable {
 }
 
 enum PairClient {
-    private static func secretAndHash() -> (String, String) {
+    private static func secretAndHash() -> (String, String)? {
         var b = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, b.count, &b)
+        guard SecRandomCopyBytes(kSecRandomDefault, b.count, &b) == errSecSuccess else { return nil }
+        defer { b.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) } }
         let secret = Data(b).base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
         return (secret, SHA256.hash(data: Data(secret.utf8)).map { String(format: "%02x", $0) }.joined())
     }
 
-    private static func call(_ server: ServerURL, _ method: String, _ path: String, token: String? = nil, secret: String? = nil, json: [String: Any]? = nil) async -> Result<(Int, Data), PairFailure> {
+    private static func call(_ server: ServerURL, _ method: String, _ path: String, token: String? = nil, secret: String? = nil, json: [String: Any]? = nil, route: RouteGuard) async -> Result<(Int, Data), PairFailure> {
+        guard route.allows(server) else { return .failure(.notTailscaleRoute) }
         guard let url = URL(string: server.canonical + path) else { return .failure(.unexpected) }
         var r = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         r.httpMethod = method
@@ -94,14 +98,14 @@ enum PairClient {
         }
     }
 
-    static func request(server: ServerURL, label: String, role: String) async -> Result<PairRequestInfo, PairFailure> {
-        let (secret, hash) = secretAndHash()
-        switch await call(server, "POST", "/v1/pair/request", json: ["label": label, "role": role, "secret_hash": hash]) {
+    static func request(server: ServerURL, label: String, role: String, route: RouteGuard = RouteGuard()) async -> Result<PairRequestInfo, PairFailure> {
+        guard let (secret, hash) = secretAndHash() else { return .failure(.randomUnavailable) }
+        switch await call(server, "POST", "/v1/pair/request", json: ["label": label, "role": role, "secret_hash": hash], route: route) {
         case .failure(let f): return .failure(f)
         case .success(let (status, data)):
             switch status {
             case 201:
-                guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let id = o["id"] as? String, id.count == 32,
+                guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let id = o["id"] as? String, isValidID(id),
                       let code = o["code"] as? String, code.count == 6, code.allSatisfy(\.isNumber) else { return .failure(.unexpected) }
                 return .success(PairRequestInfo(id: id, code: code, secret: secret))
             default: return .failure(requestFailure(status: status, body: data))
@@ -124,8 +128,9 @@ enum PairClient {
         }
     }
 
-    static func status(server: ServerURL, request: PairRequestInfo) async -> Result<PairPoll, PairFailure> {
-        switch await call(server, "GET", "/v1/pair/status/" + request.id, secret: request.secret) {
+    static func status(server: ServerURL, request: PairRequestInfo, route: RouteGuard = RouteGuard()) async -> Result<PairPoll, PairFailure> {
+        guard isValidID(request.id) else { return .failure(.unexpected) }
+        switch await call(server, "GET", "/v1/pair/status/" + request.id, secret: request.secret, route: route) {
         case .failure(let f): return .failure(f)
         case .success(let (status, data)):
             guard status == 200, let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let state = o["state"] as? String else {
@@ -146,22 +151,22 @@ enum PairClient {
 
     // MARK: Owner calls (a token with full access)
 
-    static func pairingState(server: ServerURL, token: String) async -> Result<PairingState, PairFailure> {
-        switch await call(server, "GET", "/v1/pair/pending", token: token) {
+    static func pairingState(server: ServerURL, token: String, route: RouteGuard = RouteGuard()) async -> Result<PairingState, PairFailure> {
+        switch await call(server, "GET", "/v1/pair/pending", token: token, route: route) {
         case .failure(let f): return .failure(f)
         case .success(let (status, data)):
             if status == 401 || status == 403 { return .failure(.tokenRejected) }
             guard status == 200, let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .failure(status == 404 ? .notOffered : .unexpected) }
             let reqs: [PendingPair] = ((o["requests"] as? [[String: Any]]) ?? []).compactMap {
-                guard let id = $0["id"] as? String, let l = $0["label"] as? String, let r = $0["role"] as? String, let c = $0["code"] as? String else { return nil }
+                guard let id = $0["id"] as? String, isValidID(id), let l = $0["label"] as? String, let r = $0["role"] as? String, let c = $0["code"] as? String else { return nil }
                 return PendingPair(id: id, label: l, role: r, code: c)
             }
             return .success(PairingState(open: o["open"] as? Bool ?? false, secondsLeft: o["seconds_left"] as? Int ?? 0, requests: reqs))
         }
     }
 
-    static func ownerAction(server: ServerURL, token: String, method: String, path: String, json: [String: Any]? = nil) async -> Result<Void, PairFailure> {
-        switch await call(server, method, path, token: token, json: json) {
+    static func ownerAction(server: ServerURL, token: String, method: String, path: String, json: [String: Any]? = nil, route: RouteGuard = RouteGuard()) async -> Result<Void, PairFailure> {
+        switch await call(server, method, path, token: token, json: json, route: route) {
         case .failure(let f): return .failure(f)
         case .success(let (status, _)):
             if status == 200 { return .success(()) }
@@ -169,8 +174,8 @@ enum PairClient {
         }
     }
 
-    static func devices(server: ServerURL, token: String) async -> Result<[DeviceEntry], PairFailure> {
-        switch await call(server, "GET", "/v1/devices", token: token) {
+    static func devices(server: ServerURL, token: String, route: RouteGuard = RouteGuard()) async -> Result<[DeviceEntry], PairFailure> {
+        switch await call(server, "GET", "/v1/devices", token: token, route: route) {
         case .failure(let f): return .failure(f)
         case .success(let (status, data)):
             guard status == 200, let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let list = o["devices"] as? [[String: Any]] else {

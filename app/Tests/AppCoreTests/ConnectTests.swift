@@ -90,6 +90,24 @@ final class ConnectTests: XCTestCase {
         else { XCTFail("a closed window accepted a request") }
     }
 
+    func testElevatedPairingRequiresExplicitRoleConfirmation() async throws {
+        let model = env.model
+        try model.saveSettings(serverURL: address, token: ownerToken, vaultPath: env.vault)
+        let server = try URLPolicy.parse(address)
+        model.pairPollInterval = 0.2
+        let result = await PairClient.request(server: server, label: "second-mac", role: "both")
+        let pair = try result.get()
+        await model.refreshDevices()
+        XCTAssertEqual(model.phonePairing?.requests.first?.role, "both")
+        await model.decidePair(pair.id, approve: true)
+        let pending = await PairClient.status(server: server, request: pair)
+        XCTAssertEqual(pending, .success(.pending))
+        await model.decidePair(pair.id, approve: true, confirmedRole: "both")
+        guard case .success(.approved(_, "both", _)) = await PairClient.status(server: server, request: pair) else {
+            return XCTFail("The confirmed request was not approved")
+        }
+    }
+
     /// With the server's pairing window closed the Mac waits for it instead of failing, and can be cancelled.
     func testWaitsForThePairingWindow() async throws {
         let m = env.model
@@ -139,6 +157,39 @@ final class ConnectTests: XCTestCase {
         XCTAssertEqual({ if case .failed = m.connectState { return true }; return false }(), true)
         m.connect(to: "http://127.0.0.1:1")   // nothing listens there
         await waitFor("unreachable") { if case .failed(let msg) = m.connectState { return msg == PairFailure.unreachable.message }; return false }
+    }
+
+    func testPairingRejectsNonHexIDAndUntrustedRoute() async throws {
+        let response = #"{"id":"1111111111111111111111111111111/","code":"123456"}"#
+        let server = FakeServer { fd, server in
+            server.write(fd, "HTTP/1.1 201 Created\r\nContent-Length: \(response.utf8.count)\r\nConnection: close\r\n\r\n\(response)")
+        }
+        defer { server.shutdown() }
+        let url = try URLPolicy.parse("http://127.0.0.1:\(server.port)")
+        let malformed = await PairClient.request(server: url, label: "test", role: "upload")
+        XCTAssertEqual(malformed, .failure(.unexpected))
+
+        let tailnet = try URLPolicy.parse("http://100.64.0.1")
+        let untrusted = RouteGuard(lookup: { _ in "en0" })
+        let blocked = await PairClient.request(server: tailnet, label: "test", role: "upload", route: untrusted)
+        XCTAssertEqual(blocked, .failure(.notTailscaleRoute))
+        let localTestURL = ServerURL(canonical: url.canonical, host: tailnet.host)
+        let deleted = await ServerClient(route: untrusted).deleteOwn(id: String(repeating: "a", count: 32),
+                                                                      server: localTestURL, token: goodToken)
+        XCTAssertFalse(deleted)
+        XCTAssertFalse(server.requests.contains { $0.hasPrefix("DELETE ") })
+    }
+
+    func testRevokeEncodesTheDeviceLabelAsOnePathSegment() async throws {
+        let server = FakeServer { fd, server in
+            server.write(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        }
+        defer { server.shutdown() }
+        try env.model.saveSettings(serverURL: "http://127.0.0.1:\(server.port)", token: goodToken, vaultPath: env.vault)
+        await env.model.revokeDevice("device/next?x=y")
+        XCTAssertTrue(server.requests.contains {
+            $0.hasPrefix("DELETE /v1/devices/device%2Fnext%3Fx%3Dy HTTP/")
+        }, "\(server.requests)")
     }
 
     func testDeviceLabelIsAcceptedByTheServer() {

@@ -6,6 +6,8 @@
 # NOTARY_PROFILE overrides the profile name (default "sendndes").
 set -eu
 : "${SIGN_IDENTITY:?set SIGN_IDENTITY to your \"Developer ID Application: ...\" certificate}"
+: "${NDES_PROVISIONING_PROFILE:?set NDES_PROVISIONING_PROFILE to the Developer ID provisioning profile path}"
+export NDES_PROVISIONING_PROFILE
 NOTARY_PROFILE=${NOTARY_PROFILE:-sendndes}
 
 cd "$(dirname "$0")/.."

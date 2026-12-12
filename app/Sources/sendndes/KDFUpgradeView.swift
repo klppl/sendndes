@@ -47,7 +47,7 @@ struct KDFUpgradeView: View {
                 ProgressView().controlSize(.small)
                 Text("Upgrading… this takes a few seconds. Don't lock the vault.").label(.callout).foregroundStyle(Theme.inkSoft)
             }
-        } else {
+        } else if model.rememberVaults {
             Toggle("Don't ask again for this vault", isOn: $dontAsk).toggleStyle(.checkbox)
         }
         HStack {

@@ -27,7 +27,6 @@ struct VaultBrowser: View {
     @State private var confirmOpen: FileEntry?
     /// The folder being browsed ("" = the top of the vault). A search shows matches from every folder.
     @State private var folder = ""
-    @AppStorage(Prefs.skipExternalOpenWarning) private var skipOpenWarning = false
     @AppStorage(Prefs.hideConnectHint) private var hideConnectHint = false
 
     private var visible: [FileEntry] {
@@ -96,7 +95,6 @@ struct VaultBrowser: View {
         } message: { _ in
             Text("This writes a temporary decrypted copy to disk (deleted when you lock or quit); the other app may keep its own copy. Open shows the file in this app without one.")
         }
-        .dialogSuppressionToggle("Don't ask again", isSuppressed: $skipOpenWarning)
     }
 
     /// After a vault is made: the optional next step, once, until it is done or dismissed.
@@ -361,7 +359,7 @@ struct VaultBrowser: View {
     /// Secondary: a temporary decrypted copy handed to the default app, after a warning.
     private func openExternallySelected() {
         guard chosen.count == 1, let e = chosen.first else { return }
-        if skipOpenWarning { openExternally(e) } else { confirmOpen = e }
+        confirmOpen = e
     }
 
     private func openExternally(_ e: FileEntry) {

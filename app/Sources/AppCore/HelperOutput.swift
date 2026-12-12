@@ -1,9 +1,7 @@
 import Foundation
 
-private let idPattern = try! NSRegularExpression(pattern: "^[0-9a-f]{32}$")
-
 func isValidID(_ s: String) -> Bool {
-    idPattern.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil
+    s.utf8.count == 32 && s.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
 }
 
 /// One line of `ndes ... --json`. Unknown keys are ignored; wrong types make the

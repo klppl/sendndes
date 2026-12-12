@@ -263,7 +263,8 @@ public actor HelperRunner {
         group.enter()
         DispatchQueue.global().async {
             let rfd = outP.fileHandleForReading.fileDescriptor
-            var pending = Data()
+            var pending = [UInt8](repeating: 0, count: maxLine)
+            var pendingCount = 0
             var total = 0
             var buf = [UInt8](repeating: 0, count: 1 << 16)
             var stopped = false
@@ -282,17 +283,26 @@ public actor HelperRunner {
                 case .lines(let onLine):
                     total += n
                     if total > maxTotal { stop(); continue }
-                    pending.append(contentsOf: buf[0..<n])
-                    while let nl = pending.firstIndex(of: 0x0A) {
-                        let line = pending[pending.startIndex..<nl]
-                        pending = Data(pending[(nl + 1)...])
-                        if line.count > maxLine || line.contains(0) { stop(); break }
-                        if !onLine(Data(line)) { stop(); break }
+                    for byte in buf[0..<n] {
+                        if byte == 0x0A {
+                            var line = pending.withUnsafeBytes { Data($0.prefix(pendingCount)) }
+                            let accepted = onLine(line)
+                            if !line.isEmpty {
+                                line.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) }
+                            }
+                            pending.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, pendingCount) }
+                            pendingCount = 0
+                            if !accepted { stop(); break }
+                        } else {
+                            guard byte != 0, pendingCount < maxLine else { stop(); break }
+                            pending[pendingCount] = byte
+                            pendingCount += 1
+                        }
                     }
-                    if !stopped && pending.count > maxLine { stop() }
                 }
             }
-            if case .raw = output { buf.withUnsafeMutableBytes { _ = memset_s($0.baseAddress!, $0.count, 0, $0.count) } }
+            pending.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) }
+            buf.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) }
             group.leave()
         }
 

@@ -35,10 +35,6 @@ enum Pane: String, CaseIterable, Identifiable {
 
 /// Preference keys owned by the views (AppCore keeps its own).
 enum Prefs {
-    /// Skip the warning before "Open in Default App" (a temporary decrypted copy). A new key: turning off the
-    /// old warning, which was about every Open, does not turn off this one.
-    static let skipExternalOpenWarning = "skipOpenInDefaultAppWarning"
-    static let recentVaults = "recentVaults"
     static let hideConnectHint = "hideConnectHint"
 }
 
@@ -47,19 +43,21 @@ enum RecentVaults {
     static let limit = 6
 
     static func list() -> [String] {
-        (UserDefaults.standard.stringArray(forKey: Prefs.recentVaults) ?? [])
+        guard UserDefaults.standard.bool(forKey: AppModel.rememberVaultsKey) else { return [] }
+        return (UserDefaults.standard.stringArray(forKey: AppModel.recentVaultsKey) ?? [])
             .filter { FileManager.default.fileExists(atPath: $0) }
     }
 
     static func note(_ path: String) {
-        guard !path.isEmpty else { return }
-        let rest = (UserDefaults.standard.stringArray(forKey: Prefs.recentVaults) ?? []).filter { $0 != path }
-        UserDefaults.standard.set(Array(([path] + rest).prefix(limit)), forKey: Prefs.recentVaults)
+        guard UserDefaults.standard.bool(forKey: AppModel.rememberVaultsKey), !path.isEmpty else { return }
+        let rest = (UserDefaults.standard.stringArray(forKey: AppModel.recentVaultsKey) ?? []).filter { $0 != path }
+        UserDefaults.standard.set(Array(([path] + rest).prefix(limit)), forKey: AppModel.recentVaultsKey)
     }
 
     static func remove(_ path: String) {
-        let rest = (UserDefaults.standard.stringArray(forKey: Prefs.recentVaults) ?? []).filter { $0 != path }
-        UserDefaults.standard.set(rest, forKey: Prefs.recentVaults)
+        guard UserDefaults.standard.bool(forKey: AppModel.rememberVaultsKey) else { return }
+        let rest = (UserDefaults.standard.stringArray(forKey: AppModel.recentVaultsKey) ?? []).filter { $0 != path }
+        UserDefaults.standard.set(rest, forKey: AppModel.recentVaultsKey)
     }
 }
 
@@ -134,7 +132,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: Binding(get: { model.recoveryKey != nil }, set: { _ in })) {
-            RecoveryKeyView(model: model).interactiveDismissDisabled()
+            RecoveryKeyView(model: model).background(RecoveryWindowProtection()).interactiveDismissDisabled()
         }
         .sheet(isPresented: $showCreate) { CreateVaultView(model: model, close: { showCreate = false }) }
         .sheet(isPresented: Binding(get: { model.kdfUpgrade != .hidden && !model.kdfUpgradeFromSettings && model.recoveryKey == nil },
@@ -279,4 +277,17 @@ struct AppCommands: Commands {
                 .disabled(model.lockState != .unlocked && model.lockState != .unlocking)
         }
     }
+}
+
+/// Applies capture protection to the actual SwiftUI host window, including sheets.
+struct RecoveryWindowProtection: NSViewRepresentable {
+    final class Marker: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.sharingType = .none
+        }
+    }
+
+    func makeNSView(context: Context) -> Marker { Marker() }
+    func updateNSView(_ view: Marker, context: Context) {}
 }

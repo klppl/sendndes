@@ -632,6 +632,12 @@ func TestPullTotalBytesCap(t *testing.T) {
 }
 
 // H1: plain http to a Tailscale address must go through a Tailscale interface.
+func TestOSRouteInterfaceRejectsNonTailscaleSource(t *testing.T) {
+	if name, err := osRouteInterface(netip.MustParseAddr("127.0.0.1")); err == nil {
+		t.Fatalf("loopback falsely accepted as a Tailscale route through %s", name)
+	}
+}
+
 func TestPullRefusesTailscaleURLNotRoutedThroughTailscale(t *testing.T) {
 	prev := routeInterfaceLookup
 	defer func() { routeInterfaceLookup = prev }()

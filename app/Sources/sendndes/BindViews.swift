@@ -8,7 +8,8 @@ struct BindSection: View {
 
     enum Sheet: Identifiable { case bind, unbind; var id: Self { self } }
 
-    static let explanation = "A copy of your vault folder (iCloud, backup, a stolen disk) can't be unlocked with the passphrase alone. On another Mac, after reinstalling macOS, or if this Mac's Keychain is reset, you need your recovery key."
+    static let loginKeychainWarning = "This build cannot use the data-protection keychain. Binding will store the device key in the login keychain, protected by your Mac password and included in Time Machine backups."
+    static let explanation = "After binding, a new copy of the vault folder requires the device key as well as the passphrase. On another Mac, after reinstalling macOS, or if this Mac's Keychain is reset, you need your recovery key."
 
     var body: some View {
         Section {
@@ -48,6 +49,7 @@ struct BindSheet: View {
     let close: () -> Void
     @State private var pass = ""
     @State private var key = ""
+    @State private var allowLoginKeychain = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -56,8 +58,12 @@ struct BindSheet: View {
                 .label(.body).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
             Text("Type your passphrase and your recovery key. The recovery key is the only way into this vault from anywhere else, so check that you have it before the vault depends on this Mac.")
                 .label(.callout).foregroundStyle(Theme.inkSoft).fixedSize(horizontal: false, vertical: true)
+            if model.bindingNeedsLoginKeychain {
+                Text(BindSection.loginKeychainWarning).foregroundStyle(Theme.tomatoText)
+                Toggle("Use the login keychain", isOn: $allowLoginKeychain)
+            }
             SecureField("Passphrase", text: $pass)
-            TextField("Recovery key (XXXX-XXXX-…)", text: $key)
+            SecureField("Recovery key (XXXX-XXXX-…)", text: $key)
                 .font(.system(.body, design: .monospaced)).autocorrectionDisabled()
             if let m = model.bindMessage { Text(verbatim: m).font(.callout) }
             HStack {
@@ -65,12 +71,13 @@ struct BindSheet: View {
                 Spacer()
                 Button("Cancel") { finish() }.keyboardShortcut(.cancelAction).disabled(model.bindBusy)
                 Button("Bind") { bind() }.keyboardShortcut(.defaultAction)
-                    .disabled(pass.isEmpty || key.isEmpty || model.bindBusy)
+                    .disabled(pass.isEmpty || key.isEmpty || model.bindBusy || (model.bindingNeedsLoginKeychain && !allowLoginKeychain))
             }
         }
         .padding(24).frame(width: 520)
         .background(Theme.paper)
         .interactiveDismissDisabled()
+        .background(RecoveryWindowProtection())
         .onAppear { model.bindMessage = nil }
         .onChange(of: model.lockState) { _, s in if s != .unlocked { finish() } }
     }
@@ -78,7 +85,7 @@ struct BindSheet: View {
     private func bind() {
         let (p, k) = (pass, key)
         Task {
-            if await model.bindToThisMac(passphrase: p, recoveryKey: k) { finish() }
+            if await model.bindToThisMac(passphrase: p, recoveryKey: k, allowLoginKeychain: allowLoginKeychain) { finish() }
         }
     }
 
@@ -131,7 +138,7 @@ struct RecoveryUnlockSheet: View {
             SheetHeader(mood: .happy, title: "Unlock with the recovery key")
             Text("The recovery key opens the vault on any Mac, without the passphrase. Afterwards you can set a new passphrase.")
                 .label(.body).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
-            TextField("XXXX-XXXX-…", text: $key)
+            SecureField("XXXX-XXXX-…", text: $key)
                 .font(.system(.body, design: .monospaced)).autocorrectionDisabled()
                 .onSubmit { unlock() }
             HStack {
@@ -142,6 +149,7 @@ struct RecoveryUnlockSheet: View {
         }
         .padding(24).frame(width: 520)
         .background(Theme.paper)
+        .background(RecoveryWindowProtection())
     }
 
     private func unlock() {
@@ -159,7 +167,8 @@ struct RecoveryUnlockSheet: View {
 struct NewPassphraseSheet: View {
     @Bindable var model: AppModel
     @State private var draft = NewPassphraseDraft()
-    @State private var bindAgain = false
+    @State private var bindAgain = true
+    @State private var allowLoginKeychain = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -167,13 +176,17 @@ struct NewPassphraseSheet: View {
             Text("You opened the vault with the recovery key. Choose a passphrase for everyday unlocking. Your files and your recovery key stay the same.")
                 .label(.body).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
             if model.vaultBound == true {
-                Text("The vault is bound to a Mac. The new passphrase removes that binding, so it opens the vault on its own again.")
+                Text(model.deviceKeyHere ? "This Mac keeps its existing binding." : "The new passphrase removes the binding to the other Mac.")
                     .label(.callout).foregroundStyle(Theme.inkSoft).fixedSize(horizontal: false, vertical: true)
             }
             NewPassphraseFields(draft: $draft, submit: save).disabled(model.changingPassphrase)
-            if model.bindAvailable {
+            if model.bindAvailable && !model.deviceKeyHere {
                 Toggle("Bind the vault to this Mac afterwards", isOn: $bindAgain).toggleStyle(.checkbox)
                 if bindAgain {
+                    if model.bindingNeedsLoginKeychain {
+                        Text(BindSection.loginKeychainWarning).foregroundStyle(Theme.tomatoText)
+                        Toggle("Use the login keychain", isOn: $allowLoginKeychain)
+                    }
                     Text(BindSection.explanation).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -184,7 +197,7 @@ struct NewPassphraseSheet: View {
                 Spacer()
                 Button("Later") { model.dismissNewPassphrase() }.keyboardShortcut(.cancelAction).disabled(model.changingPassphrase)
                 Button(model.changingPassphrase ? "Saving…" : "Set passphrase") { save() }.keyboardShortcut(.defaultAction)
-                    .disabled(!draft.ready || model.changingPassphrase)
+                    .disabled(!draft.ready || model.changingPassphrase || (requiresKeychainConsent && !allowLoginKeychain))
             }
         }
         .padding(24).frame(width: 540)
@@ -193,11 +206,15 @@ struct NewPassphraseSheet: View {
         .onAppear { if draft.passphrase.isEmpty { draft.generate() } }
     }
 
+    private var requiresKeychainConsent: Bool {
+        model.bindAvailable && !model.deviceKeyHere && bindAgain && model.bindingNeedsLoginKeychain
+    }
+
     private func save() {
-        guard draft.ready else { return }
+        guard draft.ready, !requiresKeychainConsent || allowLoginKeychain else { return }
         let (n, r, b) = (draft.passphrase, draft.repeated, bindAgain)
         Task {
-            if await model.setPassphraseAfterRecovery(new: n, repeated: r, bindAgain: b) { draft = NewPassphraseDraft() }
+            if await model.setPassphraseAfterRecovery(new: n, repeated: r, bindAgain: b, allowLoginKeychain: allowLoginKeychain) { draft = NewPassphraseDraft() }
         }
     }
 }

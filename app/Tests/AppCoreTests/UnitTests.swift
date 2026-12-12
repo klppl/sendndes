@@ -243,9 +243,12 @@ final class RouteGuardTests: XCTestCase {
         XCTAssertEqual(r, .failure(.notTailscaleRoute))
         XCTAssertTrue(UploadFailure.notTailscaleRoute.pausesQueue)
     }
-    func testSystemLookupFindsTheLoopbackInterfaceForLocalAddress() {
-        // 127.0.0.1 is owned by lo0 on macOS: proves the socket/getifaddrs path works.
-        XCTAssertEqual(RouteGuard.systemLookup("127.0.0.1"), "lo0")
+    func testSystemLookupRejectsNonTailnetSourceAddresses() {
+        XCTAssertNil(RouteGuard.systemLookup("127.0.0.1"))
+        XCTAssertNil(RouteGuard.systemLookup("::1"))
+        XCTAssertTrue(RouteGuard.isTailscaleAddress("100.64.0.1"))
+        XCTAssertTrue(RouteGuard.isTailscaleAddress("fd7a:115c:a1e0::1"))
+        XCTAssertFalse(RouteGuard.isTailscaleAddress("fd7a:115c:a1e1::1"))
     }
 }
 

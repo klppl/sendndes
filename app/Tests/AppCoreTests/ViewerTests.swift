@@ -187,6 +187,24 @@ final class CaptureTests: XCTestCase {
         XCTAssertEqual(listener.requests, [], "the reference was followed")
     }
 
+    func testPDFPreviewRejectsMoreThan128Pages() throws {
+        let doc = PDFDocument()
+        let image = NSImage(size: NSSize(width: 2, height: 2))
+        image.lockFocus()
+        NSColor.white.setFill()
+        NSRect(x: 0, y: 0, width: 2, height: 2).fill()
+        image.unlockFocus()
+        for index in 0..<129 { doc.insert(try XCTUnwrap(PDFPage(image: image)), at: index) }
+        let data = try XCTUnwrap(doc.dataRepresentation())
+        guard case .unsupported = ViewerPreview.decode(data, kind: .pdf) else {
+            return XCTFail("Accepted an over-budget PDF")
+        }
+        doc.removePage(at: 128)
+        guard case .pdf = ViewerPreview.decode(try XCTUnwrap(doc.dataRepresentation()), kind: .pdf) else {
+            return XCTFail("Rejected a PDF within the page budget")
+        }
+    }
+
     func testPDFOutsideLinksStripped() throws {
         let img = NSImage(size: NSSize(width: 200, height: 200))
         img.lockFocus(); NSColor.white.setFill(); NSRect(x: 0, y: 0, width: 200, height: 200).fill(); img.unlockFocus()
@@ -396,6 +414,18 @@ final class ViewerModelTests: XCTestCase {
         XCTAssertEqual(m.exportOffer, e)
         XCTAssertTrue(m.openMessage?.contains("too large") == true, m.openMessage ?? "")
         XCTAssertTrue(m.openFiles.isEmpty)
+    }
+
+    func testTextViewerHasItsOwnInputLimit() async throws {
+        await env.unlock()
+        let model = env.model
+        let source = env.writeSource("oversize.txt", Data(repeating: 65, count: (256 << 10) + 1))
+        model.addToVault(urls: [source])
+        await model.waitForAdds()
+        let entry = try XCTUnwrap(model.entries.first)
+        let file = await model.openInApp(entry)
+        XCTAssertNil(file)
+        XCTAssertEqual(model.exportOffer?.id, entry.id)
     }
 
     func testTamperedFileShowsNothing() async throws {
