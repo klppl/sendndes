@@ -418,14 +418,21 @@ func TestUpgradeSweepsStaleTemps(t *testing.T) {
 	dir, _ := v1Vault(t)
 	old := filepath.Join(dir, ".ndes-00112233445566aa.part")
 	fresh := filepath.Join(dir, ".ndes-00112233445566bb.part")
-	for _, p := range []string{old, fresh} {
+	// Old, but not names createTempAt makes: never touched.
+	foreign := []string{".ndes-backup.part", ".ndes-00112233445566CC.part", ".ndes-00112233445566a.part", ".ndes-00112233445566aaa.part"}
+	past := time.Now().Add(-20 * time.Minute)
+	for _, p := range append([]string{old, fresh}, foreign...) {
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(dir, p)
+		}
 		if err := os.WriteFile(p, []byte("partial"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-	}
-	past := time.Now().Add(-20 * time.Minute)
-	if err := os.Chtimes(old, past, past); err != nil {
-		t.Fatal(err)
+		if p != fresh {
+			if err := os.Chtimes(p, past, past); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	ok(t, upgradeIn(t, dir, nil))
 	if _, err := os.Stat(old); !os.IsNotExist(err) {
@@ -433,6 +440,12 @@ func TestUpgradeSweepsStaleTemps(t *testing.T) {
 	}
 	if _, err := os.Stat(fresh); err != nil {
 		t.Fatal("fresh temp file removed")
+	}
+	for _, n := range foreign {
+		if _, err := os.Stat(filepath.Join(dir, n)); err != nil {
+			t.Fatalf("%s removed: only createTempAt's own names are swept", n)
+		}
+		os.Remove(filepath.Join(dir, n))
 	}
 	os.Remove(fresh)
 	noTemps(t, dir)

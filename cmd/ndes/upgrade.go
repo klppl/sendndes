@@ -218,7 +218,8 @@ func upgradeConfig(v *dirHandle, read []byte, target core.KDFParams, pass string
 	})
 }
 
-// sweepStaleTemps removes .ndes-*.part files in the vault root that are older
+// sweepStaleTemps removes .ndes-<16 hex>.part files (exactly createTempAt's
+// names, nothing a user might have named alike) in the vault root that are older
 // than staleTempAge and that no process holds open (left by SIGKILL, an
 // out-of-memory kill or a power loss during a vault.json write; SPEC 4.6).
 // The caller holds the vault lock, so no other vault.json write is running.
@@ -228,8 +229,23 @@ func sweepStaleTemps(v *dirHandle) {
 		return
 	}
 	for _, e := range entries {
-		if n := e.Name(); strings.HasPrefix(n, ".ndes-") && strings.HasSuffix(n, core.PartSuffix) {
+		if n := e.Name(); isOwnTempName(n) {
 			v.removeIfStale(n)
 		}
 	}
+}
+
+// isOwnTempName reports whether n is exactly a name createTempAt makes:
+// ".ndes-" + 16 lowercase hex digits + ".part".
+func isOwnTempName(n string) bool {
+	const prefix = ".ndes-"
+	if len(n) != len(prefix)+16+len(core.PartSuffix) || !strings.HasPrefix(n, prefix) || !strings.HasSuffix(n, core.PartSuffix) {
+		return false
+	}
+	for _, c := range n[len(prefix) : len(prefix)+16] {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }

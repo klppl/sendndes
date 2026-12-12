@@ -402,6 +402,10 @@ public final class AppModel {
         var urls = defaults.dictionary(forKey: Self.urlsKey) as? [String: String] ?? [:]
         urls[path] = nil
         defaults.set(urls, forKey: Self.urlsKey)
+        if var declined = defaults.dictionary(forKey: Self.kdfUpgradeDeclinedKey) as? [String: Bool] {
+            declined[path] = nil
+            defaults.set(declined, forKey: Self.kdfUpgradeDeclinedKey)
+        }
         switchVault(to: next)
     }
 
@@ -1048,11 +1052,13 @@ public final class AppModel {
         case .success(let res):
             box.set(nil)
             keyBox.set(nil)
+            kdfUpgradeAvailable = false
             lockState = .locked
             vaultMessage = Self.message(forListingError: res.errorCode)
         case .failure(let m):
             box.set(nil)
             keyBox.set(nil)
+            kdfUpgradeAvailable = false
             lockState = .locked
             vaultMessage = m
         }
