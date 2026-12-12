@@ -19,6 +19,9 @@ if go version -m "$APP/Contents/Helpers/ndes" | grep -q ndes_testkdf; then
 	echo "error: the helper was built with the ndes_testkdf tag (test-only KDF cost)" >&2
 	exit 1
 fi
+# The app talks plain http to a Tailscale address; without this ATS key every such request fails (-1022).
+/usr/libexec/PlistBuddy -c 'Print NSAppTransportSecurity:NSAllowsArbitraryLoads' "$APP/Contents/Info.plist" | grep -qx true ||
+	{ echo "error: Info.plist lacks NSAppTransportSecurity/NSAllowsArbitraryLoads (http to Tailscale would fail)" >&2; exit 1; }
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")
 DMG=build/sendndes-$VERSION.dmg
 

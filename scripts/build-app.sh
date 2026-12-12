@@ -60,11 +60,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 	<key>CFBundleName</key><string>sendndes</string>
 	<key>CFBundleDisplayName</key><string>send n*des</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.2.0</string>
-	<key>CFBundleVersion</key><string>8</string>
+	<key>CFBundleShortVersionString</key><string>0.2.1</string>
+	<key>CFBundleVersion</key><string>9</string>
 	<key>LSMinimumSystemVersion</key><string>14.0</string>
 	<key>NSPrincipalClass</key><string>NSApplication</string>
 	<key>NSHighResolutionCapable</key><true/>
+	<!-- Plain http to a Tailscale address (100.64.0.0/10) is blocked by ATS otherwise, and NSAllowsLocalNetworking
+	     does not cover that range. The app's own policy (URLPolicy + RouteGuard) still allows http only to
+	     loopback or a Tailscale address routed through a Tailscale interface, and never follows redirects. -->
+	<key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
 </dict>
 </plist>
 PLIST
