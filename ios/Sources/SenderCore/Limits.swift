@@ -10,7 +10,7 @@ public enum SenderLimits {
     /// History keeps at most this many entries and drops entries older than seven days.
     public static let maxHistoryEntries = 20
     public static let historyLifetime: TimeInterval = 7 * 24 * 3600
-    public static let defaultFolder = "iPhone"
+    public static let defaultFolder = ""
     public static let maxNameBytes = 200
 
     public static var maxFileDescription: String { "90 MiB" }

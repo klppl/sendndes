@@ -284,7 +284,7 @@ struct SettingsView: View {
                         .plainTyping()
                     if !model.folderIsValid(folder) { Text("Not a valid folder name. Use names separated by /, with no . or .. parts.").font(.caption).foregroundStyle(Theme.tomatoText) }
                 } header: { Text("Where files go") } footer: {
-                    Text("Files arrive in this folder of your vault (default \"\(SenderLimits.defaultFolder)\").")
+                    Text("Files arrive in a subfolder of this device's folder in your vault. Leave empty to put them in the device's folder itself.")
                 }
                 Section {
                     Toggle("Send over Wi-Fi only", isOn: $model.settings.wifiOnly)
