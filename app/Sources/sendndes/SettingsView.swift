@@ -57,7 +57,7 @@ private struct GeneralTab: View {
 }
 
 private struct ServerTab: View {
-    let model: AppModel
+    @Bindable var model: AppModel
 
     var body: some View {
         Form {
@@ -67,6 +67,14 @@ private struct ServerTab: View {
                 Text("Inbox server")
             } footer: {
                 Text("Type the address of your server and press Connect. The server shows a code; approve it on the server's web page. Your Mac then keeps its own access in the Keychain, and files are locked on this Mac before they are sent.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                VaultCopySection(model: model)
+            } header: {
+                Text("Server copy of the vault")
+            } footer: {
+                Text("When the server keeps a copy (its storage mode is vault), this Mac sends it every change, encrypted as it is here. The server can’t read it. Devices you allow under Devices can then read the vault from the server. This Mac’s vault stays the master copy: keep it, and back it up somewhere other than the server.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
@@ -275,5 +283,35 @@ struct ChangePassphraseSheet: View {
                 close()
             }
         }
+    }
+}
+
+struct VaultCopySection: View {
+    @Bindable var model: AppModel
+
+    var body: some View {
+        switch model.vaultCopy {
+        case .notOffered:
+            Text("This server keeps no copy: files wait on it only until this Mac pulls them. To keep one, set NDESD_STORAGE=vault, or choose “Keep an encrypted copy of the vault” on the server’s admin page.")
+                .font(.callout).foregroundStyle(.secondary)
+            Button("Check again") { Task { await model.pushVaultCopy() } }
+                .disabled(model.pushRunning || !model.tokenIsSet)
+        case .unknown, .offered:
+            Toggle("Keep the server’s copy up to date", isOn: $model.syncVaultCopy)
+            HStack {
+                Button(model.pushRunning ? "Updating…" : "Update now") { Task { await model.pushVaultCopy() } }
+                    .disabled(model.pushRunning || !model.tokenIsSet)
+                if model.massDeletePending {
+                    Button("Update anyway", role: .destructive) { Task { await model.pushVaultCopy(allowMassDelete: true) } }
+                        .disabled(model.pushRunning)
+                }
+            }
+            if let s = model.pushSummary, let at = model.lastPush {
+                Text("\(s) (\(at.formatted(date: .omitted, time: .shortened)))").font(.callout).foregroundStyle(.secondary)
+            } else if model.vaultCopy == .unknown, model.tokenIsSet {
+                Text("Not checked yet.").font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        if let m = model.pushMessage { Text(verbatim: m).font(.callout) }
     }
 }

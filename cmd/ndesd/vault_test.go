@@ -149,7 +149,8 @@ func TestVaultCopyRefusesBadFiles(t *testing.T) {
 		{"traversal", "/v1/vault/file/../tokens", obj, nil, 400},
 		{"junk name", "/v1/vault/file/.DS_Store", obj, nil, 400},
 		{"record of wrong size", "/v1/vault/file/" + core.RecordPath(id), obj[:100], nil, 413},
-		{"config that is not one", "/v1/vault/file/vault.json", []byte(`{"v":4}`), nil, 400},
+		{"config that is not one", "/v1/vault/file/vault.json", []byte(`["v",4]`), nil, 400},
+		{"config that is not JSON", "/v1/vault/file/vault.json", []byte(`v=4`), nil, 400},
 	}
 	for _, c := range cases {
 		if code, body := env.call("PUT", c.path, testBearerToken, c.body, c.hdr); code != c.want {

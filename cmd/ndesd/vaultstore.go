@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -529,8 +530,11 @@ func (v *vaultStore) put(rel string, size int64, body io.Reader, wantSum string)
 		if err != nil {
 			return "", false, err
 		}
-		if _, err := core.ParseConfig(data); err != nil {
-			return "", false, err
+		// Only its shape: readers check vault.json themselves, and the server is not the judge of KDF costs
+		// or bindings (a newer tool may write what this server does not know).
+		var obj map[string]json.RawMessage
+		if len(data) > maxVaultConfigBytes || json.Unmarshal(data, &obj) != nil || obj["v"] == nil {
+			return "", false, fmt.Errorf("%w: vault.json is not a vault settings file", core.ErrMalformed)
 		}
 		if _, err := bw.Write(data); err != nil {
 			return "", false, err
