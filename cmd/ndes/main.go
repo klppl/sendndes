@@ -52,6 +52,10 @@ commands:
   ingest --inbox <dir>                   ingest sealed inbox files (.inb) from a directory
   pull --server <url> (--token-file <f> | --token-stdin)
                                          pull and ingest sealed files from a ndesd server
+  push --server <url> (--token-file <f> | --token-stdin) [--cache <f>] [--dry-run]
+                                         mirror the vault (encrypted, no key needed) to a ndesd
+                                         server in storage mode vault: upload what is new or
+                                         changed, delete what the vault no longer has
   verify                                 authenticate every file and state record
   passwd [--unbind | --bind-new]                      change the passphrase (a bound vault stays bound when
                                          the device key is given; --unbind only without it)
@@ -148,6 +152,7 @@ func (a *app) run(args []string) int {
 		"get":          a.cmdGet,
 		"ingest":       a.cmdIngest,
 		"pull":         a.cmdPull,
+		"push":         a.cmdPush,
 		"verify":       a.cmdVerify,
 		"passwd":       a.cmdPasswd,
 		"bind":         a.cmdBind,
