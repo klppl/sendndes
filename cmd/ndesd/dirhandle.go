@@ -296,13 +296,6 @@ type byteQuota struct {
 	reserved int64
 }
 
-// sealedEstimate is an upper bound for the stored size of an inbox file whose plaintext has n
-// bytes: 16 bytes of tag per chunk plus at most ~70 KiB of header and metadata.
-func sealedEstimate(n int64) int64 {
-	p := core.PaddedSize(n)
-	return p + 16*((p+core.ChunkSize-1)/core.ChunkSize) + 70<<10
-}
-
 // writeInboxAt atomically checks the inbox file quota and the byte quota (admission under
 // quotaMu, REV2-03 and L2) and creates a .ndes-<16 hex>.part temp file in d, writes the
 // sealed inbox stream, syncs and verifies it by reopening through d, then moves it to <id>.inb
@@ -342,7 +335,9 @@ func writeInboxAt(d *dirHandle, reg *tempRegistry, quotaMu *sync.Mutex, maxInbox
 			unlock()
 			return core.FileID{}, fmt.Errorf("%w: %w", errStorage, ferr)
 		}
-		room := free - bq.minFree
+		// Bytes admitted to uploads still in progress are not on disk yet, so they come off the free space
+		// too: two uploads that each fit alone cannot both eat into the margin (L5).
+		room := free - bq.minFree - bq.reserved
 		if need > remaining {
 			unlock()
 			return core.FileID{}, errBytesQuota

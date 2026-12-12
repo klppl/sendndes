@@ -2,8 +2,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
@@ -80,14 +78,6 @@ func freeAddr(t *testing.T) string {
 	return ln.Addr().String()
 }
 
-func randKeyText(t *testing.T) string {
-	var a, b [32]byte
-	rand.Read(a[:])
-	rand.Read(b[:])
-	e := base64.StdEncoding
-	return "inbox_pub: " + e.EncodeToString(a[:]) + "\nk_auth: " + e.EncodeToString(b[:]) + "\n"
-}
-
 func TestAdminRefusesPublicAndProxied(t *testing.T) {
 	e := newAdminEnv(t)
 	for _, remote := range []string{"8.8.8.8:1234", "[2001:4860::1]:1"} {
@@ -158,38 +148,57 @@ func TestAdminCSRFGuards(t *testing.T) {
 	}
 }
 
-func TestAdminLinkConfigureAndRun(t *testing.T) {
+// pairMac pairs a device of role both through the manager (as the Mac app and the admin page would) and
+// returns its token.
+func (e *adminEnv) pairMac(label string) string {
+	e.t.Helper()
+	e.m.pair.open(time.Hour, roleBoth)
+	id, _, err := e.m.pair.request(label, "both", secretHash("s-"+label), "c")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := e.m.pair.approve(id); err != nil {
+		e.t.Fatal(err)
+	}
+	st, err := e.m.pair.status(id, "s-"+label)
+	if err != nil || st.Token == "" {
+		e.t.Fatalf("collect: %+v %v", st, err)
+	}
+	return st.Token
+}
+
+func TestAdminConfigureAndRun(t *testing.T) {
 	e := newAdminEnv(t)
 	e.m.setPassword("correct horse battery")
 	e.ok("POST", "/api/login", map[string]string{"password": "correct horse battery"})
 
-	if w := e.do("POST", "/api/keys", "127.0.0.1:1", map[string]string{"text": "inbox_pub: nope"}, nil); w.Code != 400 {
-		t.Fatalf("bad keys: %d", w.Code)
-	}
-	e.ok("POST", "/api/keys", map[string]string{"text": randKeyText(t)})
-
-	fi, err := os.Stat(e.m.path(confFileName))
-	if err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("server.conf mode: %v %v", fi, err)
-	}
-	var tok struct{ Token string }
-	json.Unmarshal(e.ok("GET", "/api/token", nil).Body.Bytes(), &tok)
-	if len(tok.Token) < minTokenLen {
-		t.Fatalf("token too short: %q", tok.Token)
+	// L4, H1: there is no vault-keys box and no shared token any more.
+	for _, c := range [][2]string{{"POST", "/api/keys"}, {"GET", "/api/token"}, {"POST", "/api/token/regenerate"}} {
+		if w := e.do(c[0], c[1], "127.0.0.1:1", map[string]string{"text": "inbox_pub: x"}, nil); w.Code != 404 {
+			t.Fatalf("%s %s: %d, want 404", c[0], c[1], w.Code)
+		}
 	}
 
-	settings := map[string]any{"listen": freeAddr(t), "max_upload_bytes": 10 << 20, "max_inbox_files": 5, "max_concurrent_uploads": 2}
-	w := e.ok("POST", "/api/settings", settings)
+	settings := map[string]any{"listen": freeAddr(t), "max_upload_bytes": 10 << 20, "max_inbox_files": 5, "max_concurrent_uploads": 2, "max_inbox_age_days": 7}
+	e.ok("POST", "/api/settings", settings)
+	w := e.ok("POST", "/api/server/start", nil)
 	var st syncStatus
 	json.Unmarshal(w.Body.Bytes(), &st)
-	if !st.Running || !st.Linked {
-		t.Fatalf("expected running+linked, got %+v", st)
+	if !st.Running {
+		t.Fatalf("expected running, got %+v", st)
+	}
+	if _, err := os.Stat(e.m.path(confFileName)); err == nil {
+		t.Fatal("server.conf was written")
+	}
+	if h := e.m.handler.Load(); h == nil || h.opts.maxInboxAge != 7*24*time.Hour || h.opts.minFreeBytes != defaultMinFreeBytes {
+		t.Fatalf("settings not applied (L5, L10): %+v", h.opts)
 	}
 
-	// The sync server answers with the token it generated, and rejects others.
+	// A paired device's token works on the sync server; others are refused; a revoked one stops working.
+	tok := e.pairMac("mac")
 	url := "http://" + st.Addr + "/inbox"
 	req, _ := http.NewRequest("GET", url, nil)
-	req.Header.Set("Authorization", "Bearer "+tok.Token)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("sync GET /inbox: %v %v", resp, err)
@@ -200,15 +209,10 @@ func TestAdminLinkConfigureAndRun(t *testing.T) {
 		t.Fatalf("wrong token must be 401, got %d", resp.StatusCode)
 	}
 	resp.Body.Close()
-
-	// New token invalidates the old one on the running server.
-	var nt struct{ Token string }
-	json.Unmarshal(e.ok("POST", "/api/token/regenerate", map[string]string{}).Body.Bytes(), &nt)
-	st = e.m.status()
-	req, _ = http.NewRequest("GET", "http://"+st.Addr+"/inbox", nil)
-	req.Header.Set("Authorization", "Bearer "+tok.Token)
+	e.ok("DELETE", "/api/devices/mac", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	if resp, _ = http.DefaultClient.Do(req); resp.StatusCode != 401 {
-		t.Fatalf("old token must be rejected, got %d", resp.StatusCode)
+		t.Fatalf("revoked token must be rejected, got %d", resp.StatusCode)
 	}
 	resp.Body.Close()
 
@@ -251,6 +255,10 @@ func TestSettingsValidation(t *testing.T) {
 		"half tls":          func(s *syncSettings) { s.TLSCert = "/x" },
 		"tiny upload":       func(s *syncSettings) { s.MaxUploadBytes = 10 },
 		"zero files":        func(s *syncSettings) { s.MaxInboxFiles = 0 },
+		"no inbox age":      func(s *syncSettings) { s.MaxInboxAgeDays = 0 },
+		"huge inbox age":    func(s *syncSettings) { s.MaxInboxAgeDays = 3651 },
+		"bad proxy":         func(s *syncSettings) { s.TrustedProxies = "banana" },
+		"trust everyone":    func(s *syncSettings) { s.TrustedProxies = "0.0.0.0/0" },
 	}
 	for name, mut := range cases {
 		s := good
@@ -302,7 +310,6 @@ func TestAdminSetupDone(t *testing.T) {
 	if st.Sync.SetupDone {
 		t.Fatal("a fresh install must not start as set up")
 	}
-	e.ok("POST", "/api/keys", map[string]string{"text": randKeyText(t)})
 	e.ok("POST", "/api/setup/finish", map[string]string{})
 	json.Unmarshal(e.ok("GET", "/api/status", nil).Body.Bytes(), &st)
 	if !st.Sync.SetupDone {
@@ -322,23 +329,23 @@ func TestAdminSetupDone(t *testing.T) {
 		t.Fatal("restart mid-setup must not count as finished")
 	}
 	mid.dir.Close()
+}
 
-	// An install linked before the guided setup existed counts as set up.
-	e.m.shutdown()
-	data, _ := os.ReadFile(e.m.path(stateFileName))
-	var raw map[string]any
-	json.Unmarshal(data, &raw)
-	delete(raw, "setup_done")
-	data, _ = json.Marshal(raw)
-	os.WriteFile(e.m.path(stateFileName), data, 0o600)
-	e.m.dir.Close()
-	m2, err := newManager(e.dir, "127.0.0.1:8485", false, io.Discard)
-	if err != nil {
-		t.Fatal(err)
+// H1, L4: a server.conf from an older version (vault keys, a plaintext shared token) stops managed mode from
+// starting, so the owner deletes it knowingly; nothing reads it.
+func TestManagedRefusesAnOldServerConf(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	os.MkdirAll(dir, 0o700)
+	os.WriteFile(filepath.Join(dir, confFileName), []byte("k_auth: AAAA\ntoken: secret-shared-token-0123456789abcdef\n"), 0o600)
+	if _, err := newManager(dir, "127.0.0.1:8485", false, io.Discard); err == nil || !strings.Contains(err.Error(), "k_auth") {
+		t.Fatalf("an old server.conf was accepted: %v", err)
 	}
-	defer m2.dir.Close()
-	if !m2.status().SetupDone {
-		t.Fatal("linked install without the field should load as set up")
+	var out, errb bytes.Buffer
+	if code := run([]string{"--data", dir, "--sync-listen", "127.0.0.1:0"}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "server.conf") {
+		t.Fatalf("run: %d %q", code, errb.String())
+	}
+	if strings.Contains(errb.String(), "secret-shared-token") {
+		t.Fatal("the error repeats the file's content")
 	}
 }
 
@@ -351,8 +358,8 @@ func TestAdminKeylessServerPairsADevice(t *testing.T) {
 	w := e.ok("POST", "/api/server/start", nil)
 	var st syncStatus
 	json.Unmarshal(w.Body.Bytes(), &st)
-	if !st.Running || st.Linked {
-		t.Fatalf("a keyless server must run and not be 'linked': %+v", st)
+	if !st.Running {
+		t.Fatalf("the server must run: %+v", st)
 	}
 	if _, err := os.Stat(e.m.path(confFileName)); err == nil {
 		t.Fatal("a keyless server wrote server.conf")
@@ -373,7 +380,15 @@ func TestAdminKeylessServerPairsADevice(t *testing.T) {
 	if c, _ := post("/v1/pair/request", "", map[string]string{"label": "mac", "role": "both", "secret_hash": secretHash("s")}); c != 403 {
 		t.Fatalf("closed window: %d", c)
 	}
+	// L7: a window opened for phones (the default) refuses a request for full access.
 	e.ok("POST", "/api/pairing/open", map[string]int{"minutes": 5})
+	if c, _ := post("/v1/pair/request", "", map[string]string{"label": "mac", "role": "both", "secret_hash": secretHash("s")}); c != 403 {
+		t.Fatalf("role both through an upload window: %d", c)
+	}
+	if w := e.do("POST", "/api/pairing/open", "127.0.0.1:1", map[string]any{"minutes": 5, "role": "pull"}, nil); w.Code != 400 {
+		t.Fatalf("a pull window: %d", w.Code)
+	}
+	e.ok("POST", "/api/pairing/open", map[string]any{"minutes": 5, "role": "both"})
 	c, data := post("/v1/pair/request", "", map[string]string{"label": "mac", "role": "both", "secret_hash": secretHash("s")})
 	var rr reqResp
 	json.Unmarshal(data, &rr)
@@ -382,10 +397,11 @@ func TestAdminKeylessServerPairsADevice(t *testing.T) {
 	}
 	// The admin page lists it with the same code the device was told.
 	var view struct {
+		Role     string        `json:"role"`
 		Requests []pendingInfo `json:"requests"`
 	}
 	json.Unmarshal(e.ok("GET", "/api/pairing", nil).Body.Bytes(), &view)
-	if len(view.Requests) != 1 || view.Requests[0].Code != rr.Code {
+	if len(view.Requests) != 1 || view.Requests[0].Code != rr.Code || view.Requests[0].Role != "both" || view.Role != "both" {
 		t.Fatalf("admin view: %+v (device code %s)", view, rr.Code)
 	}
 	e.ok("POST", "/api/pairing/"+rr.ID+"/approve", nil)
@@ -421,49 +437,36 @@ func TestAdminKeylessServerPairsADevice(t *testing.T) {
 	if ping(ps.Token) != 401 {
 		t.Fatal("a revoked device still works")
 	}
-	// Server-side sealing is not on without keys.
-	rq, _ := http.NewRequest("PUT", base+"/inbox", strings.NewReader("x"))
-	rq.Header.Set("Authorization", "Bearer "+ps.Token)
-	if rp, _ := http.DefaultClient.Do(rq); rp != nil {
-		rp.Body.Close()
-	}
 }
 
 func TestAdminStartOverRemovesWhatWasPicked(t *testing.T) {
 	e := newAdminEnv(t)
 	e.m.setPassword("correct horse battery")
 	e.ok("POST", "/api/login", map[string]string{"password": "correct horse battery"})
-	e.ok("POST", "/api/keys", map[string]string{"text": randKeyText(t)})
-	e.ok("POST", "/api/settings", map[string]any{"listen": freeAddr(t), "max_upload_bytes": 10 << 20, "max_inbox_files": 5, "max_concurrent_uploads": 2})
+	e.ok("POST", "/api/settings", map[string]any{"listen": freeAddr(t), "max_upload_bytes": 10 << 20, "max_inbox_files": 5, "max_concurrent_uploads": 2, "max_inbox_age_days": 30})
 	e.ok("POST", "/api/setup/finish", nil)
-	// A device and a waiting file.
-	e.m.pair.open(time.Hour)
-	_, rr, _ := func() (int, reqResp, string) {
-		id, code, err := e.m.pair.request("phone", "upload", secretHash("s"), "c")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return 0, reqResp{ID: id, Code: code}, ""
-	}()
-	if err := e.m.pair.approve(rr.ID); err != nil {
-		t.Fatal(err)
-	}
+	// A device.
+	e.pairMac("mac")
 	if len(e.m.tokens.devices()) != 1 {
 		t.Fatal("no device")
 	}
-	// Nothing ticked: only the guided setup comes back; the device and the keys stay.
+	// Nothing ticked: only the guided setup comes back; the device stays.
 	e.ok("POST", "/api/reset", map[string]bool{})
 	var st syncStatus
 	json.Unmarshal(e.ok("GET", "/api/status", nil).Body.Bytes(), &struct {
 		Sync *syncStatus `json:"sync"`
 	}{&st})
-	if st.SetupDone || len(e.m.tokens.devices()) != 1 || !e.m.configured() {
+	if st.SetupDone || len(e.m.tokens.devices()) != 1 {
 		t.Fatalf("reset with nothing ticked: %+v devices=%d", st, len(e.m.tokens.devices()))
 	}
-	// Devices and keys ticked.
-	e.ok("POST", "/api/reset", map[string]bool{"devices": true, "keys": true, "settings": true})
-	if len(e.m.tokens.devices()) != 0 || e.m.configured() || e.m.pair.secondsOpen() != 0 {
-		t.Fatal("devices, keys or the pairing window survived")
+	// There is no "keys" choice any more.
+	if w := e.do("POST", "/api/reset", "127.0.0.1:1", map[string]bool{"keys": true}, nil); w.Code != 400 {
+		t.Fatalf("reset keys: %d", w.Code)
+	}
+	// Devices and settings ticked.
+	e.ok("POST", "/api/reset", map[string]bool{"devices": true, "settings": true})
+	if len(e.m.tokens.devices()) != 0 || e.m.pair.secondsOpen() != 0 {
+		t.Fatal("devices or the pairing window survived")
 	}
 	if _, err := os.Stat(e.m.path(tokensFileName)); err == nil {
 		t.Fatal("the tokens file survived")

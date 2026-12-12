@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,7 +29,6 @@ const (
 func sealedEnv(t *testing.T, mutate func(*serverOpts)) *testServerEnv {
 	t.Helper()
 	opts := defaultServerOpts()
-	opts.enableServerSealing = false
 	if mutate != nil {
 		mutate(&opts)
 	}
@@ -142,22 +142,6 @@ func TestRolesAndPing(t *testing.T) {
 	}
 	if code, _ := env.call("GET", "/inbox", testBearerToken, nil, nil); code != 200 {
 		t.Fatalf("both list: %d", code)
-	}
-}
-
-func TestServerSealingIsOffByDefault(t *testing.T) {
-	env := sealedEnv(t, nil)
-	code, _ := env.call("PUT", "/inbox", testBearerToken, []byte("plaintext"), map[string]string{"X-Ndes-Name": "a.txt"})
-	if code != 404 {
-		t.Fatalf("PUT /inbox with server sealing off: %d, want 404", code)
-	}
-	if ids, _, _ := env.dirH.listInboxIDs(); len(ids) != 0 {
-		t.Fatal("something was stored")
-	}
-	// And when it is on, the same call works (the old behaviour).
-	on := startTestServer(t, defaultServerOpts())
-	if code, _ := on.call("PUT", "/inbox", testBearerToken, []byte("plaintext"), map[string]string{"X-Ndes-Name": "a.txt"}); code != 201 {
-		t.Fatalf("PUT /inbox with server sealing on: %d", code)
 	}
 }
 
@@ -477,7 +461,7 @@ func TestFailedAuthLimiterAndClientKey(t *testing.T) {
 		t.Fatalf("bucket should still be exhausted: %d", c)
 	}
 
-	// Without --client-ip-header, headers never change the key.
+	// Without trusted proxies, headers never change the key: not even from loopback (L8's old rule).
 	hdr := map[string][]string{"Cf-Connecting-Ip": {"198.51.100.7"}, "X-Forwarded-For": {"198.51.100.8"}}
 	req := httptest.NewRequest("GET", "/", nil)
 	req.RemoteAddr = "127.0.0.1:1"
@@ -485,47 +469,77 @@ func TestFailedAuthLimiterAndClientKey(t *testing.T) {
 		req.Header[k] = v
 	}
 	if k := srv.clientKey(req); k != "127.0.0.1" {
-		t.Fatalf("header trusted without the option: %s", k)
+		t.Fatalf("header trusted without trusted proxies: %s", k)
 	}
 
-	// With the option: loopback peer + exactly one IP is trusted; everything else falls back to the peer.
-	srv.opts.clientIPHeader = "CF-Connecting-IP"
-	key := func(peer string, vals ...string) string {
+	// With trusted proxies (L6, L8): only a trusted peer's headers count. X-Forwarded-For is read from the
+	// right, skipping trusted hops; Cf-Connecting-Ip or X-Real-IP only without it, and only as one address.
+	srv.opts.trustedProxies, _ = parseProxySet("127.0.0.1, ::1, 172.16.0.0/12")
+	key := func(peer string, hdr map[string][]string) string {
 		r := httptest.NewRequest("GET", "/", nil)
 		r.RemoteAddr = peer
-		if vals != nil {
-			r.Header["Cf-Connecting-Ip"] = vals
+		for k, v := range hdr {
+			r.Header[k] = v
 		}
-		r.Header["X-Forwarded-For"] = []string{"9.9.9.9"}
 		return srv.clientKey(r)
 	}
+	xff := func(v ...string) map[string][]string { return map[string][]string{"X-Forwarded-For": v} }
+	cf := func(v ...string) map[string][]string { return map[string][]string{"Cf-Connecting-Ip": v} }
 	for _, c := range []struct {
 		name, peer string
-		vals       []string
+		hdr        map[string][]string
 		want       string
 	}{
-		{"loopback with one IP", "127.0.0.1:1", []string{"198.51.100.7"}, "198.51.100.7"},
-		{"loopback v6 with one IP", "[::1]:1", []string{"2001:db8::1"}, "2001:db8::1"},
-		{"non-loopback peer spoofing", "203.0.113.9:1", []string{"198.51.100.7"}, "203.0.113.9"},
-		{"private non-loopback peer", "10.0.0.5:1", []string{"198.51.100.7"}, "10.0.0.5"},
-		{"two IPs in one value", "127.0.0.1:1", []string{"198.51.100.7, 198.51.100.8"}, "127.0.0.1"},
-		{"two header lines", "127.0.0.1:1", []string{"198.51.100.7", "198.51.100.8"}, "127.0.0.1"},
-		{"not an IP", "127.0.0.1:1", []string{"banana"}, "127.0.0.1"},
-		{"empty", "127.0.0.1:1", []string{""}, "127.0.0.1"},
+		{"loopback proxy, one XFF", "127.0.0.1:1", xff("198.51.100.7"), "198.51.100.7"},
+		{"docker proxy, one XFF", "172.18.0.3:1", xff("198.51.100.7"), "198.51.100.7"},
+		{"client-forged XFF left of the real one", "127.0.0.1:1", xff("1.2.3.4, 198.51.100.7"), "198.51.100.7"},
+		{"forged value in a second line before", "127.0.0.1:1", xff("1.2.3.4", "198.51.100.7"), "198.51.100.7"},
+		{"trusted hops skipped", "127.0.0.1:1", xff("198.51.100.7, 172.18.0.9"), "198.51.100.7"},
+		{"unparsable hop stops at the last good one", "127.0.0.1:1", xff("198.51.100.7, banana"), "127.0.0.1"},
+		{"Cf-Connecting-Ip without XFF", "[::1]:1", cf("2001:db8::1"), "2001:db8::1"},
+		{"two Cf-Connecting-Ip lines", "127.0.0.1:1", cf("198.51.100.7", "198.51.100.8"), "127.0.0.1"},
+		{"Cf-Connecting-Ip not an IP", "127.0.0.1:1", cf("banana"), "127.0.0.1"},
+		{"untrusted public peer spoofing", "203.0.113.9:1", xff("198.51.100.7"), "203.0.113.9"},
+		{"untrusted private peer spoofing", "10.0.0.5:1", cf("198.51.100.7"), "10.0.0.5"},
 		{"absent", "127.0.0.1:1", nil, "127.0.0.1"},
 	} {
-		if got := key(c.peer, c.vals...); got != limiterKey(c.want) {
-			t.Errorf("%s: key %q, want %q", c.name, got, c.want)
+		if got := key(c.peer, c.hdr); got != limiterKey(c.want) {
+			t.Errorf("%s: key %q, want %q", c.name, got, limiterKey(c.want))
 		}
 	}
 }
 
+func TestParseProxySet(t *testing.T) {
+	ps, err := parseProxySet(" 127.0.0.1, ::1  172.16.0.0/12,::ffff:10.0.0.0/104 ")
+	if err != nil || len(ps) != 4 {
+		t.Fatalf("%v %v", ps, err)
+	}
+	for _, a := range []string{"127.0.0.1", "::1", "172.31.255.255", "10.1.2.3", "::ffff:172.17.0.1"} {
+		if !ps.contains(netip.MustParseAddr(a)) {
+			t.Errorf("%s not trusted", a)
+		}
+	}
+	for _, a := range []string{"127.0.0.2", "172.32.0.1", "11.0.0.1", "::2"} {
+		if ps.contains(netip.MustParseAddr(a)) {
+			t.Errorf("%s trusted", a)
+		}
+	}
+	for _, bad := range []string{"banana", "0.0.0.0/0", "::/0", "10.0.0.0/33", "1.2.3.4/x"} {
+		if _, err := parseProxySet(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	if ps, err := parseProxySet(""); err != nil || len(ps) != 0 {
+		t.Fatal("empty list")
+	}
+}
+
 func TestLimiterBucketsPerClientBehindProxy(t *testing.T) {
-	env := sealedEnv(t, func(o *serverOpts) { o.clientIPHeader = "CF-Connecting-IP" })
+	env := sealedEnv(t, func(o *serverOpts) { o.trustedProxies, _ = parseProxySet("172.16.0.0/12") })
 	do := func(client string) int {
 		req := httptest.NewRequest("GET", "/v1/ping", nil)
-		req.RemoteAddr = "127.0.0.1:4000"
-		req.Header.Set("CF-Connecting-IP", client)
+		req.RemoteAddr = "172.18.0.2:4000" // cloudflared in another container
+		req.Header.Set("X-Forwarded-For", client)
 		req.Header.Set("Authorization", "Bearer nope")
 		rec := httptest.NewRecorder()
 		env.srv.ServeHTTP(rec, req)
@@ -546,10 +560,6 @@ func TestStartupRefusals(t *testing.T) {
 	tmp := t.TempDir()
 	inbox := filepath.Join(tmp, "inbox")
 	os.Mkdir(inbox, 0o700)
-	var pub, kauth [core.KeySize]byte
-	pub[0], kauth[0] = 1, 2
-	conf := filepath.Join(tmp, "server.conf")
-	os.WriteFile(conf, []byte(fmt.Sprintf("inbox_pub: %s\nk_auth: %s\ntoken: %s\n", strictB64.EncodeToString(pub[:]), strictB64.EncodeToString(kauth[:]), testBearerToken)), 0o600)
 	tokens := filepath.Join(tmp, "tokens")
 	os.WriteFile(tokens, []byte("upload phone "+hashHex(uploadToken)+"\n"), 0o600)
 	loose := filepath.Join(tmp, "loose")
@@ -564,12 +574,18 @@ func TestStartupRefusals(t *testing.T) {
 		args []string
 		want string
 	}{
-		{"key material without the opt-in", []string{"--config", conf, "--inbox", inbox, "--tokens-file", tokens}, "must not hold"},
-		{"opt-in without keys", []string{"--enable-server-sealing", "--tokens-file", tokens, "--inbox", inbox}, "needs --config"},
-		{"no tokens at all", []string{"--inbox", inbox}, "no tokens"},
+		// H1, L4: the old server-side sealing and the plaintext shared token are gone, flags and all.
+		{"server sealing config", []string{"--config", plain, "--inbox", inbox, "--tokens-file", tokens}, "not defined: -config"},
+		{"server sealing opt-in", []string{"--enable-server-sealing", "--tokens-file", tokens, "--inbox", inbox}, "not defined: -enable-server-sealing"},
+		{"plaintext token file", []string{"--token-file", plain, "--inbox", inbox}, "not defined: -token-file"},
+		{"loopback-only client IP header", []string{"--tokens-file", tokens, "--inbox", inbox, "--client-ip-header", "Cf-Connecting-Ip"}, "not defined: -client-ip-header"},
+		{"no tokens at all", []string{"--inbox", inbox}, "required"},
 		{"loose tokens file", []string{"--tokens-file", loose, "--inbox", inbox}, "permissions"},
 		{"broken tokens file", []string{"--tokens-file", broken, "--inbox", inbox}, "line 1"},
-		{"bad header name", []string{"--tokens-file", tokens, "--inbox", inbox, "--client-ip-header", "bad name"}, "header name"},
+		{"trusting everyone", []string{"--tokens-file", tokens, "--inbox", inbox, "--trusted-proxies", "0.0.0.0/0"}, "every address"},
+		{"bad trusted proxy", []string{"--tokens-file", tokens, "--inbox", inbox, "--trusted-proxies", "banana"}, "not an address"},
+		{"pull pairing window", []string{"--tokens-file", tokens, "--inbox", inbox, "--pairing", "--pairing-open-minutes", "5", "--pairing-open-role", "pull"}, "upload or both"},
+		{"inbox age zero", []string{"--tokens-file", tokens, "--inbox", inbox, "--max-inbox-age-days", "0"}, "1 to 3650"},
 	}
 	for _, c := range cases {
 		var out, errb bytes.Buffer
@@ -581,26 +597,6 @@ func TestStartupRefusals(t *testing.T) {
 				t.Errorf("%s: output repeats a token or hash", c.name)
 			}
 		}
-	}
-}
-
-func TestLegacyTokenFileWarnsWithoutPrintingIt(t *testing.T) {
-	tmp := t.TempDir()
-	inbox := filepath.Join(tmp, "inbox")
-	os.Mkdir(inbox, 0o700)
-	plain := filepath.Join(tmp, "plain")
-	os.WriteFile(plain, []byte(testBearerToken+"\n"), 0o600)
-	// A bad listen address makes run return right after the config is loaded and the warning is printed.
-	var out, errb bytes.Buffer
-	code := run([]string{"--token-file", plain, "--inbox", inbox, "--listen", "127.0.0.1:99999"}, &out, &errb)
-	if code == 0 {
-		t.Fatal("unexpected success")
-	}
-	if !strings.Contains(errb.String(), "deprecated") {
-		t.Fatalf("no deprecation warning: %q", errb.String())
-	}
-	if strings.Contains(errb.String(), testBearerToken) {
-		t.Fatal("the warning prints the token")
 	}
 }
 
@@ -681,22 +677,6 @@ func TestNoTokenOrIDInResponsesToWrongRole(t *testing.T) {
 	}
 }
 
-func TestUploadOnlyTokenCannotUseServerSideSealing(t *testing.T) {
-	opts := defaultServerOpts() // server-side sealing on, as in managed mode
-	env := startTestServer(t, opts)
-	env.srv.setTokens(mustTokens(t, "upload phone "+hashHex(uploadToken), "both owner "+hashHex(testBearerToken)))
-	hdr := map[string]string{"X-Ndes-Name": "evil.txt"}
-	if code, _ := env.call("PUT", "/inbox", uploadToken, []byte("plaintext"), hdr); code != 403 {
-		t.Fatalf("an upload token reached server-side sealing: %d", code)
-	}
-	if ids, _, _ := env.dirH.listInboxIDs(); len(ids) != 0 {
-		t.Fatal("a file was sealed for an upload-only token")
-	}
-	if code, _ := env.call("PUT", "/inbox", testBearerToken, []byte("plaintext"), hdr); code != 201 {
-		t.Fatalf("the owner's token: %d", code)
-	}
-}
-
 func TestPerTokenUploadSlotsAndNoStore(t *testing.T) {
 	env := sealedEnv(t, func(o *serverOpts) { o.maxConcurrentPUTs = 8; o.ioTimeout = 3 * time.Second })
 	if code, _ := env.call("GET", "/v1/ping", uploadToken, nil, nil); code != 204 {
@@ -772,7 +752,7 @@ func TestLimiterKeyUsesTheIPv6PrefixAndEvictsOneEntry(t *testing.T) {
 	}
 }
 
-func TestSIGHUPDoesNotStopAServerWithoutATokensFile(t *testing.T) {
+func TestSIGHUPReloadsWithoutStoppingTheServer(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "ndesd")
 	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Skipf("cannot build: %v %s", err, out)
@@ -780,9 +760,9 @@ func TestSIGHUPDoesNotStopAServerWithoutATokensFile(t *testing.T) {
 	tmp := t.TempDir()
 	inbox := filepath.Join(tmp, "inbox")
 	os.Mkdir(inbox, 0o700)
-	tok := filepath.Join(tmp, "tok")
-	os.WriteFile(tok, []byte(testBearerToken+"\n"), 0o600)
-	cmd := exec.Command(bin, "--token-file", tok, "--inbox", inbox, "--listen", "127.0.0.1:0")
+	tok := filepath.Join(tmp, "tokens")
+	os.WriteFile(tok, []byte("both mac "+hashHex(testBearerToken)+"\n"), 0o600)
+	cmd := exec.Command(bin, "--tokens-file", tok, "--inbox", inbox, "--listen", "127.0.0.1:0")
 	var errb safeBuffer
 	cmd.Stderr = &errb
 	if err := cmd.Start(); err != nil {
@@ -797,11 +777,11 @@ func TestSIGHUPDoesNotStopAServerWithoutATokensFile(t *testing.T) {
 	if err := syscall.Kill(cmd.Process.Pid, 0); err != nil {
 		t.Fatalf("SIGHUP stopped the server: %v", err)
 	}
-	if !strings.Contains(errb.String(), "nothing to reload") {
+	if !strings.Contains(errb.String(), "tokens reloaded") {
 		t.Fatalf("log: %q", errb.String())
 	}
-	if strings.Contains(errb.String(), testBearerToken) {
-		t.Fatal("the log holds the token")
+	if strings.Contains(errb.String(), testBearerToken) || strings.Contains(errb.String(), hashHex(testBearerToken)) {
+		t.Fatal("the log holds the token or its hash")
 	}
 }
 

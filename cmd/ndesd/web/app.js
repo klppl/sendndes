@@ -1,13 +1,11 @@
 "use strict";
 // send n*des server: admin page. Same look and words as the Mac app.
-// First visit: claim (setup code + password). Then a guided setup (link vault, reachability, connect),
+// First visit: claim (setup code + password). Then a guided setup (reachability, connect),
 // then a dashboard. Everything goes through api/* relative to this page (served at /admin/ on the sync
 // port, or at / on a separate admin port); the server keeps all state.
 (() => {
 const app = document.getElementById("app");
-// The startup log links to /admin/?code=XXXXX-XXXXX. Take the code and drop it from the address bar.
-const presetCode = new URLSearchParams(location.search).get("code");
-if (presetCode != null) history.replaceState(null, "", location.pathname);
+// The setup code is never in a link (it would stay in logs and browser history): the owner types it.
 const MIB = 1024 * 1024;
 const SVGNS = "http://www.w3.org/2000/svg";
 
@@ -189,7 +187,6 @@ function claimScreen() {
   };
   for (const el of [code, pw, pw2]) el.addEventListener("input", update);
   pw2.addEventListener("keydown", (e) => { if (e.key === "Enter" && !go.disabled) go.click(); });
-  if (presetCode) code.value = presetCode;
   update();
   fill(app, h("section", { class: "sticker card narrow" },
     h("div", { class: "hero-title" }, aster("wow", 104),
@@ -197,8 +194,9 @@ function claimScreen() {
       h("p", { class: "soft" }, "Prove it's yours with the one-time setup code, then choose a password for this page.")),
     h("label", { class: "field", for: "code" }, h("span", { class: "field-label" }, "Setup code"), code),
     h("details", { class: "plain", id: "code-help" }, h("summary", {}, "Where's the code?"),
-      h("p", { class: "small" }, "ndesd prints it when it starts. With Docker: ", h("code", {}, "docker compose logs ndesd"),
-        ". It's also saved as ", h("code", {}, "setup-code"), " in the data folder and works once.")),
+      h("p", { class: "small" }, "It is never printed. On the server run ", h("code", {}, "ndesd setup-code"),
+        "; with Docker: ", h("code", {}, "docker compose exec ndesd /ndesd setup-code"),
+        ". It is the file ", h("code", {}, "setup-code"), " in the data folder (readable only by the server) and works once.")),
     h("label", { class: "field", for: "pw" }, h("span", { class: "field-label" }, "Admin password"), pw),
     h("label", { class: "field", for: "pw2" }, h("span", { class: "field-label" }, "Repeat password"), pw2),
     h("ul", { class: "checks" }, cCode, cLen, cSame),
@@ -281,34 +279,6 @@ function topBar(withSignOut) {
 }
 
 // ---------------- pieces used by setup and the dashboard ----------------
-
-// Paste box for the vault's server keys. Saves by itself once both lines are there.
-function keysForm(onLinked) {
-  const ta = h("textarea", { id: "keys", spellcheck: "false", autocomplete: "off", "aria-label": "Server keys",
-    placeholder: "inbox_pub: …\nk_auth: …" });
-  const cPub = h("li", {}, "inbox_pub");
-  const cAuth = h("li", {}, "k_auth");
-  const out = h("div", {});
-  const save = btn("Link vault", "primary", () => act(save, async () => {
-    S.sync = await api("POST", "/api/keys", { text: ta.value });
-    ta.value = "";
-    update();
-    await refresh();
-    onLinked();
-  }, out));
-  let auto = null;
-  function update() {
-    const has = (k) => new RegExp("^\\s*" + k + "\\s*[:=]\\s*\\S{20,}", "m").test(ta.value);
-    const a = has("inbox_pub"), b = has("k_auth");
-    cPub.classList.toggle("met", a); cAuth.classList.toggle("met", b);
-    save.disabled = !(a && b);
-    clearTimeout(auto);
-    if (a && b) auto = setTimeout(() => { if (!save.disabled) save.click(); }, 350);
-  }
-  ta.addEventListener("input", update);
-  update();
-  return { el: h("div", {}, ta, h("ul", { class: "checks row" }, cPub, cAuth), out, h("div", { class: "actions" }, h("span", { class: "grow" }), save)), focus: () => ta.focus() };
-}
 
 function serveCmd(port) { return "tailscale serve --bg --https=443 http://127.0.0.1:" + port; }
 
@@ -404,6 +374,15 @@ function reachForm(opts) {
   const pubIn = h("input", { id: "pub", type: "text", spellcheck: "false", autocomplete: "off", inputmode: "url",
     placeholder: "https://myserver.tailnet-name.ts.net", value: suggestedAddress(st), "aria-describedby": "pub-check" });
   const verdict = h("div", { id: "pub-check", "aria-live": "polite" });
+  // A public tunnel (Cloudflare Tunnel) in front: trust it to name each client, so rate limits count each
+  // phone and not the tunnel as one. Its address is this machine, or a Docker network inside a container.
+  const tunnelDefault = S.container ? "172.16.0.0/12" : "127.0.0.1, ::1";
+  const tunnel = h("input", { type: "checkbox", id: "tunnel", disabled: !!S.sync.trusted_from_env });
+  tunnel.checked = !!S.sync.trusted_proxies_in_force;
+  const tunnelRow = h("label", { class: "check", for: "tunnel" }, tunnel,
+    h("span", {}, "A public tunnel or proxy (Cloudflare Tunnel) forwards to this server",
+      S.sync.trusted_from_env ? " (set by NDESD_TRUSTED_PROXIES on the server)" : "",
+      ". Phones can pair and send through it. Approving devices and fetching files from the Mac then work only over Tailscale or your network, unless NDESD_OWNER_VIA_PROXY=1 is set behind Cloudflare Access."));
   const out = h("div", {});
   // What devices will use: the typed address, or this server's own Tailscale address when that was picked.
   function checked() {
@@ -447,6 +426,7 @@ function reachForm(opts) {
       ack_plain_http: pick.ack === "implicit" || (pick.ack === "ask" && ack.checked),
       tls_cert: now.tls_cert || "", tls_key: now.tls_key || "",
       public_url: pubIn.value.trim() ? (checked().url || pubIn.value.trim()) : "",
+      trusted_proxies: S.sync.trusted_from_env ? (now.trusted_proxies || "") : (tunnel.checked ? (now.trusted_proxies || tunnelDefault) : ""),
     }));
     if (!S.sync.running && !S.sync.stopped) await api("POST", "/api/server/start").catch(() => {});
     await refresh();
@@ -460,29 +440,10 @@ function reachForm(opts) {
     h("label", { class: "field", for: "pub" }, h("span", { class: "field-label" }, "Address your devices use"), pubIn,
       h("span", { class: "soft small" }, "The https address of this inbox, as your devices type it. The iPhone only connects to https with a full name.")),
     verdict,
+    tunnelRow,
     onePort ? null : h("details", { class: "plain" }, h("summary", {}, "Port"),
       h("label", { class: "field", for: "port" }, h("span", { class: "field-label" }, "Sync port (not this page's port)"), port)),
     out, h("div", { class: "actions" }, opts.back || null, h("span", { class: "grow" }), save));
-}
-
-// Address + token for a device, with copy buttons.
-function connectBlock() {
-  const c = connectURL();
-  const tokVal = h("span", { class: "val", "aria-label": "Access token" }, "•••••••• •••••••• ••••••••");
-  let shown = false;
-  const reveal = btn("Show", "small", () => act(reveal, async () => {
-    if (shown) { shown = false; tokVal.textContent = "•••••••• •••••••• ••••••••"; reveal.textContent = "Show"; return; }
-    tokVal.textContent = (await api("GET", "/api/token")).token; shown = true; reveal.dataset.keep = "1"; reveal.textContent = "Hide";
-  }));
-  return h("div", {},
-    h("span", { class: "field-label" }, "Server address"),
-    h("div", { class: "copyrow" }, h("span", { class: "val" }, c.url),
-      h("span", { class: "btns" }, btn("Copy", "small primary", () => copy(c.url, "Address")))),
-    h("span", { class: "field-label tokenlabel" }, "Access token"),
-    h("div", { class: "copyrow" }, tokVal,
-      h("span", { class: "btns" }, reveal, btn("Copy", "small primary", (e) => act(e.currentTarget, async () => copy((await api("GET", "/api/token")).token, "Token"))))),
-    c.guessed ? banner("info", "This server listens on every interface, so the address uses the name you opened this page with. Use whatever name or IP your devices reach this machine by.") : null,
-    c.loopback ? banner("info", "This address only works on this machine. With a proxy (tailscale serve, Caddy, a tunnel), give your devices the proxy's https address instead.") : null);
 }
 
 // ---------------- device pairing ----------------
@@ -491,13 +452,17 @@ function fmtCode(c) { return c.length === 6 ? c.slice(0, 3) + " " + c.slice(3) :
 function roleText(r) { return r === "both" ? "Mac · full access" : r === "pull" ? "Reads the inbox" : "Phone · can only send"; }
 function mmss(sec) { return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0"); }
 
-// Add a device: open the window, compare the code on the device with the code here, approve. Also lists the devices.
+// Add a device: open the window for a phone (send only) or the Mac (full access), compare the code on the device
+// with the code here, approve. A device asking for another role than the window's is refused by the server.
+// Also lists the devices.
 function pairingPanel(opts) {
+  const openFor = (role) => (e) => act2(e.currentTarget, () => api("POST", "/api/pairing/open", { minutes: 10, role }));
   const root = h("div", { class: "pairing" });
   const act2 = (b, fn) => act(b, async () => { S.pairing = await fn(); redraw(); });
   function redraw() {
     const p0 = S.pairing || {};
-    const p = { open: !!p0.open, seconds_left: p0.seconds_left || 0, requests: p0.requests || [], devices: p0.devices || [] };
+    const p = { open: !!p0.open, seconds_left: p0.seconds_left || 0, role: p0.role || "upload", requests: p0.requests || [], devices: p0.devices || [] };
+    const what = p.role === "both" ? "your Mac (full access)" : "a phone (can only send)";
     const reqs = p.requests.map((r) => h("li", { class: "pairreq" },
       h("span", { class: "paircode", "aria-label": "Code " + r.code.split("").join(" ") }, fmtCode(r.code)),
       h("span", { class: "pairwho" }, h("b", {}, r.label), h("span", { class: "soft small" }, roleText(r.role))),
@@ -513,10 +478,10 @@ function pairingPanel(opts) {
     fill(root,
       p.open
         ? h("div", { class: "banner wait", role: "status" }, h("i", { class: "spinner", "aria-hidden": "true" }),
-            h("span", {}, "Ready for a new device (" + mmss(p.seconds_left) + " left). Open send n*des on it and press Connect; it shows a code. When the same code appears here, press Approve."),
+            h("span", {}, "Ready for " + what + " (" + mmss(p.seconds_left) + " left). Open send n*des on it and press Connect; it shows a code. When the same code appears here, check it is the device you expect, then press Approve."),
             btn("Close", "small", (e) => act2(e.currentTarget, () => api("POST", "/api/pairing/close"))))
-        : h("div", { class: "actions" }, btn("Add a device", "primary", (e) => act2(e.currentTarget, () => api("POST", "/api/pairing/open", { minutes: 10 }))),
-            h("span", { class: "soft small" }, "Opens a 10 minute window. Nothing can connect while it is closed.")),
+        : h("div", { class: "actions" }, btn("Add a phone", "primary", openFor("upload")), btn("Add a Mac", "", openFor("both")),
+            h("span", { class: "soft small" }, "Opens a 10 minute window for that kind of device only. Nothing can connect while it is closed.")),
       reqs.length ? h("ul", { class: "pairreqs" }, reqs) : (p.open ? h("p", { class: "soft small" }, "No requests yet.") : null),
       opts && opts.hideDevices ? null : h("div", {},
         h("span", { class: "field-label" }, "Connected devices"),
@@ -570,8 +535,8 @@ function setupFlow(start) {
       view = { redraw() { live.redraw(); startPolling(S.pairing && S.pairing.open ? 2000 : 5000); } };
       startPolling(2000);
       // Open the window for new devices right away, so the Mac's Connect isn't turned away.
-      if (!(S.pairing && S.pairing.open))
-        api("POST", "/api/pairing/open", { minutes: 10 }).then((p) => { S.pairing = p; live.redraw(); }).catch((e) => toast(e.message));
+      if (!(S.pairing && S.pairing.open && S.pairing.role === "both"))
+        api("POST", "/api/pairing/open", { minutes: 10, role: "both" }).then((p) => { S.pairing = p; live.redraw(); }).catch((e) => toast(e.message));
     }
   }
   draw();
@@ -654,14 +619,6 @@ function dashboard() {
 
   function settings() {
     const panel = (title, desc, body, open) => h("details", { class: "sticker", open }, h("summary", {}, h("span", { class: "t" }, title), h("span", { class: "d" }, desc)), h("div", { class: "body" }, body));
-    const keys = keysForm(() => toast("Vault linked"));
-    const regenOut = h("div", {});
-    const regen = btn("Make a new token", "danger", () => act(regen, async () => {
-      if (!confirm("Make a new token? Every device using the old one stops sending until you paste the new one.")) return;
-      const r = await api("POST", "/api/token/regenerate");
-      lastKey = ""; drawConnect();
-      fill(regenOut, banner(r.warning ? "warn" : "ok", r.warning ? sentence(r.warning) : "New token made. Show it under Access token to copy it."));
-    }, regenOut));
     const cur = h("input", { id: "curpw", type: "password", autocomplete: "current-password" });
     const nw = h("input", { id: "newpw", type: "password", autocomplete: "new-password" });
     const pwOut = h("div", {});
@@ -676,13 +633,7 @@ function dashboard() {
       panel("Reachability", "Where your devices connect", reachForm({ saveLabel: "Save and apply" })),
       S.sync.one_port ? panel("Limits", "File size, queue length", limitsForm())
         : panel("Limits and HTTPS", "File size, queue length, certificate", limitsForm()),
-      panel("Advanced: vault keys", S.sync.fingerprint ? "Linked · key check " + S.sync.fingerprint : "Not needed",
-        h("div", {}, h("p", { class: "soft small" }, "Not needed for the Mac app or the phone: they encrypt files themselves and this server then holds no keys. Paste the vault's server keys only if a script should upload plain files for this server to encrypt (it then sees them)."), keys.el)),
-      panel("Advanced: shared access token", "An older way to connect a device", h("div", {},
-        h("p", { class: "soft small" }, "One token that every device using it shares. Prefer Add a device. A new token locks out everything that uses the old one."),
-        h("div", { class: "actions" }, btn("Show token", "small", (e) => act(e.currentTarget, async () => { copy((await api("GET", "/api/token")).token, "Token"); }))),
-        regenOut, h("div", { class: "actions" }, regen))),
-      panel("Start over", "Remove devices, keys or settings and set up again", startOver()),
+      panel("Start over", "Remove devices or settings and set up again", startOver()),
       S.password_from_env ? panel("Admin password", "Set on the server",
         h("p", { class: "soft small" }, "The password comes from NDESD_ADMIN_PASSWORD on the server. To change it, change that and restart the server."))
       : panel("Admin password", "For this page", h("div", {},
@@ -704,7 +655,6 @@ function startOver() {
   const opts = [
     ["devices", "Remove every connected device", "They stop working at once and have to connect again.", true],
     ["settings", "Reset reachability and limits", "Address, port, file limits and HTTPS go back to the defaults.", true],
-    ["keys", "Remove the vault keys and the shared token", "Only if you pasted them under Advanced.", false],
     ["files", "Delete the files waiting in the inbox", "They haven't reached your vault yet and can't be recovered.", false],
   ];
   const boxes = {};
@@ -730,6 +680,9 @@ function limitsForm() {
   const maxUp = h("input", { id: "maxup", type: "number", min: "1", value: String(Math.round(st.max_upload_bytes / MIB)) });
   const maxFiles = h("input", { id: "maxfiles", type: "number", min: "1", value: String(st.max_inbox_files) });
   const conc = h("input", { id: "conc", type: "number", min: "1", max: "64", value: String(st.max_concurrent_uploads) });
+  const age = h("input", { id: "maxage", type: "number", min: "1", max: "3650", value: String(S.sync.max_inbox_age_days_in_force || 30), disabled: !!S.sync.age_from_env });
+  const proxies = h("input", { id: "proxies", type: "text", spellcheck: "false", autocomplete: "off", placeholder: "none",
+    value: S.sync.trusted_proxies_in_force || "", disabled: !!S.sync.trusted_from_env });
   const cert = h("input", { id: "cert", value: st.tls_cert || "", placeholder: "/path/to/fullchain.pem" });
   const key = h("input", { id: "tlskey", value: st.tls_key || "", placeholder: "/path/to/privkey.pem" });
   const budget = h("p", { class: "note" });
@@ -751,6 +704,8 @@ function limitsForm() {
       max_upload_bytes: Math.round(Number(maxUp.value) * MIB),
       max_inbox_files: Number(maxFiles.value),
       max_concurrent_uploads: Number(conc.value),
+      max_inbox_age_days: S.sync.age_from_env ? st.max_inbox_age_days : Number(age.value),
+      trusted_proxies: S.sync.trusted_from_env ? (st.trusted_proxies || "") : proxies.value.trim(),
     }));
     await refresh();
     if (S.sync.error) throw new Error(sentence(S.sync.error));
@@ -760,6 +715,10 @@ function limitsForm() {
   return h("div", {},
     h("div", { class: "row" }, lbl("maxup", "Largest file (MiB)", maxUp), lbl("maxfiles", "Files waiting at most", maxFiles), lbl("conc", "Uploads at once", conc)),
     budget,
+    h("div", { class: "row" }, lbl("maxage", "Days a file may wait", age), lbl("proxies", "Trusted proxies (CIDRs)", proxies)),
+    h("p", { class: "note" }, "A file nobody fetched is deleted after that many days (copies in server backups and snapshots last until those expire). " +
+      "Trusted proxies are the tunnels or proxies in front of this server; only their forwarded client addresses count for the rate limits." +
+      (S.sync.age_from_env || S.sync.trusted_from_env ? " Fields set on the server (NDESD_MAX_INBOX_AGE_DAYS, NDESD_TRUSTED_PROXIES) can't be changed here." : "")),
     S.sync.one_port ? null : h("div", { class: "row" }, lbl("cert", "HTTPS certificate file", cert), lbl("tlskey", "HTTPS key file", key)),
     S.sync.one_port ? null : h("p", { class: "note" }, "With a certificate the inbox speaks HTTPS itself. Leave both empty when a proxy handles HTTPS."),
     out, h("div", { class: "actions" }, h("span", { class: "grow" }), save));

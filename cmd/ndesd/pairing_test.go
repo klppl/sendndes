@@ -17,6 +17,20 @@ type pairRig struct {
 	pair *pairing
 	path string
 	now  *fakeNow
+
+	timerMu sync.Mutex
+	timers  []func() // expiry timers the pairing scheduled (fired by hand)
+}
+
+// fireTimers runs every expiry timer scheduled so far, as time.AfterFunc would once they are due.
+func (r *pairRig) fireTimers() {
+	r.timerMu.Lock()
+	ts := r.timers
+	r.timers = nil
+	r.timerMu.Unlock()
+	for _, f := range ts {
+		f()
+	}
 }
 
 type fakeNow struct {
@@ -27,22 +41,25 @@ type fakeNow struct {
 func (f *fakeNow) Now() time.Time          { f.mu.Lock(); defer f.mu.Unlock(); return f.t }
 func (f *fakeNow) Advance(d time.Duration) { f.mu.Lock(); f.t = f.t.Add(d); f.mu.Unlock() }
 
-// newPairRig: a keyless sealed-only server whose owner token (role both) is the legacy token, with pairing on.
+// newPairRig: a keyless server whose owner token (role both) is the first line of its tokens file, with pairing on.
 func newPairRig(t *testing.T) *pairRig {
 	t.Helper()
-	opts := defaultServerOpts()
-	opts.enableServerSealing = false
-	env := startTestServer(t, opts)
+	env := startTestServer(t, defaultServerOpts())
 	path := filepath.Join(t.TempDir(), "tokens")
-	store := newTokenStore(path, legacyTokenSet([]byte(testBearerToken)), env.srv.setTokens)
+	if err := os.WriteFile(path, []byte("both owner "+hashHex(testBearerToken)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := newTokenStore(path, env.srv.setTokens)
 	if err := store.loadApply(); err != nil {
 		t.Fatal(err)
 	}
 	p := newPairing(store)
 	now := &fakeNow{t: time.Now()}
 	p.now = now.Now
+	r := &pairRig{env: env, pair: p, path: path, now: now}
+	p.afterFunc = func(_ time.Duration, f func()) { r.timerMu.Lock(); r.timers = append(r.timers, f); r.timerMu.Unlock() }
 	env.srv.setPairing(p)
-	return &pairRig{env: env, pair: p, path: path, now: now}
+	return r
 }
 
 func secretHash(secret string) string {
@@ -98,18 +115,23 @@ func TestPairingFullFlow(t *testing.T) {
 	if c, _ := r.status(strings.Repeat("0", 32), "secret-one"); c != 404 {
 		t.Fatalf("unknown id: %d", c)
 	}
-	// The owner sees the code and the name, and approves.
+	// The owner sees the code, the name and the role (of the request and of the window), and approves.
 	c, out := r.owner("GET", "/v1/pair/pending", nil)
 	var pend struct {
 		Open     bool          `json:"open"`
+		Role     string        `json:"role"`
 		Requests []pendingInfo `json:"requests"`
 	}
 	json.Unmarshal([]byte(out), &pend)
-	if c != 200 || !pend.Open || len(pend.Requests) != 1 || pend.Requests[0].Code != rr.Code || pend.Requests[0].Label != "iphone" || pend.Requests[0].Role != "upload" {
+	if c != 200 || !pend.Open || pend.Role != "upload" || len(pend.Requests) != 1 || pend.Requests[0].Code != rr.Code || pend.Requests[0].Label != "iphone" || pend.Requests[0].Role != "upload" {
 		t.Fatalf("pending list: %d %s", c, out)
 	}
 	if c, _ := r.owner("POST", "/v1/pair/"+rr.ID+"/approve", nil); c != 200 {
 		t.Fatalf("approve: %d", c)
+	}
+	// L13: approval alone installs nothing; the token is written when the device collects it.
+	if data, _ := os.ReadFile(r.path); strings.Contains(string(data), "iphone") {
+		t.Fatalf("token installed before it was collected: %q", data)
 	}
 	// The device gets the token once.
 	c, st := r.status(rr.ID, "secret-one")
@@ -118,6 +140,9 @@ func TestPairingFullFlow(t *testing.T) {
 	}
 	if c, st2 := r.status(rr.ID, "secret-one"); c != 200 || st2.State != pairDone || st2.Token != "" {
 		t.Fatalf("token was released twice: %+v", st2)
+	}
+	if data, _ := os.ReadFile(r.path); !strings.Contains(string(data), "upload iphone ") {
+		t.Fatalf("collected token not installed: %q", data)
 	}
 	// The token works at once, with exactly its role.
 	if c, _ := r.env.call("GET", "/v1/ping", st.Token, nil, nil); c != 204 {
@@ -153,9 +178,36 @@ func TestPairingFullFlow(t *testing.T) {
 	}
 }
 
+// L7: the window is opened for one role. /v1/pair/open defaults to upload; a request for any other role is
+// refused, so a phone-pairing window cannot hand out a token that reads and deletes the inbox.
+func TestPairingWindowRole(t *testing.T) {
+	r := newPairRig(t)
+	if c, _ := r.owner("POST", "/v1/pair/open", []byte(`{"minutes":10}`)); c != 200 {
+		t.Fatal("open")
+	}
+	if code, _, out := r.request("evil", "both", "s"); code != 403 || !strings.Contains(out, "another kind of device") {
+		t.Fatalf("role both through the default window: %d %s", code, out)
+	}
+	for _, bad := range []string{`{"minutes":10,"role":"pull"}`, `{"minutes":10,"role":"admin"}`} {
+		if c, _ := r.owner("POST", "/v1/pair/open", []byte(bad)); c != 400 {
+			t.Fatalf("%s: %d", bad, c)
+		}
+	}
+	c, out := r.owner("POST", "/v1/pair/open", []byte(`{"minutes":10,"role":"both"}`))
+	if c != 200 || !strings.Contains(out, `"role":"both"`) {
+		t.Fatalf("open for both: %d %s", c, out)
+	}
+	if code, _, _ := r.request("phone", "upload", "s2"); code != 403 {
+		t.Fatalf("role upload through a both window: %d", code)
+	}
+	if code, _, _ := r.request("mac", "both", "s3"); code != 201 {
+		t.Fatalf("role both through a both window: %d", code)
+	}
+}
+
 func TestPairingBothRoleAndLabelCollisions(t *testing.T) {
 	r := newPairRig(t)
-	r.pair.open(time.Hour)
+	r.pair.open(time.Hour, roleBoth)
 	var labels []string
 	for i, secret := range []string{"a", "b"} {
 		_, rr, _ := r.request("macbook", "both", secret)
@@ -185,7 +237,7 @@ func TestPairingBothRoleAndLabelCollisions(t *testing.T) {
 
 func TestPairingDenyExpiryAndLimits(t *testing.T) {
 	r := newPairRig(t)
-	r.pair.open(time.Hour)
+	r.pair.open(time.Hour, roleUpload)
 	// Deny.
 	_, a, _ := r.request("a", "upload", "sa")
 	if c, _ := r.owner("POST", "/v1/pair/"+a.ID+"/deny", nil); c != 200 {
@@ -207,13 +259,13 @@ func TestPairingDenyExpiryAndLimits(t *testing.T) {
 		t.Fatalf("approving an expired request: %d", c)
 	}
 	// The window closes by itself.
-	r.pair.open(time.Minute)
+	r.pair.open(time.Minute, roleUpload)
 	r.now.Advance(2 * time.Minute)
 	if code, _, _ := r.request("late", "upload", "sl"); code != 403 {
 		t.Fatalf("window did not close: %d", code)
 	}
 	// Per-client and total limits (all test requests come from one pipe address).
-	r.pair.open(time.Hour)
+	r.pair.open(time.Hour, roleUpload)
 	ok, busy := 0, 0
 	for i := 0; i < 8; i++ {
 		switch code, _, _ := r.request("d"+string(rune('a'+i)), "upload", "x"+string(rune('a'+i))); code {
@@ -233,6 +285,10 @@ func TestPairingDenyExpiryAndLimits(t *testing.T) {
 		"role admin":    `{"label":"x","role":"admin","secret_hash":"` + secretHash("s") + `"}`,
 		"empty label":   `{"label":"","role":"upload","secret_hash":"` + secretHash("s") + `"}`,
 		"space label":   `{"label":"a b","role":"upload","secret_hash":"` + secretHash("s") + `"}`,
+		"slash label":   `{"label":"x/../mac","role":"upload","secret_hash":"` + secretHash("s") + `"}`,
+		"dotdot label":  `{"label":"a..b","role":"upload","secret_hash":"` + secretHash("s") + `"}`,
+		"dot first":     `{"label":".x","role":"upload","secret_hash":"` + secretHash("s") + `"}`,
+		"non-ASCII":     `{"label":"\u00e5ke","role":"upload","secret_hash":"` + secretHash("s") + `"}`,
 		"long label":    `{"label":"` + strings.Repeat("l", 33) + `","role":"upload","secret_hash":"` + secretHash("s") + `"}`,
 		"short hash":    `{"label":"x","role":"upload","secret_hash":"abcd"}`,
 		"upper hash":    `{"label":"x","role":"upload","secret_hash":"` + strings.ToUpper(secretHash("s")) + `"}`,
@@ -249,23 +305,42 @@ func TestPairingDenyExpiryAndLimits(t *testing.T) {
 	}
 }
 
-func TestPairingUndeliveredTokenIsRevoked(t *testing.T) {
+// L13: an approved token that is never collected is never installed, and a timer (not the next request) wipes
+// it from memory once it is due.
+func TestPairingUncollectedTokenIsNeverInstalledAndTimesOut(t *testing.T) {
 	r := newPairRig(t)
-	r.pair.open(time.Hour)
+	r.pair.open(time.Hour, roleUpload)
 	_, rr, _ := r.request("ghost", "upload", "sg")
 	if err := r.pair.approve(rr.ID); err != nil {
 		t.Fatal(err)
 	}
-	if data, _ := os.ReadFile(r.path); !strings.Contains(string(data), "ghost") {
-		t.Fatal("not written")
+	if data, _ := os.ReadFile(r.path); strings.Contains(string(data), "ghost") {
+		t.Fatal("an uncollected token was installed")
 	}
-	// The device never fetched it: after the time is up the line is gone again.
+	// Time passes and the timer fires; nothing else touches the pairing.
 	r.now.Advance(pairRequestTTL + time.Second)
-	if _, st := r.status(rr.ID, "sg"); st.State != pairExpired {
+	r.fireTimers()
+	r.pair.mu.Lock()
+	req := r.pair.reqs[rr.ID]
+	r.pair.mu.Unlock()
+	if req == nil || req.state != pairExpired || req.token != nil {
+		t.Fatalf("the timer did not expire and wipe the token: %+v", req)
+	}
+	if _, st := r.status(rr.ID, "sg"); st.State != pairExpired || st.Token != "" {
 		t.Fatalf("%+v", st)
 	}
 	if data, _ := os.ReadFile(r.path); strings.Contains(string(data), "ghost") {
 		t.Fatalf("an undelivered token was left active: %q", data)
+	}
+	// Pending requests expire on the timer too.
+	_, p, _ := r.request("slow", "upload", "ss")
+	r.now.Advance(pairRequestTTL + time.Second)
+	r.fireTimers()
+	r.pair.mu.Lock()
+	st := r.pair.reqs[p.ID].state
+	r.pair.mu.Unlock()
+	if st != pairExpired {
+		t.Fatalf("pending request not expired by the timer: %s", st)
 	}
 }
 
@@ -273,9 +348,10 @@ func TestPairingKeepsHandEditedLinesAndComments(t *testing.T) {
 	r := newPairRig(t)
 	os.WriteFile(r.path, []byte("# my devices\nupload old-phone "+secretHash("old")+"\n"), 0o600)
 	r.pair.store.loadApply()
-	r.pair.open(time.Hour)
+	r.pair.open(time.Hour, roleUpload)
 	_, rr, _ := r.request("new", "upload", "sn")
 	r.pair.approve(rr.ID)
+	r.status(rr.ID, "sn")
 	data, _ := os.ReadFile(r.path)
 	if !strings.HasPrefix(string(data), "# my devices\nupload old-phone ") || !strings.Contains(string(data), "upload new ") {
 		t.Fatalf("%q", data)
@@ -291,9 +367,7 @@ func TestPairingKeepsHandEditedLinesAndComments(t *testing.T) {
 }
 
 func TestPairingNotOfferedWithoutIt(t *testing.T) {
-	opts := defaultServerOpts()
-	opts.enableServerSealing = false
-	env := startTestServer(t, opts) // no setPairing
+	env := startTestServer(t, defaultServerOpts()) // no setPairing
 	if c, _ := env.call("POST", "/v1/pair/request", "", []byte(`{}`), nil); c != 401 {
 		t.Fatalf("pairing endpoints exist without --pairing: %d", c)
 	}
@@ -304,7 +378,7 @@ func TestPairingNotOfferedWithoutIt(t *testing.T) {
 
 func TestPairingRateLimitsAndNoSecretsInResponses(t *testing.T) {
 	r := newPairRig(t)
-	r.pair.open(time.Hour)
+	r.pair.open(time.Hour, roleUpload)
 	hits429 := false
 	for i := 0; i < 30; i++ {
 		if c, _ := r.status(strings.Repeat("a", 32), "x"); c == 429 {
@@ -330,9 +404,13 @@ func TestPairingRateLimitsAndNoSecretsInResponses(t *testing.T) {
 }
 
 func TestDeviceListIsNeverNull(t *testing.T) {
+	empty := newTokenStore(filepath.Join(t.TempDir(), "tokens"), func(*tokenSet) {})
+	if b, _ := json.Marshal(empty.devices()); string(b) != "[]" {
+		t.Fatalf("an empty list must be [], not null: %s", b)
+	}
 	r := newPairRig(t)
-	if c, out := r.owner("GET", "/v1/devices", nil); c != 200 || !strings.Contains(out, `"devices":[]`) {
-		t.Fatalf("an empty list must be [], not null: %d %s", c, out)
+	if c, out := r.owner("GET", "/v1/devices", nil); c != 200 || !strings.Contains(out, `"devices":[{"label":"owner","role":"both"}]`) {
+		t.Fatalf("%d %s", c, out)
 	}
 	if c, out := r.owner("GET", "/v1/pair/pending", nil); c != 200 || !strings.Contains(out, `"requests":[]`) {
 		t.Fatalf("%d %s", c, out)

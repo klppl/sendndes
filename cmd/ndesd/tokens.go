@@ -70,36 +70,8 @@ func (t *tokenSet) lookup(token string) (tokenRole, string, bool) {
 	return role, label, found == 1
 }
 
-// legacyTokenSet is the single plaintext token of the old configuration, with the role both.
-func legacyTokenSet(token []byte) *tokenSet {
-	return &tokenSet{entries: []tokenEntry{{role: roleBoth, label: "legacy", hash: sha256.Sum256(token)}}}
-}
-
-// merge returns a set holding the entries of both, or an error if a hash or label repeats.
-func mergeTokenSets(a, b *tokenSet) (*tokenSet, error) {
-	out := &tokenSet{}
-	seenHash := map[[32]byte]bool{}
-	seenLabel := map[string]bool{}
-	for _, s := range []*tokenSet{a, b} {
-		if s == nil {
-			continue
-		}
-		for _, e := range s.entries {
-			if seenHash[e.hash] {
-				return nil, errors.New("the same token appears twice")
-			}
-			if seenLabel[e.label] {
-				return nil, fmt.Errorf("label %q appears twice", e.label)
-			}
-			seenHash[e.hash], seenLabel[e.label] = true, true
-			out.entries = append(out.entries, e)
-		}
-	}
-	return out, nil
-}
-
 // parseTokensFile reads lines of `<role> <label> <sha256-hex>`: role upload, pull or both; a label of
-// 1 to 32 printable ASCII characters without spaces; the lowercase hex SHA-256 of the token. Blank lines
+// 1 to 32 characters from validTokenLabel's set; the lowercase hex SHA-256 of the token. Blank lines
 // and lines starting with # are ignored. Error messages never repeat a hash.
 func parseTokensFile(data []byte, allowEmpty bool) (*tokenSet, error) {
 	if len(data) > maxTokensFileSize {
@@ -154,14 +126,21 @@ func parseTokensFile(data []byte, allowEmpty bool) (*tokenSet, error) {
 	return set, nil
 }
 
+// validTokenLabel accepts ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ without "..": a label is one safe URL path segment
+// (DELETE /v1/devices/{label}), so no proxy that normalizes paths can turn one device's label into another's (L12).
 func validTokenLabel(s string) error {
 	if s == "" || len(s) > maxTokenLabelLen {
 		return fmt.Errorf("label must be 1 to %d characters", maxTokenLabelLen)
 	}
 	for i := 0; i < len(s); i++ {
-		if s[i] <= 0x20 || s[i] >= 0x7f {
-			return errors.New("label must be printable ASCII without spaces")
+		c := s[i]
+		alnum := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+		if !alnum && (i == 0 || (c != '.' && c != '_' && c != '-')) {
+			return errors.New("label must start with a letter or digit and hold only letters, digits, '.', '_' and '-'")
 		}
+	}
+	if strings.Contains(s, "..") {
+		return errors.New(`label must not contain ".."`)
 	}
 	return nil
 }

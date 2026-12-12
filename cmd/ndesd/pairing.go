@@ -20,12 +20,15 @@ import (
 // Device pairing: a new device asks to connect, the owner compares a short code on both screens and approves, and the
 // server hands the new token to that device only. No token is ever typed, pasted or copied by a person.
 //
-//	POST /v1/pair/request        (no token) a device asks; needs the pairing window to be open
+//	POST /v1/pair/request        (no token) a device asks; needs the pairing window to be open for its role
 //	GET  /v1/pair/status/{id}    (no token, header X-Pair-Secret) the device polls for the answer
 //	GET  /v1/pair/pending, POST /v1/pair/{id}/approve|deny, POST /v1/pair/open|close   (role both)
 //	GET  /v1/devices, DELETE /v1/devices/{label}                                        (role both)
 //
-// The admin web page (managed mode) uses the same functions.
+// The window is opened for one role (upload unless the owner asks for both), and a request for any other
+// role is refused (L7). Approval only mints the token; it is written to the tokens file when the device
+// collects it, so a token nobody fetched never works. A timer expires requests and wipes uncollected tokens
+// (L13). The admin web page (managed mode) uses the same functions.
 const (
 	pairRequestTTL   = 5 * time.Minute
 	pairMaxPending   = 5
@@ -39,6 +42,8 @@ var (
 	errPairBusy    = errors.New("too many pending requests")
 	errPairBad     = errors.New("invalid pairing request")
 	errPairUnknown = errors.New("unknown pairing request")
+	errPairRole    = errors.New("the pairing window is open for another role")
+	errPairSave    = errors.New("the new device could not be saved")
 )
 
 type pairState string
@@ -61,8 +66,7 @@ type pairRequest struct {
 	created    time.Time
 	state      pairState
 	approvedAt time.Time
-	token      string // plaintext, only until the device has fetched it
-	finalLabel string
+	token      []byte // plaintext, only until the device fetches it or it expires; wiped then
 }
 
 // deviceInfo is what the owner sees of an accepted token.
@@ -74,20 +78,13 @@ type deviceInfo struct {
 // tokenStore keeps the tokens file: devices that were approved are appended, revoked ones removed. The file holds
 // only hashes. Anything written is applied to the running server at once (no signal needed).
 type tokenStore struct {
-	mu     sync.Mutex
-	path   string
-	legacy *tokenSet
-	apply  func(*tokenSet)
+	mu    sync.Mutex
+	path  string
+	apply func(*tokenSet)
 }
 
-func newTokenStore(path string, legacy *tokenSet, apply func(*tokenSet)) *tokenStore {
-	return &tokenStore{path: path, legacy: legacy, apply: apply}
-}
-
-func (t *tokenStore) setLegacy(l *tokenSet) {
-	t.mu.Lock()
-	t.legacy = l
-	t.mu.Unlock()
+func newTokenStore(path string, apply func(*tokenSet)) *tokenStore {
+	return &tokenStore{path: path, apply: apply}
 }
 
 func (t *tokenStore) readRaw() ([]byte, error) {
@@ -98,15 +95,6 @@ func (t *tokenStore) readRaw() ([]byte, error) {
 	return data, err
 }
 
-func (t *tokenStore) parseMerged(data []byte) (*tokenSet, *tokenSet, error) {
-	file, err := parseTokensFile(data, true)
-	if err != nil {
-		return nil, nil, err
-	}
-	merged, err := mergeTokenSets(t.legacy, file)
-	return merged, file, err
-}
-
 // loadApply re-reads the file and applies it (startup and reload).
 func (t *tokenStore) loadApply() error {
 	t.mu.Lock()
@@ -115,16 +103,16 @@ func (t *tokenStore) loadApply() error {
 	if err != nil {
 		return err
 	}
-	merged, _, err := t.parseMerged(data)
+	set, err := parseTokensFile(data, true)
 	if err != nil {
 		return err
 	}
-	t.apply(merged)
+	t.apply(set)
 	return nil
 }
 
 func (t *tokenStore) writeLocked(data []byte) error {
-	merged, _, err := t.parseMerged(data)
+	set, err := parseTokensFile(data, true)
 	if err != nil {
 		return err
 	}
@@ -152,7 +140,7 @@ func (t *tokenStore) writeLocked(data []byte) error {
 	if err := os.Rename(tmp.Name(), t.path); err != nil {
 		return err
 	}
-	t.apply(merged)
+	t.apply(set)
 	return nil
 }
 
@@ -164,18 +152,13 @@ func (t *tokenStore) add(role tokenRole, label string, hash [32]byte) (string, e
 	if err != nil {
 		return "", err
 	}
-	_, file, err := t.parseMerged(data)
+	file, err := parseTokensFile(data, true)
 	if err != nil {
 		return "", err
 	}
 	taken := map[string]bool{}
 	for _, e := range file.entries {
 		taken[e.label] = true
-	}
-	if t.legacy != nil {
-		for _, e := range t.legacy.entries {
-			taken[e.label] = true
-		}
 	}
 	final := label
 	for n := 2; taken[final]; n++ {
@@ -251,22 +234,62 @@ type pairing struct {
 	store     *tokenStore
 	now       func() time.Time
 	openUntil time.Time
+	openRole  tokenRole // the only role a request may ask for while the window is open
 	reqs      map[string]*pairRequest
+	// afterFunc schedules the expiry timer (time.AfterFunc; tests replace it).
+	afterFunc func(time.Duration, func())
 }
 
 func newPairing(store *tokenStore) *pairing {
-	return &pairing{store: store, now: time.Now, reqs: map[string]*pairRequest{}}
+	return &pairing{store: store, now: time.Now, reqs: map[string]*pairRequest{},
+		afterFunc: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
 }
 
-func (p *pairing) open(d time.Duration) time.Time {
+// parseWindowRole reads the role a pairing window is opened for: "" or "upload" (a phone), or "both" (the
+// owner's Mac). A pull-only device is never paired.
+func parseWindowRole(s string) (tokenRole, bool) {
+	switch s {
+	case "", "upload":
+		return roleUpload, true
+	case "both":
+		return roleBoth, true
+	}
+	return 0, false
+}
+
+// open opens the window for d (at most an hour) for devices that ask for role.
+func (p *pairing) open(d time.Duration, role tokenRole) time.Time {
 	if d <= 0 {
 		d = pairDefaultOpen
 	}
 	d = min(d, pairMaxWindow)
+	if role != roleBoth {
+		role = roleUpload
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.openUntil = p.now().Add(d)
+	p.openRole = role
 	return p.openUntil
+}
+
+// windowRole is the role the window is (or was last) opened for.
+func (p *pairing) windowRole() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return roleString(p.openRole)
+}
+
+// gc is the timer's entry point: it expires what is due now.
+func (p *pairing) gc() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.gcLocked()
+}
+
+// scheduleGC runs gc once d from now (plus a little, so the request is past its TTL by then).
+func (p *pairing) scheduleGC(d time.Duration) {
+	p.afterFunc(d+time.Second, p.gc)
 }
 
 func (p *pairing) close() {
@@ -284,7 +307,8 @@ func (p *pairing) secondsOpen() int {
 	return 0
 }
 
-// gcLocked expires old requests. An approved token that was never fetched is revoked again.
+// gcLocked expires old requests. An approved token that was never fetched is wiped: it was never written to
+// the tokens file, so nothing has to be revoked.
 func (p *pairing) gcLocked() {
 	now := p.now()
 	for id, r := range p.reqs {
@@ -294,9 +318,9 @@ func (p *pairing) gcLocked() {
 				r.state = pairExpired
 			}
 		case pairApproved:
-			if r.token != "" && now.Sub(r.approvedAt) > pairRequestTTL {
-				_ = p.store.remove(r.finalLabel)
-				r.token, r.state = "", pairExpired
+			if now.Sub(r.approvedAt) > pairRequestTTL {
+				clear(r.token)
+				r.token, r.state = nil, pairExpired
 			}
 		}
 		if r.state != pairPending && r.state != pairApproved && now.Sub(r.created) > 3*pairRequestTTL {
@@ -342,6 +366,9 @@ func (p *pairing) request(label, roleName string, secretHashHex, client string) 
 	if !p.now().Before(p.openUntil) {
 		return "", "", errPairClosed
 	}
+	if role != p.openRole {
+		return "", "", errPairRole
+	}
 	pending, mine := 0, 0
 	for _, r := range p.reqs {
 		if r.state == pairPending {
@@ -361,6 +388,7 @@ func (p *pairing) request(label, roleName string, secretHashHex, client string) 
 	r := &pairRequest{id: randomHex(16), label: label, role: role, code: code, client: client, created: p.now(), state: pairPending}
 	copy(r.secretHash[:], raw)
 	p.reqs[r.id] = r
+	p.scheduleGC(pairRequestTTL)
 	return r.id, code, nil
 }
 
@@ -371,7 +399,8 @@ type pairStatus struct {
 	Label string    `json:"label,omitempty"`
 }
 
-// status is what the device sees. The token is released exactly once, to the holder of the secret.
+// status is what the device sees. The token is released exactly once, to the holder of the secret, and only
+// then written to the tokens file (with a label made unique there).
 func (p *pairing) status(id, secret string) (pairStatus, error) {
 	h := sha256.Sum256([]byte(secret))
 	p.mu.Lock()
@@ -383,12 +412,16 @@ func (p *pairing) status(id, secret string) (pairStatus, error) {
 	}
 	switch r.state {
 	case pairApproved:
-		if r.token == "" {
-			return pairStatus{State: pairDone}, nil
+		token := string(r.token)
+		final, err := p.store.add(r.role, r.label, sha256.Sum256(r.token))
+		clear(r.token)
+		r.token = nil
+		if err != nil {
+			r.state = pairExpired
+			return pairStatus{}, errPairSave
 		}
-		st := pairStatus{State: pairApproved, Token: r.token, Role: roleString(r.role), Label: r.finalLabel}
-		r.token, r.state = "", pairDone
-		return st, nil
+		r.state = pairDone
+		return pairStatus{State: pairApproved, Token: token, Role: roleString(r.role), Label: final}, nil
 	default:
 		return pairStatus{State: r.state}, nil
 	}
@@ -426,7 +459,8 @@ func (p *pairing) pending() []pendingInfo {
 	return out
 }
 
-// approve mints the token and stores its hash. The plaintext waits in memory for the device to fetch it.
+// approve mints the token. It waits in memory for the device to fetch it (status), and only then is its hash
+// written to the tokens file; a timer wipes it after pairRequestTTL.
 func (p *pairing) approve(id string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -439,12 +473,10 @@ func (p *pairing) approve(id string) error {
 	if _, err := rand.Read(tok); err != nil {
 		return err
 	}
-	token := base64.RawURLEncoding.EncodeToString(tok)
-	final, err := p.store.add(r.role, r.label, sha256.Sum256([]byte(token)))
-	if err != nil {
-		return err
-	}
-	r.token, r.finalLabel, r.state, r.approvedAt = token, final, pairApproved, p.now()
+	r.token = []byte(base64.RawURLEncoding.EncodeToString(tok))
+	clear(tok)
+	r.state, r.approvedAt = pairApproved, p.now()
+	p.scheduleGC(pairRequestTTL)
 	return nil
 }
 

@@ -65,17 +65,21 @@ func TestParseTokensFile(t *testing.T) {
 	}
 }
 
-func TestMergeTokenSets(t *testing.T) {
-	a, _ := parseTokensFile([]byte("upload a "+hashHex("x")), false)
-	if _, err := mergeTokenSets(a, legacyTokenSet([]byte("x"))); err == nil {
-		t.Fatal("same token in both sets accepted")
+// L12: a label is one safe path segment: ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ and no "..".
+func TestTokenLabelRule(t *testing.T) {
+	for _, ok := range []string{"a", "mac", "alex-macbook", "iPhone_15.2", "Z9", strings.Repeat("x", 32), "a.b.c"} {
+		if err := validTokenLabel(ok); err != nil {
+			t.Errorf("%q refused: %v", ok, err)
+		}
 	}
-	m, err := mergeTokenSets(a, legacyTokenSet([]byte("y")))
-	if err != nil {
-		t.Fatal(err)
+	for _, bad := range []string{"", strings.Repeat("x", 33), "x/../mac", "a/b", "a..b", "..", ".hidden", "-x", "_x",
+		"a b", "a%2fb", "a\\b", "fön", "a:b", "a?b", "a#b", "x\x00"} {
+		if err := validTokenLabel(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
 	}
-	if r, ok := m.lookup3("y"); !ok || r != roleBoth {
-		t.Fatal("legacy token is role both")
+	if _, err := parseTokensFile([]byte("upload x/../mac "+hashHex("t")), false); err == nil {
+		t.Error("a tokens file line with a path label was accepted")
 	}
 }
 

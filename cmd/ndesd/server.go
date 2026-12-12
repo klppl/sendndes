@@ -16,7 +16,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"github.com/klppl/sendndes/core"
 	"golang.org/x/sys/unix"
@@ -39,6 +38,9 @@ const (
 	defaultSlotWaitTimeout   = 5 * time.Second
 	defaultWaitTimeout       = 50 * time.Second // GET /v1/inbox/wait answers after this at the latest
 	defaultMaxWaiters        = 8                // concurrent GET /v1/inbox/wait requests; more get 429
+	maxWaitsPerToken         = 2                // of those, per token (C08)
+	defaultMaxInboxAge       = 30 * 24 * time.Hour
+	inboxExpiryInterval      = 10 * time.Minute // how often files past the maximum age are deleted
 	defaultMaxInboxBytes     = int64(2) << 30   // 2 GiB of stored inbox files
 	defaultMinFreeBytes      = int64(256) << 20 // free space left alone on the file system
 	defaultMinUploadRate     = int64(64) << 10  // bytes per second, for the overall upload deadline
@@ -63,9 +65,14 @@ type serverOpts struct {
 	waitTimeout       time.Duration // longest GET /v1/inbox/wait hold (default defaultWaitTimeout)
 	maxWaiters        int           // concurrent GET /v1/inbox/wait requests (default defaultMaxWaiters)
 
-	maxSealedBytes      int64  // largest PUT /inbox/{id} body (default defaultMaxSealedBytes)
-	enableServerSealing bool   // PUT /inbox with X-Ndes-* headers; needs inbox_pub and k_auth (off by default)
-	clientIPHeader      string // header that names the client behind a loopback proxy (empty = ignore headers)
+	maxSealedBytes int64 // largest PUT /inbox/{id} body (default defaultMaxSealedBytes)
+	// maxInboxAge: an inbox file older than this is deleted by a timer (L10). Zero means the default; a
+	// negative value turns expiry off (tests only).
+	maxInboxAge time.Duration
+	// trustedProxies: peers whose forwarding headers name the client, for the rate limiters (L6, L8).
+	trustedProxies proxySet
+	// ownerViaProxy lets the owner's calls through a proxy that reports a public client (M4). Off by default.
+	ownerViaProxy bool
 }
 
 func defaultServerOpts() serverOpts {
@@ -81,36 +88,36 @@ func defaultServerOpts() serverOpts {
 		minFreeBytes:      defaultMinFreeBytes,
 		minUploadRate:     defaultMinUploadRate,
 		maxSealedBytes:    defaultMaxSealedBytes,
-
-		enableServerSealing: true, // tests only: main and managed mode set their own options
+		maxInboxAge:       defaultMaxInboxAge,
 	}
 }
 
 // inboxServer implements the SPEC 8 Mode B HTTP API.
-// It holds the SHA-256 of each accepted token and, only when server-side sealing is
-// enabled, inbox_pub and k_auth. It never logs filenames, metadata, sizes,
-// contents, or tokens (SPEC 10 rule 4).
+// It stores files the devices sealed themselves and holds only the SHA-256 of each accepted token: never a
+// vault key, never plaintext (H1). It never logs filenames, metadata, sizes, contents, or tokens (SPEC 10 rule 4).
 type inboxServer struct {
-	dir      *dirHandle
-	reg      *tempRegistry
-	inboxPub [core.KeySize]byte // only with opts.enableServerSealing
-	kAuth    [core.KeySize]byte // only with opts.enableServerSealing
-	tokens   atomic.Pointer[tokenSet]
-	opts     serverOpts
-	putSem   chan struct{}
-	reqSem   chan struct{}
-	quotaMu  sync.Mutex
-	bytes    byteQuota // guarded by quotaMu
-	authRL   *ipRateLimiter
-	baseCtx  context.Context
-	slotMu   sync.Mutex
-	slots    map[string]int // uploads in progress per token label
+	dir     *dirHandle
+	reg     *tempRegistry
+	tokens  atomic.Pointer[tokenSet]
+	opts    serverOpts
+	putSem  chan struct{}
+	reqSem  chan struct{}
+	quotaMu sync.Mutex
+	bytes   byteQuota // guarded by quotaMu
+	authRL  *ipRateLimiter
+	baseCtx context.Context
+
+	expiryDone chan struct{} // closed when expireLoop has returned; nil when it never ran
+	slotMu     sync.Mutex
+	slots      map[string]int // uploads in progress per token label
 
 	// GET /v1/inbox/wait: arrived is closed (and replaced) each time an upload completes; waitSem caps the
 	// waiters, which do not hold a reqSem slot while they wait.
 	arriveMu sync.Mutex
 	arrived  chan struct{}
 	waitSem  chan struct{}
+	waitMu   sync.Mutex
+	waits    map[string]int // waiters per token label (C08)
 
 	pair       *pairing // nil: device pairing is not offered
 	pairReqRL  *ipRateLimiter
@@ -124,9 +131,9 @@ func (s *inboxServer) setPairing(p *pairing) {
 	s.pairStatRL = newIPRateLimiter(60, 500*time.Millisecond)
 }
 
-// newInboxServer builds the handler. cfg may be nil unless opts.enableServerSealing is set; a token in
-// cfg (the legacy single token) is accepted with the role both. Further tokens come from setTokens.
-func newInboxServer(baseCtx context.Context, dir *dirHandle, reg *tempRegistry, cfg *serverConfig, opts serverOpts) *inboxServer {
+// newInboxServer builds the handler. It accepts no token until setTokens is called. Unless opts.maxInboxAge
+// is negative, a timer deletes inbox files past that age until baseCtx ends.
+func newInboxServer(baseCtx context.Context, dir *dirHandle, reg *tempRegistry, opts serverOpts) *inboxServer {
 	if opts.maxSealedBytes <= 0 {
 		opts.maxSealedBytes = defaultMaxSealedBytes
 	}
@@ -169,6 +176,9 @@ func newInboxServer(baseCtx context.Context, dir *dirHandle, reg *tempRegistry, 
 	if opts.maxWaiters <= 0 {
 		opts.maxWaiters = defaultMaxWaiters
 	}
+	if opts.maxInboxAge == 0 {
+		opts.maxInboxAge = defaultMaxInboxAge
+	}
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
@@ -184,27 +194,24 @@ func newInboxServer(baseCtx context.Context, dir *dirHandle, reg *tempRegistry, 
 		authRL:  newIPRateLimiter(authRateBurst, authRateRefillInterval),
 		baseCtx: baseCtx,
 	}
-	if cfg != nil {
-		if opts.enableServerSealing {
-			s.inboxPub, s.kAuth = cfg.InboxPub, cfg.KAuth
-		}
-		if len(cfg.Token) > 0 {
-			s.tokens.Store(legacyTokenSet(cfg.Token))
-		}
-	}
-	if s.tokens.Load() == nil {
-		s.tokens.Store(&tokenSet{})
+	s.tokens.Store(&tokenSet{})
+	if opts.maxInboxAge > 0 && dir != nil {
+		s.expiryDone = make(chan struct{})
+		go s.expireLoop(inboxExpiryInterval)
 	}
 	return s
 }
 
+// waitExpiry blocks until the expiry loop has returned. Call it after cancelling baseCtx and before closing
+// the inbox directory, so no deletion runs on a closed handle.
+func (s *inboxServer) waitExpiry() {
+	if s.expiryDone != nil {
+		<-s.expiryDone
+	}
+}
+
 // setTokens swaps the accepted tokens atomically (startup, SIGHUP reload).
 func (s *inboxServer) setTokens(t *tokenSet) { s.tokens.Store(t) }
-
-func (s *inboxServer) Wipe() {
-	clear(s.inboxPub[:])
-	clear(s.kAuth[:])
-}
 
 func (s *inboxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Global concurrency limit. A long poll gives its slot back while it waits (releaseSlot).
@@ -224,6 +231,14 @@ func (s *inboxServer) serve(w http.ResponseWriter, r *http.Request, releaseSlot 
 	w.Header().Set("Cache-Control", "no-store")
 	key := s.clientKey(r)
 	if s.pair != nil && s.servePairPublic(w, r, key) {
+		return
+	}
+	// M4: what only the owner's Mac calls (pairing approval, devices, listing, fetching, deleting and waiting)
+	// is not served through a public proxy or tunnel unless the owner said so. Checked before the token is
+	// looked at, so a token seen at the edge gets nothing there.
+	if ownerPath(r.URL.Path, r.Method) && !s.opts.ownerViaProxy && viaPublicProxy(r) {
+		httpError(w, http.StatusForbidden, "the owner's calls are not accepted through a public proxy or tunnel; "+
+			"connect over Tailscale or the local network (or set NDESD_OWNER_VIA_PROXY=1 behind an access policy)")
 		return
 	}
 	role, label, ok := s.authenticate(r)
@@ -272,21 +287,11 @@ func (s *inboxServer) serve(w http.ResponseWriter, r *http.Request, releaseSlot 
 			forbidden(w)
 			return
 		}
-		s.handleWaitInbox(w, r, releaseSlot)
+		s.handleWaitInbox(w, r, label, releaseSlot)
 	case path == "/inbox":
+		// There is no PUT /inbox: this server never seals anything itself (H1). Devices upload sealed files
+		// to PUT /inbox/{id}.
 		switch r.Method {
-		case http.MethodPut:
-			if !s.opts.enableServerSealing {
-				httpError(w, http.StatusNotFound, "not found")
-				return
-			}
-			// Server-side sealing makes files that ingest accepts (it holds k_auth), so an upload-only token must
-			// not reach it: only a token that may also pull (the owner's) can.
-			if role != roleBoth {
-				forbidden(w)
-				return
-			}
-			s.handlePutInbox(w, r)
 		case http.MethodGet:
 			if !role.canPull() {
 				forbidden(w)
@@ -294,7 +299,7 @@ func (s *inboxServer) serve(w http.ResponseWriter, r *http.Request, releaseSlot 
 			}
 			s.handleListInbox(w, r)
 		default:
-			w.Header().Set("Allow", "GET, PUT")
+			w.Header().Set("Allow", "GET")
 			httpError(w, http.StatusMethodNotAllowed, "method not allowed")
 		}
 	case strings.HasPrefix(path, "/inbox/"):
@@ -341,29 +346,59 @@ func forbidden(w http.ResponseWriter) {
 	httpError(w, http.StatusForbidden, "this token may not do that")
 }
 
-// clientKey names the caller for the failed-authentication limiter: the TCP peer, or, only when
-// --client-ip-header is set AND the peer is loopback (a proxy or tunnel on this host) AND the header
-// holds exactly one IP address, that address. X-Forwarded-For is never used.
+// clientKey names the caller for the rate limiters: the TCP peer, or, when the peer is one of the trusted
+// proxies (--trusted-proxies, NDESD_TRUSTED_PROXIES), the client that proxy reports (see realClient). So
+// behind a tunnel every client has its own bucket (L8), and nobody else can pick their bucket by sending a
+// header (L6).
 func (s *inboxServer) clientKey(r *http.Request) string {
-	peer := clientIP(r.RemoteAddr)
-	if s.opts.clientIPHeader == "" {
-		return limiterKey(peer)
+	return clientKeyFor(r, s.opts.trustedProxies)
+}
+
+func clientKeyFor(r *http.Request, trusted proxySet) string {
+	if a := realClient(r, trusted); a.IsValid() {
+		return limiterKey(a.String())
 	}
-	if ip := net.ParseIP(peer); ip == nil || !ip.IsLoopback() {
-		return limiterKey(peer)
+	return limiterKey(clientIP(r.RemoteAddr))
+}
+
+// ownerPath reports whether a request is one only the owner's Mac (a token of role both or pull) makes:
+// pairing administration, the device list, and listing, fetching, deleting and waiting on the inbox. Device
+// uploads (PUT /inbox/{id}), ping and the phone's pairing request and status are not.
+func ownerPath(path, method string) bool {
+	switch {
+	case path == "/v1/pair/request" || strings.HasPrefix(path, "/v1/pair/status/"):
+		return false
+	case strings.HasPrefix(path, "/v1/pair/") || path == "/v1/devices" || strings.HasPrefix(path, "/v1/devices/"):
+		return true
+	case path == "/v1/inbox/wait" || path == "/inbox":
+		return true
+	case strings.HasPrefix(path, "/inbox/"):
+		return method != http.MethodPut
 	}
-	vals := r.Header.Values(s.opts.clientIPHeader)
-	if len(vals) != 1 {
-		return limiterKey(peer)
+	return false
+}
+
+// viaPublicProxy reports whether a request came through a proxy or tunnel on behalf of a client outside the
+// owner's networks: it carries Cf-Connecting-Ip (Cloudflare's edge sets it on every request), or a forwarding
+// header (X-Forwarded-For, X-Real-IP, Forwarded) that does not name a loopback, private or Tailscale address,
+// or cannot be read. tailscale serve reports the tailnet address of the caller, so it passes.
+func viaPublicProxy(r *http.Request) bool {
+	if len(r.Header.Values("Cf-Connecting-Ip")) > 0 {
+		return true
 	}
-	v := strings.TrimSpace(vals[0])
-	if strings.ContainsAny(v, ", %") {
-		return limiterKey(peer)
+	if !proxied(r) {
+		return false
 	}
-	if ip := net.ParseIP(v); ip != nil {
-		return limiterKey(ip.String())
+	ips, ok := forwardedClients(r)
+	if !ok {
+		return true
 	}
-	return limiterKey(peer)
+	for _, ip := range ips {
+		if !privateAddr(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // limiterKey is the address the failed-attempt limiter counts: an IPv6 client is counted per /64 (one
@@ -418,212 +453,6 @@ func (s *inboxServer) acquireTokenSlot(label string) (func(), bool) {
 			delete(s.slots, label)
 		}
 	}, true
-}
-
-// knownNdesHeaders lists every X-Ndes-* header accepted by PUT /inbox.
-var knownNdesHeaders = map[string]bool{
-	"X-Ndes-Name":     true,
-	"X-Ndes-Name-B64": true,
-	"X-Ndes-Dir":      true,
-	"X-Ndes-Dir-B64":  true,
-	"X-Ndes-Mtime":    true,
-	"X-Ndes-Mime":     true,
-	"X-Ndes-Mime-B64": true,
-}
-
-// parseUploadMetadata extracts and validates metadata from PUT /inbox headers.
-// Per review recommendation #1 (D-R2), any duplicate X-Ndes-* header
-// (len(r.Header.Values(h)) > 1) or unknown X-Ndes-* header is rejected.
-func parseUploadMetadata(h http.Header) (core.Metadata, error) {
-	for k, vals := range h {
-		ck := http.CanonicalHeaderKey(k)
-		if strings.HasPrefix(ck, "X-Ndes-") {
-			if !knownNdesHeaders[ck] {
-				return core.Metadata{}, errors.New("unknown X-Ndes-* header")
-			}
-			if len(vals) > 1 {
-				return core.Metadata{}, errors.New("duplicate metadata header")
-			}
-		}
-	}
-
-	name, hasName, err := extractDualHeader(h, "X-Ndes-Name", "X-Ndes-Name-B64", true)
-	if err != nil || !hasName {
-		return core.Metadata{}, errors.New("invalid or missing file name header")
-	}
-	dir, _, err := extractDualHeader(h, "X-Ndes-Dir", "X-Ndes-Dir-B64", false)
-	if err != nil {
-		return core.Metadata{}, errors.New("invalid dir header")
-	}
-	mimeVal, _, err := extractDualHeader(h, "X-Ndes-Mime", "X-Ndes-Mime-B64", false)
-	if err != nil {
-		return core.Metadata{}, errors.New("invalid mime header")
-	}
-
-	mtime := time.Now().UnixNano()
-	if mtimeVals := h.Values("X-Ndes-Mtime"); len(mtimeVals) == 1 {
-		parsed, ok := parseStrictInt64(mtimeVals[0])
-		if !ok {
-			return core.Metadata{}, errors.New("invalid mtime header")
-		}
-		mtime = parsed
-	}
-
-	meta := core.Metadata{
-		Name:  name,
-		Dir:   dir,
-		MTime: mtime,
-		MIME:  mimeVal,
-		Rev:   1,
-	}
-	// Validate and normalize before touching disk (SPEC 5.2).
-	if _, meta, err = core.EncodeMetadata(meta); err != nil {
-		return core.Metadata{}, errors.New("invalid metadata")
-	}
-	return meta, nil
-}
-
-func extractDualHeader(h http.Header, plainKey, b64Key string, disallowTrimmedSpace bool) (string, bool, error) {
-	plainVals := h.Values(plainKey)
-	b64Vals := h.Values(b64Key)
-	if len(plainVals) > 1 || len(b64Vals) > 1 {
-		return "", false, errors.New("duplicate header")
-	}
-	if len(plainVals) == 1 && len(b64Vals) == 1 {
-		return "", false, errors.New("both plain and b64 headers specified")
-	}
-	if len(b64Vals) == 1 {
-		if b64Vals[0] == "" {
-			return "", true, nil
-		}
-		raw, err := strictB64.DecodeString(b64Vals[0])
-		if err != nil || !utf8.Valid(raw) {
-			return "", false, errors.New("invalid base64 or UTF-8")
-		}
-		return string(raw), true, nil
-	}
-	if len(plainVals) == 1 {
-		s := plainVals[0]
-		if disallowTrimmedSpace && (strings.HasPrefix(s, " ") || strings.HasSuffix(s, " ")) {
-			return "", false, errors.New("plain header has leading or trailing space")
-		}
-		for i := 0; i < len(s); i++ {
-			if s[i] < 0x20 || s[i] > 0x7e {
-				return "", false, errors.New("plain header contains non-ASCII or control bytes")
-			}
-		}
-		return s, true, nil
-	}
-	return "", false, nil
-}
-
-// parseStrictInt64 parses a canonical decimal int64 (no '+', no leading zeros,
-// no "-0", no whitespace).
-func parseStrictInt64(s string) (int64, bool) {
-	if s == "" {
-		return 0, false
-	}
-	start := 0
-	if s[0] == '-' {
-		start = 1
-	}
-	digits := s[start:]
-	if len(digits) == 0 {
-		return 0, false
-	}
-	for i := 0; i < len(digits); i++ {
-		if digits[i] < '0' || digits[i] > '9' {
-			return 0, false
-		}
-	}
-	if digits[0] == '0' && (len(digits) > 1 || start > 0) {
-		return 0, false
-	}
-	v, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return v, true
-}
-
-func (s *inboxServer) handlePutInbox(w http.ResponseWriter, r *http.Request) {
-	// Parse and validate metadata before acquiring an upload slot or creating a temp file.
-	meta, err := parseUploadMetadata(r.Header)
-	if err != nil {
-		httpError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	// The stored content is padded (SPEC 5.3), and the size goes into the metadata
-	// before the content is read, so the length must be declared up front.
-	if r.ContentLength < 0 {
-		httpError(w, http.StatusLengthRequired, "Content-Length required")
-		return
-	}
-	meta.Size = r.ContentLength
-
-	// Reject known Content-Length exceeding maxUploadBytes immediately.
-	if r.ContentLength > s.opts.maxUploadBytes {
-		httpError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum size")
-		return
-	}
-
-	// Concurrency semaphore for uploads.
-	timer := time.NewTimer(s.opts.slotWaitTimeout)
-	defer timer.Stop()
-	select {
-	case s.putSem <- struct{}{}:
-		defer func() { <-s.putSem }()
-	case <-timer.C:
-		httpError(w, http.StatusTooManyRequests, "upload concurrency limit reached")
-		return
-	case <-r.Context().Done():
-		return
-	}
-
-	rc := http.NewResponseController(w)
-	limitedBody := http.MaxBytesReader(w, r.Body, s.opts.maxUploadBytes)
-	defer limitedBody.Close()
-
-	bodyReader := &streamBodyReader{
-		r:             limitedBody,
-		rc:            rc,
-		ioTimeout:     s.opts.ioTimeout,
-		contentLength: r.ContentLength,
-		reqCtx:        r.Context(),
-		srvCtx:        s.baseCtx,
-		deadline:      s.uploadDeadline(r.ContentLength, time.Now()),
-	}
-
-	// L2: refuse at once what cannot fit (declared length vs the byte quota and the free space).
-	need := sealedEstimate(r.ContentLength)
-	id, err := writeInboxAt(s.dir, s.reg, &s.quotaMu, s.opts.maxInboxFiles, &s.bytes, need, func(fileWriter io.Writer, budget int64) (core.FileID, int64, error) {
-		cw := &countingWriter{w: &budgetWriter{w: fileWriter, left: budget, limited: budget > 0}}
-		bw := bufio.NewWriterSize(cw, core.StoredChunkSize)
-		sealedID, err := core.SealInbox(bw, s.inboxPub, s.kAuth, meta, bodyReader)
-		if err != nil {
-			return core.FileID{}, 0, err
-		}
-		if err := bodyReader.verifyComplete(); err != nil {
-			return core.FileID{}, 0, err
-		}
-		if err := bw.Flush(); err != nil {
-			return core.FileID{}, 0, err
-		}
-		return sealedID, cw.n, nil
-	})
-	if err != nil {
-		status, msg := putErrorResponse(err)
-		httpError(w, status, msg)
-		return
-	}
-	s.notifyArrival()
-
-	_ = rc.SetWriteDeadline(time.Now().Add(s.opts.writeTimeout))
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusCreated)
-	_, _ = io.WriteString(w, `{"id":"`+id.String()+`"}`+"\n")
 }
 
 // putErrorResponse maps a failed upload to its HTTP status and (fixed) message. 507 has three
@@ -833,9 +662,11 @@ func (s *inboxServer) arrivalChan() <-chan struct{} {
 // handleWaitInbox is a long poll for the Mac app: it answers like GET /inbox as soon as an upload completes
 // after the request came in (X-Ndes-Arrived: 1), or after opts.waitTimeout (X-Ndes-Arrived: 0). An upload
 // that completed just before the request is not waited for: the client compares the listed ids with what it
-// saw before. At most opts.maxWaiters wait at once; one more gets 429. Waiters give back their reqSem slot,
-// so they never crowd out other requests. Closing the inbox (baseCtx) answers them at once with 503.
-func (s *inboxServer) handleWaitInbox(w http.ResponseWriter, r *http.Request, releaseSlot func()) {
+// saw before. At most opts.maxWaiters wait at once, and at most maxWaitsPerToken for one token (C08); one
+// more gets 429. Waiters give back their reqSem slot, so they never crowd out other requests. Closing the
+// inbox (baseCtx) answers them at once with 503. The token is checked again before the answer, so a device
+// revoked while it waited learns nothing more (AGY-13).
+func (s *inboxServer) handleWaitInbox(w http.ResponseWriter, r *http.Request, label string, releaseSlot func()) {
 	ch := s.arrivalChan() // before anything else: an upload completing from here on wakes this request
 	select {
 	case s.waitSem <- struct{}{}:
@@ -844,6 +675,12 @@ func (s *inboxServer) handleWaitInbox(w http.ResponseWriter, r *http.Request, re
 		httpError(w, http.StatusTooManyRequests, "too many waiting requests")
 		return
 	}
+	release, ok := s.acquireWait(label)
+	if !ok {
+		httpError(w, http.StatusTooManyRequests, "too many waiting requests for this token")
+		return
+	}
+	defer release()
 	releaseSlot()
 	// The server sets no WriteTimeout; clear any deadline so nothing cuts the held response, and set one
 	// again before writing.
@@ -862,8 +699,33 @@ func (s *inboxServer) handleWaitInbox(w http.ResponseWriter, r *http.Request, re
 		httpError(w, http.StatusServiceUnavailable, "the inbox is closed")
 		return
 	}
+	if role, _, ok := s.authenticate(r); !ok || !role.canPull() {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		httpError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	w.Header().Set("X-Ndes-Arrived", arrived)
 	s.handleListInbox(w, r)
+}
+
+// acquireWait counts one more waiter for a token label, unless it already has maxWaitsPerToken.
+func (s *inboxServer) acquireWait(label string) (func(), bool) {
+	s.waitMu.Lock()
+	defer s.waitMu.Unlock()
+	if s.waits == nil {
+		s.waits = map[string]int{}
+	}
+	if s.waits[label] >= maxWaitsPerToken {
+		return nil, false
+	}
+	s.waits[label]++
+	return func() {
+		s.waitMu.Lock()
+		defer s.waitMu.Unlock()
+		if s.waits[label]--; s.waits[label] <= 0 {
+			delete(s.waits, label)
+		}
+	}, true
 }
 
 func (s *inboxServer) handleListInbox(w http.ResponseWriter, r *http.Request) {
@@ -1173,6 +1035,8 @@ func (s *inboxServer) servePairPublic(w http.ResponseWriter, r *http.Request, ke
 		switch {
 		case errors.Is(err, errPairClosed):
 			apiErr(w, http.StatusForbidden, "this server is not accepting new devices right now; open the pairing window first")
+		case errors.Is(err, errPairRole):
+			apiErr(w, http.StatusForbidden, "the pairing window is open for another kind of device; open it for this one")
 		case errors.Is(err, errPairBusy):
 			apiErr(w, http.StatusTooManyRequests, "too many pairing requests are waiting")
 		case err != nil:
@@ -1197,6 +1061,10 @@ func (s *inboxServer) servePairPublic(w http.ResponseWriter, r *http.Request, ke
 			return true
 		}
 		st, err := s.pair.status(id, r.Header.Get("X-Pair-Secret"))
+		if errors.Is(err, errPairSave) {
+			apiErr(w, http.StatusInternalServerError, "the server could not save the new device; ask again")
+			return true
+		}
 		if err != nil {
 			httpError(w, http.StatusNotFound, "not found")
 			return true
@@ -1213,10 +1081,12 @@ func (s *inboxServer) servePairOwner(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 2048)
 	switch {
 	case p == "/v1/pair/pending" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{"open": s.pair.secondsOpen() > 0, "seconds_left": s.pair.secondsOpen(), "requests": s.pair.pending()})
+		writeJSON(w, http.StatusOK, map[string]any{"open": s.pair.secondsOpen() > 0, "seconds_left": s.pair.secondsOpen(),
+			"role": s.pair.windowRole(), "requests": s.pair.pending()})
 	case p == "/v1/pair/open" && r.Method == http.MethodPost:
 		var req struct {
-			Minutes int `json:"minutes"`
+			Minutes int    `json:"minutes"`
+			Role    string `json:"role"` // upload (default) or both: the only role a request may ask for
 		}
 		if !readJSON(w, r, &req) {
 			return
@@ -1225,8 +1095,13 @@ func (s *inboxServer) servePairOwner(w http.ResponseWriter, r *http.Request) {
 			apiErr(w, http.StatusBadRequest, "minutes must be between 1 and 60")
 			return
 		}
-		s.pair.open(time.Duration(req.Minutes) * time.Minute)
-		writeJSON(w, http.StatusOK, map[string]any{"open": true, "seconds_left": s.pair.secondsOpen()})
+		role, ok := parseWindowRole(req.Role)
+		if !ok {
+			apiErr(w, http.StatusBadRequest, "role must be upload or both")
+			return
+		}
+		s.pair.open(time.Duration(req.Minutes)*time.Minute, role)
+		writeJSON(w, http.StatusOK, map[string]any{"open": true, "seconds_left": s.pair.secondsOpen(), "role": s.pair.windowRole()})
 	case p == "/v1/pair/close" && r.Method == http.MethodPost:
 		s.pair.close()
 		writeJSON(w, http.StatusOK, map[string]any{"open": false})
@@ -1266,4 +1141,53 @@ func (s *inboxServer) servePairOwner(w http.ResponseWriter, r *http.Request) {
 	default:
 		apiErr(w, http.StatusNotFound, "not found")
 	}
+}
+
+// ---- inbox expiry (L10) ----
+
+// expireLoop deletes inbox files past opts.maxInboxAge now and then every interval, until the inbox closes.
+// A file nobody fetched does not wait on this server (and in its backups) forever.
+func (s *inboxServer) expireLoop(every time.Duration) {
+	defer close(s.expiryDone)
+	s.expireOld(time.Now())
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.baseCtx.Done():
+			return
+		case now := <-t.C:
+			s.expireOld(now)
+		}
+	}
+}
+
+// expireOld deletes every complete inbox file last written more than opts.maxInboxAge before now, and
+// returns how many it deleted. Deletion is an unlink: copies in file system snapshots or host backups stay
+// until those expire (DEPLOY.md).
+func (s *inboxServer) expireOld(now time.Time) int {
+	if s.opts.maxInboxAge <= 0 || s.baseCtx.Err() != nil {
+		return 0
+	}
+	entries, err := s.dir.list()
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range entries {
+		if !e.Type().IsRegular() || isJunk(e) || isPartFile(e) {
+			continue
+		}
+		if _, err := core.ParseInboxName(e.Name()); err != nil {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || now.Sub(info.ModTime()) <= s.opts.maxInboxAge {
+			continue
+		}
+		if s.dir.unlink(e.Name()) == nil {
+			n++
+		}
+	}
+	return n
 }

@@ -2,10 +2,12 @@
 //
 // Usage:
 //
-//	ndesd --config <file> --inbox <dir> [--token-file <file>] [--listen <addr>]
+//	ndesd [--data <dir>]                          (managed mode, with the web GUI)
+//	ndesd --tokens-file <file> --inbox <dir> [flags]
+//	ndesd setup-code [--data <dir>]
 //
-// ndesd holds inbox_pub, K_auth, and a bearer token. It never reads vault.json,
-// never holds VK or the inbox private key, and cannot decrypt anything it stores.
+// ndesd stores files the devices sealed themselves. It holds only the SHA-256 of each device's token: never
+// vault.json, VK, K_auth, the inbox private key or any plaintext, so it cannot decrypt or forge anything.
 package main
 
 import (
@@ -20,15 +22,18 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
 const usage = `usage: ndesd [--data <dir>] [web GUI flags]
-       ndesd --config <file> --inbox <dir> [flags]
+       ndesd --tokens-file <file> --inbox <dir> [flags]
+       ndesd setup-code [--data <dir>]
 
-With no --config/--inbox, ndesd runs with a web GUI for setup (managed mode):
+With no --tokens-file/--inbox, ndesd runs with a web GUI for setup (managed mode):
   --data <dir>                     where everything is kept (default $NDESD_DATA or ./ndesd-data)
   --sync-listen <addr>             the server's address (default $NDESD_SYNC_LISTEN or 127.0.0.1:8485): devices
                                    connect here and the web GUI is at /admin on the same port
@@ -37,34 +42,26 @@ With no --config/--inbox, ndesd runs with a web GUI for setup (managed mode):
   --admin-allow-public             let the web GUI answer public addresses (not recommended)
   --admin-listen <addr>            advanced: serve the web GUI only on this separate address ($NDESD_ADMIN_LISTEN);
                                    the sync address is then set in the web GUI, --sync-listen is its first-run default
+  The first run writes a one-time setup code to <data>/setup-code (mode 0600). It is never printed or put in a
+  link: read it with "ndesd setup-code" (in Docker: docker exec <container> /ndesd setup-code).
 
 Classic mode (no web GUI), flags:
   --tokens-file <file>             accepted tokens (mode 0600): one line per token, "<role> <label> <sha256-hex>" with the
-                                   role upload, pull or both. "ndes sender-config" prints a line to add. Reloaded on
-                                   SIGHUP (systemctl reload ndesd); a broken file keeps the old tokens.
+                                   role upload, pull or both and a label of letters, digits, '.', '_' and '-'.
+                                   Reloaded on SIGHUP (systemctl reload ndesd); a broken file keeps the old tokens.
   --inbox <dir>                    inbox storage directory
   --pairing                        let devices pair by approval (Mac app: Settings > Server > Connect; phone: QR code):
                                    needs --tokens-file in a folder ndesd may write to; the window is opened from the
                                    Mac app, or at start with --pairing-open-minutes
-  --pairing-open-minutes <n>       open the pairing window for n minutes right at start (first device)
-  --client-ip-header <name>        trust this header (for example CF-Connecting-IP) for the address behind a proxy on
-                                   this host, only when the TCP peer is loopback and the header is exactly one IP
-                                   (default: off; X-Forwarded-For is never used)
-  --max-sealed-bytes <n>           largest PUT /inbox/{id} body (default 95420416, the 90 MiB phone limit plus 1 MiB)
-
-Server-side sealing (the old PUT /inbox with X-Ndes-* headers) is off. It makes this server see plaintext, and
-needs inbox_pub and k_auth, which a sealed-upload server must not hold:
-  --enable-server-sealing          turn it on; needs --config
-  --config <file>                  server config file (mode 0600, with inbox_pub and k_auth, and token); only with
-                                   --enable-server-sealing, otherwise ndesd refuses to start
-  --token-file <file>              one plaintext bearer token (mode 0600), role both; deprecated, use --tokens-file
+  --pairing-open-minutes <n>       open the pairing window for n minutes right at start
+  --pairing-open-role <role>       the role that window is for: upload (a phone, default) or both (the owner's Mac)
   --listen <addr>                  listen address (default 127.0.0.1:8485)
   --tls-cert <file>                TLS certificate file (enables HTTPS)
   --tls-key <file>                 TLS private key file (mode 0600)
   --allow-insecure-http            allow plain HTTP on a non-loopback address (e.g. Tailscale IP)
-  --max-upload-bytes <n>           maximum upload size in bytes (default 4294967296)
+  --max-sealed-bytes <n>           largest PUT /inbox/{id} body (default 95420416, the 90 MiB phone limit plus 1 MiB)
   --io-timeout <duration>          per-chunk streaming I/O timeout (default 30s)
-  --max-concurrent-uploads <n>     maximum concurrent PUT /inbox uploads (default 4)
+  --max-concurrent-uploads <n>     maximum concurrent uploads (default 4)
   --max-inbox-files <n>            maximum number of files in the inbox directory (default 10000)
   --max-inbox-bytes <n>            maximum total size of stored inbox files (default 2147483648); uploads that
                                    would not fit, by their declared Content-Length, get 507
@@ -72,6 +69,18 @@ needs inbox_pub and k_auth, which a sealed-upload server must not hold:
                                    that would eat into it gets 507 "server out of space"
   --min-upload-rate <n>            slowest accepted upload in bytes/s (default 65536): an upload must finish
                                    within 60s + Content-Length / rate
+
+Both modes:
+  --max-inbox-age-days <n>         delete an inbox file nobody fetched after n days, 1 to 3650 (default 30,
+                                   $NDESD_MAX_INBOX_AGE_DAYS)
+  --trusted-proxies <cidrs>        reverse proxies or tunnels in front of ndesd, comma-separated ($NDESD_TRUSTED_PROXIES):
+                                   only their forwarding headers name the client for the rate limits (default: none,
+                                   every limit counts the TCP peer)
+  --owner-via-proxy                accept the owner's calls (approve devices, list, fetch, delete, wait) through a
+                                   proxy that reports a public client ($NDESD_OWNER_VIA_PROXY=1). Off by default: use
+                                   Tailscale, or put Cloudflare Access (mTLS or a service token) in front first
+
+ndesd never seals files itself: there is no PUT /inbox, and it holds no vault keys.
 `
 
 func main() {
@@ -83,56 +92,57 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, usage)
 		return 0
 	}
+	if len(args) > 0 && args[0] == "setup-code" {
+		return runSetupCode(args[1:], stdout, stderr)
+	}
 	fs := flag.NewFlagSet("ndesd", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
 	var (
-		configPath     string
-		tokenFile      string
 		tokensPath     string
-		enableSealing  bool
-		clientIPHdr    string
 		pairingOn      bool
 		pairingOpen    int
+		pairingRole    string
 		maxSealedBytes int64
 		inboxPath      string
 		listenAddr     string
 		tlsCert        string
 		tlsKey         string
 		allowInsecure  bool
-		maxUploadBytes int64
 		ioTimeout      time.Duration
 		maxPUTs        int
 		maxFiles       int
 		maxInboxBytes  int64
 		minFreeBytes   int64
 		minUploadRate  int64
+		maxAgeDays     int
+		trustedFlag    string
+		ownerViaProxy  bool
 		dataDir        string
 		adminListen    string
 		adminPublic    bool
 		adminProxy     bool
 		syncListen     string
 	)
-	fs.StringVar(&configPath, "config", "", "server config file")
-	fs.StringVar(&tokenFile, "token-file", "", "bearer token file")
 	fs.StringVar(&tokensPath, "tokens-file", "", "accepted tokens (role, label, sha256)")
-	fs.BoolVar(&enableSealing, "enable-server-sealing", false, "enable server-side sealing (PUT /inbox with headers)")
 	fs.BoolVar(&pairingOn, "pairing", false, "let devices pair by approval")
 	fs.IntVar(&pairingOpen, "pairing-open-minutes", 0, "open the pairing window at start")
-	fs.StringVar(&clientIPHdr, "client-ip-header", "", "header with the client IP behind a loopback proxy")
+	fs.StringVar(&pairingRole, "pairing-open-role", "upload", "role of the pairing window opened at start")
 	fs.Int64Var(&maxSealedBytes, "max-sealed-bytes", defaultMaxSealedBytes, "largest sealed upload")
 	fs.StringVar(&inboxPath, "inbox", "", "inbox directory")
 	fs.StringVar(&listenAddr, "listen", "127.0.0.1:8485", "listen address")
 	fs.StringVar(&tlsCert, "tls-cert", "", "TLS certificate file")
 	fs.StringVar(&tlsKey, "tls-key", "", "TLS key file")
 	fs.BoolVar(&allowInsecure, "allow-insecure-http", false, "allow plain HTTP on non-loopback")
-	fs.Int64Var(&maxUploadBytes, "max-upload-bytes", defaultMaxUploadBytes, "max upload bytes")
 	fs.DurationVar(&ioTimeout, "io-timeout", defaultIOTimeout, "streaming I/O timeout")
 	fs.IntVar(&maxPUTs, "max-concurrent-uploads", defaultMaxConcurrentPUTs, "max concurrent uploads")
 	fs.IntVar(&maxFiles, "max-inbox-files", defaultMaxInboxFiles, "max inbox files")
 	fs.Int64Var(&maxInboxBytes, "max-inbox-bytes", defaultMaxInboxBytes, "max stored inbox bytes")
 	fs.Int64Var(&minFreeBytes, "min-free-bytes", defaultMinFreeBytes, "free space to keep")
 	fs.Int64Var(&minUploadRate, "min-upload-rate", defaultMinUploadRate, "minimum upload rate in bytes/s")
+	fs.IntVar(&maxAgeDays, "max-inbox-age-days", -1, "days an inbox file may wait")
+	fs.StringVar(&trustedFlag, "trusted-proxies", os.Getenv("NDESD_TRUSTED_PROXIES"), "trusted reverse proxies (CIDRs)")
+	fs.BoolVar(&ownerViaProxy, "owner-via-proxy", os.Getenv("NDESD_OWNER_VIA_PROXY") == "1", "accept owner calls through a public proxy")
 
 	fs.StringVar(&dataDir, "data", os.Getenv("NDESD_DATA"), "data directory (managed mode)")
 	fs.StringVar(&adminListen, "admin-listen", os.Getenv("NDESD_ADMIN_LISTEN"), "separate web GUI address (default: /admin on the sync port)")
@@ -152,43 +162,45 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "ndesd: unexpected positional arguments (see ndesd --help)")
 		return 1
 	}
-	if configPath == "" && inboxPath == "" {
+	if v := os.Getenv("NDESD_OWNER_VIA_PROXY"); v != "" && v != "0" && v != "1" {
+		fmt.Fprintln(stderr, "ndesd: NDESD_OWNER_VIA_PROXY must be 1 (allow owner calls through a public proxy) or 0")
+		return 1
+	}
+	maxAge, err := inboxMaxAge(maxAgeDays)
+	if err != nil {
+		fmt.Fprintf(stderr, "ndesd: %v\n", err)
+		return 1
+	}
+	trusted, err := parseProxySet(trustedFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "ndesd: --trusted-proxies: %v\n", err)
+		return 1
+	}
+	if tokensPath == "" && inboxPath == "" {
 		if dataDir == "" {
 			dataDir = "ndesd-data"
 		}
-		return runManaged(dataDir, adminListen, adminPublic, adminProxy, syncListen, stderr)
+		return runManaged(managedOpts{
+			dataDir: dataDir, adminListen: adminListen, allowPublic: adminPublic, behindProxy: adminProxy,
+			syncListen: syncListen, maxInboxAge: explicitAge(maxAgeDays, maxAge), trustedEnv: trustedFlag != "", trusted: trusted,
+			ownerViaProxy: ownerViaProxy,
+		}, stderr)
 	}
-	if inboxPath == "" {
-		fmt.Fprintln(stderr, "ndesd: --inbox is required (see ndesd --help)")
-		return 1
-	}
-	if configPath != "" && !enableSealing {
-		fmt.Fprintln(stderr, "ndesd: --config holds inbox_pub and k_auth, which this server must not hold unless it seals files itself; "+
-			"use --tokens-file for a server that only stores sealed uploads, or add --enable-server-sealing (see ndesd --help)")
-		return 1
-	}
-	if enableSealing && configPath == "" {
-		fmt.Fprintln(stderr, "ndesd: --enable-server-sealing needs --config with inbox_pub and k_auth")
-		return 1
-	}
-	if configPath == "" && tokensPath == "" && tokenFile == "" {
-		fmt.Fprintln(stderr, "ndesd: no tokens: give --tokens-file (see ndesd --help)")
-		return 1
-	}
-	if pairingOn && tokensPath == "" {
-		fmt.Fprintln(stderr, "ndesd: --pairing needs --tokens-file (the new devices are written there)")
+	if inboxPath == "" || tokensPath == "" {
+		fmt.Fprintln(stderr, "ndesd: --inbox and --tokens-file are both required (see ndesd --help)")
 		return 1
 	}
 	if pairingOpen < 0 || pairingOpen > int(pairMaxWindow.Minutes()) || (pairingOpen > 0 && !pairingOn) {
 		fmt.Fprintln(stderr, "ndesd: --pairing-open-minutes needs --pairing and a value from 1 to 60")
 		return 1
 	}
-	if maxSealedBytes <= 0 {
-		fmt.Fprintln(stderr, "ndesd: --max-sealed-bytes must be positive")
+	openRole, ok := parseWindowRole(pairingRole)
+	if !ok {
+		fmt.Fprintln(stderr, "ndesd: --pairing-open-role must be upload or both")
 		return 1
 	}
-	if clientIPHdr != "" && !validHeaderName(clientIPHdr) {
-		fmt.Fprintln(stderr, "ndesd: --client-ip-header is not a valid header name")
+	if maxSealedBytes <= 0 {
+		fmt.Fprintln(stderr, "ndesd: --max-sealed-bytes must be positive")
 		return 1
 	}
 	if maxInboxBytes <= 0 || minFreeBytes < 0 || minUploadRate <= 0 {
@@ -211,46 +223,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	var cfg *serverConfig
-	if configPath != "" {
-		c, err := loadServerConfig(configPath, tokenFile, tokensPath != "")
-		if err != nil {
-			fmt.Fprintf(stderr, "ndesd: %v\n", err)
-			return 1
-		}
-		cfg = c
-	} else {
-		cfg = &serverConfig{}
-		if tokenFile != "" {
-			tok, err := readLegacyTokenFile(tokenFile)
-			if err != nil {
-				fmt.Fprintf(stderr, "ndesd: %v\n", err)
+	if pairingOn {
+		// The first device creates the file by pairing.
+		if _, err := os.Lstat(tokensPath); errors.Is(err, os.ErrNotExist) {
+			if err := os.WriteFile(tokensPath, nil, 0o600); err != nil {
+				fmt.Fprintf(stderr, "ndesd: cannot create the tokens file: %v\n", err)
 				return 1
 			}
-			cfg.Token = tok
 		}
 	}
-	defer cfg.Wipe()
-	if len(cfg.Token) > 0 {
-		fmt.Fprintln(stderr, "ndesd: warning: a plaintext token (--token-file, or `token:` in --config) is deprecated; it is accepted with the role both. Use --tokens-file")
+	fileTokens, err := readTokensFile(tokensPath, true)
+	if err != nil {
+		fmt.Fprintf(stderr, "ndesd: %v\n", err)
+		return 1
 	}
-	var fileTokens *tokenSet
-	if tokensPath != "" {
-		if pairingOn {
-			// The first device creates the file by pairing.
-			if _, err := os.Lstat(tokensPath); errors.Is(err, os.ErrNotExist) {
-				if err := os.WriteFile(tokensPath, nil, 0o600); err != nil {
-					fmt.Fprintf(stderr, "ndesd: cannot create the tokens file: %v\n", err)
-					return 1
-				}
-			}
-		}
-		t, err := readTokensFile(tokensPath, true)
-		if err != nil {
-			fmt.Fprintf(stderr, "ndesd: %v\n", err)
-			return 1
-		}
-		fileTokens = t
+	if len(fileTokens.entries) == 0 && !pairingOn {
+		fmt.Fprintln(stderr, "ndesd: no tokens: the tokens file has no entries")
+		return 1
 	}
 
 	dir, err := openInboxDir(inboxPath, stderr)
@@ -265,7 +254,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	reg := newTempRegistry()
 	opts := serverOpts{
-		maxUploadBytes:    maxUploadBytes,
 		ioTimeout:         ioTimeout,
 		writeTimeout:      defaultWriteTimeout,
 		maxConcurrentPUTs: maxPUTs,
@@ -275,43 +263,26 @@ func run(args []string, stdout, stderr io.Writer) int {
 		maxInboxBytes:     maxInboxBytes,
 		minFreeBytes:      minFreeBytes,
 		minUploadRate:     minUploadRate,
-
-		maxSealedBytes:      maxSealedBytes,
-		enableServerSealing: enableSealing,
-		clientIPHeader:      clientIPHdr,
+		maxSealedBytes:    maxSealedBytes,
+		maxInboxAge:       maxAge,
+		trustedProxies:    trusted,
+		ownerViaProxy:     ownerViaProxy,
 	}
-	srvHandler := newInboxServer(ctx, dir, reg, cfg, opts)
-	defer srvHandler.Wipe()
-	var legacySet *tokenSet
-	if len(cfg.Token) > 0 {
-		legacySet = legacyTokenSet(cfg.Token)
-	}
-	merged, err := mergeTokenSets(legacySet, fileTokens)
-	if err != nil {
-		fmt.Fprintf(stderr, "ndesd: %v\n", err)
-		return 1
-	}
-	if len(merged.entries) == 0 && !pairingOn {
-		fmt.Fprintln(stderr, "ndesd: no tokens: the tokens file has no entries")
-		return 1
-	}
-	srvHandler.setTokens(merged)
+	srvHandler := newInboxServer(ctx, dir, reg, opts)
+	defer func() { cancel(); srvHandler.waitExpiry() }() // before dir.Close
+	srvHandler.setTokens(fileTokens)
 	var store *tokenStore
 	if pairingOn {
-		store = newTokenStore(tokensPath, legacySet, srvHandler.setTokens)
+		store = newTokenStore(tokensPath, srvHandler.setTokens)
 		pair := newPairing(store)
 		srvHandler.setPairing(pair)
 		if pairingOpen > 0 {
-			pair.open(time.Duration(pairingOpen) * time.Minute)
-			fmt.Fprintf(stderr, "ndesd: pairing window open for %d minutes\n", pairingOpen)
+			pair.open(time.Duration(pairingOpen)*time.Minute, openRole)
+			fmt.Fprintf(stderr, "ndesd: pairing window open for %d minutes (role %s)\n", pairingOpen, roleString(openRole))
 		}
 	}
-	// SIGHUP reloads the tokens file (an empty file revokes everything in it). Without one there is nothing to
-	// reload, but the signal still must not stop the server (systemctl reload).
+	// SIGHUP reloads the tokens file (an empty file revokes everything in it).
 	stopReload := installReload(stderr, func() error {
-		if tokensPath == "" {
-			return errNothingToReload
-		}
 		if store != nil {
 			return store.loadApply()
 		}
@@ -319,11 +290,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return err
 		}
-		m, err := mergeTokenSets(legacySet, t)
-		if err != nil {
-			return err
-		}
-		srvHandler.setTokens(m)
+		srvHandler.setTokens(t)
 		return nil
 	})
 	defer stopReload()
@@ -339,14 +306,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 	reg.addHook(func() {
 		cancel()
 		_ = ln.Close()
-		srvHandler.Wipe()
-		cfg.Wipe()
 	})
 	stopSig := installSignalCleanup(reg, os.Exit, true)
 	defer stopSig()
 
 	if !useTLS && !isLoopbackListen(listenAddr) {
 		fmt.Fprintf(stderr, "ndesd: warning: listening without TLS on %s (--allow-insecure-http)\n", ln.Addr())
+	}
+	if len(trusted) > 0 {
+		fmt.Fprintf(stderr, "ndesd: trusted proxies: %s\n", trusted)
+	}
+	if ownerViaProxy {
+		fmt.Fprintln(stderr, "ndesd: warning: the owner's calls are accepted through public proxies (--owner-via-proxy); keep an access policy in front")
 	}
 	fmt.Fprintf(stderr, "ndesd: listening on %s\n", ln.Addr())
 
@@ -360,6 +331,61 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ndesd: %v\n", err)
 		return 1
 	}
+	return 0
+}
+
+// explicitAge is maxAge when the flag or $NDESD_MAX_INBOX_AGE_DAYS set it, and 0 otherwise, so managed mode
+// keeps the GUI's setting unless the operator pinned it.
+func explicitAge(days int, maxAge time.Duration) time.Duration {
+	if days == -1 && os.Getenv("NDESD_MAX_INBOX_AGE_DAYS") == "" {
+		return 0
+	}
+	return maxAge
+}
+
+// inboxMaxAge turns --max-inbox-age-days (or $NDESD_MAX_INBOX_AGE_DAYS; -1 means not given) into a duration.
+func inboxMaxAge(days int) (time.Duration, error) {
+	if days == -1 {
+		v := os.Getenv("NDESD_MAX_INBOX_AGE_DAYS")
+		if v == "" {
+			return defaultMaxInboxAge, nil
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return 0, errors.New("NDESD_MAX_INBOX_AGE_DAYS must be a whole number of days from 1 to 3650")
+		}
+		days = n
+	}
+	if days < 1 || days > 3650 {
+		return 0, errors.New("the maximum inbox age must be from 1 to 3650 days")
+	}
+	return time.Duration(days) * 24 * time.Hour, nil
+}
+
+// runSetupCode prints the one-time setup code of a managed server that has not been claimed yet. The code is
+// never written to the log or put in a link (L10); this is how the owner reads it, also in a container whose
+// image has no shell (docker exec <container> /ndesd setup-code).
+func runSetupCode(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("ndesd setup-code", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dataDir := fs.String("data", os.Getenv("NDESD_DATA"), "data directory")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "usage: ndesd setup-code [--data <dir>]")
+		return 1
+	}
+	if *dataDir == "" {
+		*dataDir = "ndesd-data"
+	}
+	data, err := readProtectedFile(filepath.Join(*dataDir, setupCodeFile))
+	if errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintln(stderr, "ndesd: no setup code: the server is already claimed (or has not run yet)")
+		return 1
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "ndesd: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, strings.TrimSpace(string(data)))
 	return 0
 }
 
@@ -391,21 +417,6 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
-}
-
-// validHeaderName accepts a plain HTTP header name (token characters only).
-func validHeaderName(s string) bool {
-	if s == "" || len(s) > 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-'
-		if !ok {
-			return false
-		}
-	}
-	return true
 }
 
 var errNothingToReload = errors.New("nothing to reload")

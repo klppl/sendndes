@@ -1,11 +1,9 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,7 +20,6 @@ import (
 	"time"
 
 	"github.com/klppl/sendndes/core"
-	"golang.org/x/text/unicode/norm"
 )
 
 const testBearerToken = "0123456789abcdef0123456789abcdef-secret-token"
@@ -108,14 +106,11 @@ func startTestServer(t *testing.T, opts serverOpts) *testServerEnv {
 		t.Fatal(err)
 	}
 
-	cfg := &serverConfig{
-		InboxPub: keys.InboxPub,
-		KAuth:    keys.InboxAuth,
-		Token:    []byte(testBearerToken),
-	}
+	// The server holds no key: env.keys only seal the test files, as a device would.
 	ctx, cancel := context.WithCancel(context.Background())
 	reg := newTempRegistry()
-	srv := newInboxServer(ctx, dirH, reg, cfg, opts)
+	srv := newInboxServer(ctx, dirH, reg, opts)
+	srv.setTokens(mustTokens(t, "both owner "+hashHex(testBearerToken)))
 
 	ln := newPipeListener()
 	httpSrv := newHTTPServer(srv)
@@ -144,11 +139,10 @@ func startTestServer(t *testing.T, opts serverOpts) *testServerEnv {
 	}
 	t.Cleanup(func() {
 		cancel()
+		srv.waitExpiry()
 		_ = httpSrv.Close()
 		_ = ln.Close()
 		reg.cleanupAll()
-		srv.Wipe()
-		cfg.Wipe()
 		keys.Wipe()
 		_ = dirH.Close()
 	})
@@ -183,6 +177,25 @@ func (e *testServerEnv) doReq(method, path string, headers map[string][]string, 
 	return resp, data
 }
 
+// uploadTokens adds n upload tokens with labels of their own (each token may run maxUploadsPerToken uploads
+// at once) and returns them.
+func (e *testServerEnv) uploadTokens(n int) []string {
+	e.t.Helper()
+	lines := []string{"both owner " + hashHex(testBearerToken)}
+	var toks []string
+	for i := 0; i < n; i++ {
+		tok := fmt.Sprintf("upload-token-%02d-0123456789abcdefghijklmnop", i)
+		toks = append(toks, tok)
+		lines = append(lines, fmt.Sprintf("upload phone%d %s", i, hashHex(tok)))
+	}
+	e.srv.setTokens(mustTokens(e.t, lines...))
+	return toks
+}
+
+func bearer(tok string) map[string][]string {
+	return map[string][]string{"Authorization": {"Bearer " + tok}}
+}
+
 func assertNoPartFiles(t *testing.T, dir string) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -196,135 +209,24 @@ func assertNoPartFiles(t *testing.T, dir string) {
 	}
 }
 
-// TestNdesdEndToEndAndEmptyUpload covers PUT /inbox (including empty 0-byte
-// files per review recommendation #3 / D-R2, multi-chunk files, and non-ASCII
-// NFD metadata via Base64 headers), GET /inbox, GET /inbox/{id},core.IngestInbox,
-// and DELETE /inbox/{id}.
-func TestNdesdEndToEndAndEmptyUpload(t *testing.T) {
+// H1: the server never seals anything. PUT /inbox (the old server-side sealing with X-Ndes-* metadata headers)
+// is gone: it is refused before any byte of the body is read, and nothing is stored.
+func TestNoServerSideSealing(t *testing.T) {
 	env := startTestServer(t, defaultServerOpts())
-
-	cases := []struct {
-		name      string
-		headers   map[string][]string
-		plain     []byte
-		wantName  string
-		wantDir   string
-		wantMIME  string
-		wantMTime int64
-	}{
-		{
-			name: "empty file (Content-Length 0, D-R2 #3)",
-			headers: map[string][]string{
-				"X-Ndes-Name":  {"empty.txt"},
-				"X-Ndes-Mtime": {"0"},
-			},
-			plain:     []byte{},
-			wantName:  "empty.txt",
-			wantDir:   "",
-			wantMIME:  "",
-			wantMTime: 0,
-		},
-		{
-			name: "multi-chunk with Base64 NFD Unicode metadata and negative mtime",
-			headers: map[string][]string{
-				"X-Ndes-Name-B64": {base64.StdEncoding.EncodeToString([]byte("Ra\u0308ksmo\u0308rga\u030as.bin"))},
-				"X-Ndes-Dir-B64":  {base64.StdEncoding.EncodeToString([]byte("Ko\u0308k/2026"))},
-				"X-Ndes-Mime":     {"application/octet-stream"},
-				"X-Ndes-Mtime":    {"-1234567890"},
-			},
-			plain:     bytes.Repeat([]byte("ndes-stream-chunk-test-"), 6000), // > 2 chunks
-			wantName:  norm.NFC.String("Ra\u0308ksmo\u0308rga\u030as.bin"),
-			wantDir:   norm.NFC.String("Ko\u0308k/2026"),
-			wantMIME:  "application/octet-stream",
-			wantMTime: -1234567890,
-		},
-		{
-			name: "mtime above 2^53",
-			headers: map[string][]string{
-				"X-Ndes-Name":  {"future.dat"},
-				"X-Ndes-Mtime": {"18014398509481984"}, // 2^54
-			},
-			plain:     []byte("hello world"),
-			wantName:  "future.dat",
-			wantDir:   "",
-			wantMIME:  "",
-			wantMTime: 18014398509481984,
-		},
+	resp, body := env.doReq(http.MethodPut, "/inbox", map[string][]string{
+		"X-Ndes-Name": {"secret.pdf"}, "X-Ndes-Dir": {"Private"}, "X-Ndes-Mtime": {"1"},
+	}, strings.NewReader("plaintext"), 9)
+	if resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != "GET" {
+		t.Fatalf("PUT /inbox: %d Allow=%q %s", resp.StatusCode, resp.Header.Get("Allow"), body)
 	}
-
-	var uploadedIDs []string
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			resp, body := env.doReq(http.MethodPut, "/inbox", tc.headers, bytes.NewReader(tc.plain), int64(len(tc.plain)))
-			if resp.StatusCode != http.StatusCreated {
-				t.Fatalf("PUT status %d: %s", resp.StatusCode, body)
-			}
-			var putResp struct {
-				ID string `json:"id"`
-			}
-			if err := json.Unmarshal(body, &putResp); err != nil {
-				t.Fatal(err)
-			}
-			id, err := core.ParseFileID(putResp.ID)
-			if err != nil {
-				t.Fatalf("invalid file_id %q: %v", putResp.ID, err)
-			}
-			uploadedIDs = append(uploadedIDs, putResp.ID)
-
-			// Download the sealed .inb and verify it with core.IngestInbox + core.DecryptObject.
-			getResp, inbBytes := env.doReq(http.MethodGet, "/inbox/"+putResp.ID, nil, nil, -1)
-			if getResp.StatusCode != http.StatusOK {
-				t.Fatalf("GET /inbox/%s: status %d", putResp.ID, getResp.StatusCode)
-			}
-			// For empty file: header (58 + 540 = 598) + 4096 bytes of padding + 16-byte tag = 4710 bytes.
-			if len(tc.plain) == 0 && len(inbBytes) != 58+540+4096+16 {
-				t.Fatalf("empty file .inb length = %d, want %d", len(inbBytes), 58+540+4096+16)
-			}
-			var objBuf bytes.Buffer
-			meta, err := core.IngestInbox(bytes.NewReader(inbBytes), int64(len(inbBytes)), id, env.keys, &objBuf)
-			if err != nil {
-				t.Fatalf("IngestInbox: %v", err)
-			}
-			if meta.Name != tc.wantName || meta.Dir != tc.wantDir || meta.MIME != tc.wantMIME || meta.MTime != tc.wantMTime || meta.Rev != 1 {
-				t.Fatalf("metadata = %+v, want name=%q dir=%q mime=%q mtime=%d rev=1", meta, tc.wantName, tc.wantDir, tc.wantMIME, tc.wantMTime)
-			}
-			var decBuf bytes.Buffer
-			if _, err := core.DecryptObject(bytes.NewReader(objBuf.Bytes()), int64(objBuf.Len()), id, env.keys, &decBuf); err != nil {
-				t.Fatalf("DecryptObject: %v", err)
-			}
-			if !bytes.Equal(decBuf.Bytes(), tc.plain) {
-				t.Fatalf("decrypted plaintext differs (got %d bytes, want %d)", decBuf.Len(), len(tc.plain))
-			}
-		})
+	if ids, _, _ := env.dirH.listInboxIDs(); len(ids) != 0 {
+		t.Fatalf("PUT /inbox stored something: %v", ids)
 	}
-
 	assertNoPartFiles(t, env.inboxDir)
-
-	// GET /inbox must list all 3 IDs sorted.
-	listResp, listBody := env.doReq(http.MethodGet, "/inbox", nil, nil, -1)
-	if listResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /inbox: %d", listResp.StatusCode)
-	}
-	var listParsed struct {
-		IDs []string `json:"ids"`
-	}
-	if err := json.Unmarshal(listBody, &listParsed); err != nil || len(listParsed.IDs) != len(uploadedIDs) {
-		t.Fatalf("list = %+v, err = %v", listParsed, err)
-	}
-
-	// DELETE each ID and verify it is gone.
-	for _, id := range uploadedIDs {
-		delResp, _ := env.doReq(http.MethodDelete, "/inbox/"+id, nil, nil, -1)
-		if delResp.StatusCode != http.StatusNoContent {
-			t.Fatalf("DELETE /inbox/%s: %d", id, delResp.StatusCode)
-		}
-		delAgain, _ := env.doReq(http.MethodDelete, "/inbox/"+id, nil, nil, -1)
-		if delAgain.StatusCode != http.StatusNotFound {
-			t.Fatalf("second DELETE /inbox/%s: %d, want 404", id, delAgain.StatusCode)
-		}
-		getGone, _ := env.doReq(http.MethodGet, "/inbox/"+id, nil, nil, -1)
-		if getGone.StatusCode != http.StatusNotFound {
-			t.Fatalf("GET deleted /inbox/%s: %d, want 404", id, getGone.StatusCode)
+	// The handler has no place for a key: newInboxServer takes none, and the struct has no key field.
+	for _, f := range []string{"inboxPub", "kAuth"} {
+		if _, ok := reflect.TypeOf(inboxServer{}).FieldByName(f); ok {
+			t.Fatalf("inboxServer has a %s field again", f)
 		}
 	}
 }
@@ -383,118 +285,40 @@ func TestHostileAuthAndRateLimit(t *testing.T) {
 	}
 }
 
-// TestHostileMetadataHeaders tests duplicate headers (D-R2 #1), path traversal
-// in names and dirs, invalid UTF-8, non-canonical base64, oversized metadata,
-// and bad mtime values.
-func TestHostileMetadataHeaders(t *testing.T) {
-	env := startTestServer(t, defaultServerOpts())
-
-	hugeNameB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("a"), core.MaxMetaPadded))
-
-	badHeaders := []struct {
-		desc string
-		h    map[string][]string
-	}{
-		{"missing name", map[string][]string{}},
-		{"empty name", map[string][]string{"X-Ndes-Name": {""}}},
-		{"empty b64 name", map[string][]string{"X-Ndes-Name-B64": {""}}},
-		{"duplicate X-Ndes-Name (D-R2 #1)", map[string][]string{"X-Ndes-Name": {"a.txt", "b.txt"}}},
-		{"duplicate X-Ndes-Name-B64 (D-R2 #1)", map[string][]string{"X-Ndes-Name-B64": {"YS50eHQ=", "Yi50eHQ="}}},
-		{"duplicate X-Ndes-Dir (D-R2 #1)", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Dir": {"d1", "d2"}}},
-		{"duplicate X-Ndes-Mtime (D-R2 #1)", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Mtime": {"1", "2"}}},
-		{"both plain and b64 name", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Name-B64": {"YS50eHQ="}}},
-		{"both plain and b64 dir", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Dir": {"d"}, "X-Ndes-Dir-B64": {"ZA=="}}},
-		{"unknown X-Ndes header", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Extra": {"1"}}},
-		{"dot name", map[string][]string{"X-Ndes-Name": {"."}}},
-		{"dotdot name", map[string][]string{"X-Ndes-Name": {".."}}},
-		{"slash in name", map[string][]string{"X-Ndes-Name": {"a/b.txt"}}},
-		{"nul in b64 name", map[string][]string{"X-Ndes-Name-B64": {base64.StdEncoding.EncodeToString([]byte("a\x00b"))}}},
-		{"invalid UTF-8 in b64 name", map[string][]string{"X-Ndes-Name-B64": {base64.StdEncoding.EncodeToString([]byte{0xff, 0xfe})}}},
-		{"unpadded base64 name", map[string][]string{"X-Ndes-Name-B64": {"YWJjZA"}}},
-		{"leading slash in dir", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Dir": {"/sub"}}},
-		{"trailing slash in dir", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Dir": {"sub/"}}},
-		{"empty component in dir", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Dir": {"a//b"}}},
-		{"dotdot component in dir", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Dir": {"a/../b"}}},
-		{"dot component in dir", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Dir": {"a/./b"}}},
-		{"invalid UTF-8 in dir", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Dir-B64": {base64.StdEncoding.EncodeToString([]byte{0x80})}}},
-		{"invalid UTF-8 in mime", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Mime-B64": {base64.StdEncoding.EncodeToString([]byte{0x80})}}},
-		{"float mtime", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Mtime": {"1.5"}}},
-		{"leading zero mtime", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Mtime": {"01"}}},
-		{"negative zero mtime", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Mtime": {"-0"}}},
-		{"plus mtime", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Mtime": {"+100"}}},
-		{"overflow mtime", map[string][]string{"X-Ndes-Name": {"a.txt"}, "X-Ndes-Mtime": {"99999999999999999999"}}},
-		{"metadata exceeds 64 KiB padded", map[string][]string{"X-Ndes-Name-B64": {hugeNameB64}}},
-	}
-
-	// Metadata whose canonical JSON exceeds 65536 bytes (e.g. name=24000 bytes + dir=24000 bytes + mime=18000 bytes = 66000 bytes)
-	// while keeping total HTTP headers under MaxHeaderBytes (128 KiB) -> 400 Bad Request from core.EncodeMetadata.
-	part24k := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("a"), 24000))
-	part18k := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("b"), 18000))
-	respMetaBig, _ := env.doReq(http.MethodPut, "/inbox", map[string][]string{
-		"X-Ndes-Name-B64": {part24k},
-		"X-Ndes-Dir-B64":  {part24k},
-		"X-Ndes-Mime-B64": {part18k},
-	}, strings.NewReader("hello"), 5)
-	if respMetaBig.StatusCode != http.StatusBadRequest && respMetaBig.StatusCode != http.StatusRequestHeaderFieldsTooLarge {
-		t.Errorf("metadata > 64 KiB: got %d, want 400 or 431", respMetaBig.StatusCode)
-	}
-
-	// Single header exceeding MaxHeaderBytes (64 KiB) -> 431 Request Header Fields Too Large.
-	respHdrBig, _ := env.doReq(http.MethodPut, "/inbox", map[string][]string{
-		"X-Ndes-Name-B64": {hugeNameB64},
-	}, strings.NewReader("hello"), 5)
-	if respHdrBig.StatusCode != http.StatusRequestHeaderFieldsTooLarge && respHdrBig.StatusCode != http.StatusBadRequest {
-		t.Errorf("header > MaxHeaderBytes: got %d, want 431 or 400", respHdrBig.StatusCode)
-	}
-
-	for _, tc := range badHeaders {
-		if tc.desc == "metadata exceeds 64 KiB padded" {
-			continue
-		}
-		resp, _ := env.doReq(http.MethodPut, "/inbox", tc.h, strings.NewReader("hello"), 5)
-		if resp.StatusCode != http.StatusBadRequest {
-			t.Errorf("%s: got status %d, want 400", tc.desc, resp.StatusCode)
-		}
-	}
-	assertNoPartFiles(t, env.inboxDir)
-	ids, active, _ := env.dirH.listInboxIDs()
-	if len(ids) != 0 || active != 0 {
-		t.Fatalf("bad metadata created files: ids=%v active=%d", ids, active)
-	}
-}
-
-// TestHostileStreams covers truncated uploads, oversized uploads (> maxUploadBytes),
+// TestHostileStreams covers truncated uploads, oversized uploads (> maxSealedBytes),
 // slow uploads stalling past ioTimeout, and concurrency limits.
 func TestHostileStreams(t *testing.T) {
 	opts := defaultServerOpts()
-	opts.maxUploadBytes = 100 * 1024 // 100 KiB
+	opts.maxSealedBytes = 100 * 1024 // 100 KiB
 	opts.ioTimeout = 150 * time.Millisecond
 	opts.maxConcurrentPUTs = 1
 	opts.slotWaitTimeout = 100 * time.Millisecond
 	env := startTestServer(t, opts)
 
 	// 1. Oversized upload with known Content-Length.
-	resp, _ := env.doReq(http.MethodPut, "/inbox", map[string][]string{"X-Ndes-Name": {"big.bin"}}, bytes.NewReader(make([]byte, 200*1024)), 200*1024)
+	bigID, big := env.sealedFile(150 * 1024)
+	resp, _ := env.doReq(http.MethodPut, "/inbox/"+bigID.String(), nil, bytes.NewReader(big), int64(len(big)))
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("known oversized PUT: got %d, want 413", resp.StatusCode)
 	}
 
 	// 2. Chunked upload (ContentLength == -1): refused, the size must be declared up front.
-	resp, _ = env.doReq(http.MethodPut, "/inbox", map[string][]string{"X-Ndes-Name": {"big-chunked.bin"}}, io.LimitReader(bytes.NewReader(make([]byte, 200*1024)), 200*1024), -1)
+	resp, _ = env.doReq(http.MethodPut, "/inbox/"+bigID.String(), nil, io.LimitReader(bytes.NewReader(big), 50*1024), -1)
 	if resp.StatusCode != http.StatusLengthRequired {
 		t.Fatalf("chunked PUT: got %d, want 411", resp.StatusCode)
 	}
 	assertNoPartFiles(t, env.inboxDir)
 
-	// 3. Aborted upload mid-stream (declares Content-Length: 50000, sends 1000 bytes then closes connection).
+	// 3. Aborted upload mid-stream (declares the whole length, sends 1000 bytes then closes the connection).
+	abID, ab := env.sealedFile(40 * 1024)
 	conn, err := env.ln.dial()
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawReq := fmt.Sprintf("PUT /inbox HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\nX-Ndes-Name: aborted.bin\r\nContent-Length: 50000\r\n\r\n", testBearerToken)
+	rawReq := fmt.Sprintf("PUT /inbox/%s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\n\r\n", abID, testBearerToken, len(ab))
 	_, _ = conn.Write([]byte(rawReq))
-	_, _ = conn.Write(bytes.Repeat([]byte("x"), 1000))
-	_ = conn.Close() // abort before sending remaining 49000 bytes
+	_, _ = conn.Write(ab[:1000])
+	_ = conn.Close() // abort before sending the rest
 
 	// Wait briefly for server handler to finish cleanup.
 	time.Sleep(50 * time.Millisecond)
@@ -504,16 +328,16 @@ func TestHostileStreams(t *testing.T) {
 	}
 
 	// 4. Slow upload stalling past ioTimeout (150ms) and concurrent upload rejection.
+	slowID, slow := env.sealedFile(1000)
 	pr, pw := io.Pipe()
 	var wg sync.WaitGroup
 	wg.Add(1)
 	var slowStatus int
 	go func() {
 		defer wg.Done()
-		req, _ := http.NewRequest(http.MethodPut, env.baseURL+"/inbox", pr)
-		req.ContentLength = 1000 // declared, but the pipe stalls
+		req, _ := http.NewRequest(http.MethodPut, env.baseURL+"/inbox/"+slowID.String(), pr)
+		req.ContentLength = int64(len(slow)) // declared, but the pipe stalls
 		req.Header.Set("Authorization", "Bearer "+testBearerToken)
-		req.Header.Set("X-Ndes-Name", "slow.bin")
 		res, err := env.client.Do(req)
 		if err == nil {
 			slowStatus = res.StatusCode
@@ -525,7 +349,8 @@ func TestHostileStreams(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 
 	// A second concurrent PUT must fail with 429 Too Many Requests after slotWaitTimeout (100ms).
-	resp2, _ := env.doReq(http.MethodPut, "/inbox", map[string][]string{"X-Ndes-Name": {"second.bin"}}, strings.NewReader("hi"), 2)
+	id2, second := env.sealedFile(2)
+	resp2, _ := env.doReq(http.MethodPut, "/inbox/"+id2.String(), nil, bytes.NewReader(second), int64(len(second)))
 	if resp2.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("concurrent PUT while slot held: got %d, want 429", resp2.StatusCode)
 	}
@@ -613,41 +438,35 @@ func TestHostilePathsAndFilesystem(t *testing.T) {
 	}
 }
 
-// TestConfigPermissionsAndListenGuards verifies config file mode checks (0600),
-// vault-root refusal, non-loopback plain HTTP refusal, and zero-logging.
+// TestConfigPermissionsAndListenGuards verifies tokens file mode checks (0600),
+// vault-root refusal, non-loopback plain HTTP refusal, and signal cleanup.
 func TestConfigPermissionsAndListenGuards(t *testing.T) {
 	tmp := t.TempDir()
 	inboxDir := filepath.Join(tmp, "inbox")
 	_ = os.Mkdir(inboxDir, 0o700)
+	tokens := "both mac " + hashHex(testBearerToken) + "\n"
 
-	var pub, kauth [core.KeySize]byte
-	pub[0], kauth[0] = 1, 2
-	cfgContent := fmt.Sprintf("inbox_pub: %s\nk_auth: %s\ntoken: %s\n",
-		base64.StdEncoding.EncodeToString(pub[:]),
-		base64.StdEncoding.EncodeToString(kauth[:]),
-		testBearerToken)
-
-	// 1. Config with 0644 permissions must be refused.
-	openCfg := filepath.Join(tmp, "open.conf")
-	_ = os.WriteFile(openCfg, []byte(cfgContent), 0o644)
+	// 1. A tokens file with 0644 permissions must be refused.
+	openTok := filepath.Join(tmp, "open.tokens")
+	_ = os.WriteFile(openTok, []byte(tokens), 0o644)
 	var out, errb bytes.Buffer
-	if code := run([]string{"--enable-server-sealing", "--config", openCfg, "--inbox", inboxDir}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "permissions") {
-		t.Fatalf("0644 config accepted: code=%d stderr=%s", code, errb.String())
+	if code := run([]string{"--tokens-file", openTok, "--inbox", inboxDir}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "permissions") {
+		t.Fatalf("0644 tokens file accepted: code=%d stderr=%s", code, errb.String())
 	}
 
-	// 2. Symlinked config file must be refused.
-	goodCfg := filepath.Join(tmp, "good.conf")
-	_ = os.WriteFile(goodCfg, []byte(cfgContent), 0o600)
-	symCfg := filepath.Join(tmp, "sym.conf")
-	_ = os.Symlink(goodCfg, symCfg)
+	// 2. A symlinked tokens file must be refused.
+	goodTok := filepath.Join(tmp, "good.tokens")
+	_ = os.WriteFile(goodTok, []byte(tokens), 0o600)
+	symTok := filepath.Join(tmp, "sym.tokens")
+	_ = os.Symlink(goodTok, symTok)
 	errb.Reset()
-	if code := run([]string{"--enable-server-sealing", "--config", symCfg, "--inbox", inboxDir}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "symlink") {
-		t.Fatalf("symlink config accepted: code=%d stderr=%s", code, errb.String())
+	if code := run([]string{"--tokens-file", symTok, "--inbox", inboxDir}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "symlink") {
+		t.Fatalf("symlink tokens file accepted: code=%d stderr=%s", code, errb.String())
 	}
 
 	// 3. Non-loopback address without TLS or --allow-insecure-http must be refused.
 	errb.Reset()
-	if code := run([]string{"--enable-server-sealing", "--config", goodCfg, "--inbox", inboxDir, "--listen", "0.0.0.0:0"}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "non-loopback") {
+	if code := run([]string{"--tokens-file", goodTok, "--inbox", inboxDir, "--listen", "0.0.0.0:0"}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "non-loopback") {
 		t.Fatalf("non-loopback plain HTTP accepted without flag: code=%d stderr=%s", code, errb.String())
 	}
 
@@ -656,7 +475,7 @@ func TestConfigPermissionsAndListenGuards(t *testing.T) {
 	_ = os.Mkdir(vaultRoot, 0o700)
 	_ = os.WriteFile(filepath.Join(vaultRoot, "vault.json"), []byte("{}"), 0o600)
 	errb.Reset()
-	if code := run([]string{"--enable-server-sealing", "--config", goodCfg, "--inbox", vaultRoot}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "vault.json") {
+	if code := run([]string{"--tokens-file", goodTok, "--inbox", vaultRoot}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "vault.json") {
 		t.Fatalf("vault root accepted as Mode B inbox: code=%d stderr=%s", code, errb.String())
 	}
 
@@ -688,32 +507,6 @@ func TestConfigPermissionsAndListenGuards(t *testing.T) {
 	assertNoPartFiles(t, inboxDir)
 }
 
-// TestZeroLogging ensures neither filenames, metadata, nor tokens appear in any
-// server output stream.
-func TestZeroLogging(t *testing.T) {
-	var stderrBuf bufio.Writer
-	var raw bytes.Buffer
-	stderrBuf = *bufio.NewWriter(&raw)
-	env := startTestServer(t, defaultServerOpts())
-
-	secretName := "ultra-secret-filename-9999.pdf"
-	secretDir := "secret-folder-8888"
-	resp, _ := env.doReq(http.MethodPut, "/inbox", map[string][]string{
-		"X-Ndes-Name": {secretName},
-		"X-Ndes-Dir":  {secretDir},
-	}, strings.NewReader("classified-body-7777"), 20)
-	if resp.StatusCode != http.StatusCreated {
-		t.Fatalf("status %d", resp.StatusCode)
-	}
-	_ = stderrBuf.Flush()
-	logged := raw.String()
-	for _, forbidden := range []string{secretName, secretDir, "classified-body-7777", testBearerToken} {
-		if strings.Contains(logged, forbidden) {
-			t.Fatalf("server logged sensitive string %q", forbidden)
-		}
-	}
-}
-
 // TestConcurrentUploadQuotaEnforcement verifies REV2-03: when maxInboxFiles
 // is 2 and 1 .inb file already exists, 4 concurrent uploads launched at the same
 // time must result in at most 1 allowed upload (201 Created) and 3 rejected
@@ -725,9 +518,8 @@ func TestConcurrentUploadQuotaEnforcement(t *testing.T) {
 	env := startTestServer(t, opts)
 
 	// 1. Seed 1 existing .inb file so only 1 quota slot remains (maxInboxFiles - 1).
-	resp, _ := env.doReq(http.MethodPut, "/inbox", map[string][]string{
-		"X-Ndes-Name": {"existing.txt"},
-	}, strings.NewReader("existing"), 8)
+	seedID, seed := env.sealedFile(8)
+	resp, _ := env.doReq(http.MethodPut, "/inbox/"+seedID.String(), nil, bytes.NewReader(seed), int64(len(seed)))
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("seed PUT failed: %d", resp.StatusCode)
 	}
@@ -739,9 +531,13 @@ func TestConcurrentUploadQuotaEnforcement(t *testing.T) {
 		pw *io.PipeWriter
 	}
 	pipes := make([]pipePair, concurrentUploads)
+	ids := make([]core.FileID, concurrentUploads)
+	bodies := make([][]byte, concurrentUploads)
+	toks := env.uploadTokens(concurrentUploads)
 	for i := range pipes {
 		pr, pw := io.Pipe()
 		pipes[i] = pipePair{pr: pr, pw: pw}
+		ids[i], bodies[i] = env.sealedFile(7)
 	}
 
 	var (
@@ -755,14 +551,13 @@ func TestConcurrentUploadQuotaEnforcement(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			<-startGate
-			req, err := http.NewRequest(http.MethodPut, env.baseURL+"/inbox", pipes[idx].pr)
+			req, err := http.NewRequest(http.MethodPut, env.baseURL+"/inbox/"+ids[idx].String(), pipes[idx].pr)
 			if err != nil {
 				t.Errorf("NewRequest: %v", err)
 				return
 			}
-			req.ContentLength = int64(len("payload"))
-			req.Header.Set("Authorization", "Bearer "+testBearerToken)
-			req.Header.Set("X-Ndes-Name", fmt.Sprintf("concurrent-%d.bin", idx))
+			req.ContentLength = int64(len(bodies[idx]))
+			req.Header.Set("Authorization", "Bearer "+toks[idx])
 			res, err := env.client.Do(req)
 			if err != nil {
 				t.Errorf("Do(%d): %v", idx, err)
@@ -783,8 +578,8 @@ func TestConcurrentUploadQuotaEnforcement(t *testing.T) {
 	time.Sleep(60 * time.Millisecond)
 
 	// Finish writing to any open pipe and close all pipes.
-	for _, p := range pipes {
-		_, _ = p.pw.Write([]byte("payload"))
+	for i, p := range pipes {
+		_, _ = p.pw.Write(bodies[i])
 		_ = p.pw.Close()
 	}
 	wg.Wait()
@@ -806,12 +601,12 @@ func TestConcurrentUploadQuotaEnforcement(t *testing.T) {
 	}
 
 	assertNoPartFiles(t, env.inboxDir)
-	ids, activeFiles, err := env.dirH.listInboxIDs()
+	onDisk, activeFiles, err := env.dirH.listInboxIDs()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ids) != 2 || activeFiles != 2 {
-		t.Fatalf("expected exactly 2 inbox files on disk, got ids=%d activeFiles=%d", len(ids), activeFiles)
+	if len(onDisk) != 2 || activeFiles != 2 {
+		t.Fatalf("expected exactly 2 inbox files on disk, got ids=%d activeFiles=%d", len(onDisk), activeFiles)
 	}
 }
 
@@ -820,17 +615,19 @@ func TestInboxByteQuotaAndSpace(t *testing.T) {
 	opts := defaultServerOpts()
 	opts.maxInboxBytes = 350 << 10
 	opts.minFreeBytes = 0
+	opts.maxSealedBytes = 1 << 20
 	env := startTestServer(t, opts)
-	put := func(name string, n int) (*http.Response, string) {
-		resp, body := env.doReq(http.MethodPut, "/inbox", map[string][]string{"X-Ndes-Name": {name}}, bytes.NewReader(make([]byte, n)), int64(n))
-		return resp, string(body)
+	put := func(n int) (*http.Response, string) {
+		id, body := env.sealedFile(n)
+		resp, out := env.doReq(http.MethodPut, "/inbox/"+id.String(), nil, bytes.NewReader(body), int64(len(body)))
+		return resp, string(out)
 	}
-	// A 100 KiB file fits (its stored size is estimated as length plus about 70 KiB).
-	if resp, body := put("a.bin", 100<<10); resp.StatusCode != http.StatusCreated {
+	// A 100 KiB file fits.
+	if resp, body := put(100 << 10); resp.StatusCode != http.StatusCreated {
 		t.Fatalf("first upload: %d %s", resp.StatusCode, body)
 	}
 	// A declared length that cannot fit is refused at once, with the byte-limit body.
-	resp, body := put("huge.bin", 400<<10)
+	resp, body := put(400 << 10)
 	if resp.StatusCode != http.StatusInsufficientStorage || !strings.Contains(body, "inbox byte limit reached") {
 		t.Fatalf("oversized declared length: %d %q", resp.StatusCode, body)
 	}
@@ -839,10 +636,16 @@ func TestInboxByteQuotaAndSpace(t *testing.T) {
 
 func TestByteQuotaIsAtomicUnderConcurrency(t *testing.T) {
 	opts := defaultServerOpts()
-	opts.maxInboxBytes = 3 * sealedEstimate(64<<10) // room for exactly three 64 KiB uploads
 	opts.minFreeBytes = 0
 	opts.maxConcurrentPUTs = 16
 	env := startTestServer(t, opts)
+	ids := make([]core.FileID, 12)
+	bodies := make([][]byte, 12)
+	for i := range ids {
+		ids[i], bodies[i] = env.sealedFile(64 << 10)
+	}
+	env.srv.bytes.max = 3 * int64(len(bodies[0])) // room for exactly three of them
+	toks := env.uploadTokens(12)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	counts := map[int]int{}
@@ -852,7 +655,7 @@ func TestByteQuotaIsAtomicUnderConcurrency(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-gate
-			resp, _ := env.doReq(http.MethodPut, "/inbox", map[string][]string{"X-Ndes-Name": {fmt.Sprintf("f%d", i)}}, bytes.NewReader(make([]byte, 64<<10)), 64<<10)
+			resp, _ := env.doReq(http.MethodPut, "/inbox/"+ids[i].String(), bearer(toks[i]), bytes.NewReader(bodies[i]), int64(len(bodies[i])))
 			mu.Lock()
 			counts[resp.StatusCode]++
 			mu.Unlock()
@@ -864,29 +667,24 @@ func TestByteQuotaIsAtomicUnderConcurrency(t *testing.T) {
 		t.Fatalf("quota overshoot or odd statuses: %v", counts)
 	}
 	total, _ := env.dirH.storedInboxBytes()
-	if total > opts.maxInboxBytes {
-		t.Fatalf("stored %d bytes > quota %d", total, opts.maxInboxBytes)
+	if total > env.srv.bytes.max {
+		t.Fatalf("stored %d bytes > quota %d", total, env.srv.bytes.max)
 	}
 	assertNoPartFiles(t, env.inboxDir)
 }
 
-// The stored content is padded, so the size goes into the metadata before the
-// content is read: an upload without Content-Length is refused.
+// Every upload declares its length (the byte budget and the overall deadline need it): an upload without
+// Content-Length is refused.
 func TestChunkedUploadRefused(t *testing.T) {
 	env := startTestServer(t, defaultServerOpts())
-	resp, body := env.doReq(http.MethodPut, "/inbox", map[string][]string{"X-Ndes-Name": {"c.bin"}}, io.LimitReader(zeroReader{}, 5<<20), -1)
+	id := core.FileID{1}
+	resp, body := env.doReq(http.MethodPut, "/inbox/"+id.String(), nil, io.LimitReader(zeroReader{}, 1<<20), -1)
 	if resp.StatusCode != http.StatusLengthRequired {
-		t.Fatalf("chunked: %d %q", resp.StatusCode, body)
+		t.Fatalf("chunked client-sealed: %d %q", resp.StatusCode, body)
 	}
 	assertNoPartFiles(t, env.inboxDir)
 	if ids, _, _ := env.dirH.listInboxIDs(); len(ids) != 0 {
 		t.Fatalf("partial upload kept: %v", ids)
-	}
-	// A client-sealed upload needs a length too.
-	id := core.FileID{1}
-	resp, body = env.doReq(http.MethodPut, "/inbox/"+id.String(), nil, io.LimitReader(zeroReader{}, 1<<20), -1)
-	if resp.StatusCode != http.StatusLengthRequired {
-		t.Fatalf("chunked client-sealed: %d %q", resp.StatusCode, body)
 	}
 }
 
@@ -898,7 +696,8 @@ func TestFreeSpaceMarginRefusesWithOutOfSpaceBody(t *testing.T) {
 	opts := defaultServerOpts()
 	opts.minFreeBytes = 1 << 60 // more than any disk has
 	env := startTestServer(t, opts)
-	resp, body := env.doReq(http.MethodPut, "/inbox", map[string][]string{"X-Ndes-Name": {"x"}}, strings.NewReader("hello"), 5)
+	id, file := env.sealedFile(5)
+	resp, body := env.doReq(http.MethodPut, "/inbox/"+id.String(), nil, bytes.NewReader(file), int64(len(file)))
 	if resp.StatusCode != http.StatusInsufficientStorage || !strings.Contains(string(body), "server out of space") {
 		t.Fatalf("got %d %q", resp.StatusCode, body)
 	}
@@ -937,13 +736,13 @@ func TestSlowDripUploadLosesItsSlot(t *testing.T) {
 	opts.minFreeBytes = 0
 	env := startTestServer(t, opts)
 
+	dripID, drip := env.sealedFile(1000)
 	pr, pw := io.Pipe()
 	done := make(chan int, 1)
 	go func() {
-		req, _ := http.NewRequest(http.MethodPut, env.baseURL+"/inbox", pr)
-		req.ContentLength = 100000
+		req, _ := http.NewRequest(http.MethodPut, env.baseURL+"/inbox/"+dripID.String(), pr)
+		req.ContentLength = int64(len(drip))
 		req.Header.Set("Authorization", "Bearer "+testBearerToken)
-		req.Header.Set("X-Ndes-Name", "drip.bin")
 		res, err := env.client.Do(req)
 		if err != nil {
 			done <- 0
@@ -954,7 +753,7 @@ func TestSlowDripUploadLosesItsSlot(t *testing.T) {
 	}()
 	go func() { // one byte every 100 ms: never idle for long, never finishing
 		for i := 0; i < 100; i++ {
-			if _, err := pw.Write([]byte{'x'}); err != nil {
+			if _, err := pw.Write(drip[i : i+1]); err != nil {
 				return
 			}
 			time.Sleep(100 * time.Millisecond)
@@ -974,7 +773,8 @@ func TestSlowDripUploadLosesItsSlot(t *testing.T) {
 		t.Fatalf("took %v", time.Since(start))
 	}
 	// The slot is free again.
-	if resp, body := env.doReq(http.MethodPut, "/inbox", map[string][]string{"X-Ndes-Name": {"after.bin"}}, strings.NewReader("ok"), 2); resp.StatusCode != http.StatusCreated {
+	afterID, after := env.sealedFile(2)
+	if resp, body := env.doReq(http.MethodPut, "/inbox/"+afterID.String(), nil, bytes.NewReader(after), int64(len(after))); resp.StatusCode != http.StatusCreated {
 		t.Fatalf("slot not released: %d %s", resp.StatusCode, body)
 	}
 	assertNoPartFiles(t, env.inboxDir)
