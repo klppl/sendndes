@@ -77,18 +77,18 @@ import Testing
     }
 
     @Test func createAndRewrap() throws {
-        let created = try Vault.create(passphrase: "a long enough passphrase")
-        let v = try Vault.unlock(vaultJSON: created.vaultJSON, passphrase: "a long enough passphrase")
+        let created = try Vault.create(passphrase: "vagabond-unshackle-emporium-acrobat")
+        let v = try Vault.unlock(vaultJSON: created.vaultJSON, passphrase: "vagabond-unshackle-emporium-acrobat")
         #expect(v.exportVK() == created.vault.exportVK())
         #expect(try Vault(recoveryKey: created.recoveryKey).exportVK() == v.exportVK())
 
-        let json2 = try v.makeVaultJSON(passphrase: "another long passphrase")
+        let json2 = try v.makeVaultJSON(passphrase: "snowplow-canary-ivory-pancreas")
         let c1 = try VaultConfig.parse(created.vaultJSON), c2 = try VaultConfig.parse(json2)
         #expect(c1.salt != c2.salt)
         #expect(c1.wrappedVK.prefix(12) != c2.wrappedVK.prefix(12))
         #expect(c1.inboxPublicKey == c2.inboxPublicKey)
-        #expect(try Vault.unlock(vaultJSON: json2, passphrase: "another long passphrase").exportVK() == v.exportVK())
-        #expect(errorClass { _ = try Vault.unlock(vaultJSON: json2, passphrase: "a long enough passphrase") } == "wrong_passphrase")
+        #expect(try Vault.unlock(vaultJSON: json2, passphrase: "snowplow-canary-ivory-pancreas").exportVK() == v.exportVK())
+        #expect(errorClass { _ = try Vault.unlock(vaultJSON: json2, passphrase: "vagabond-unshackle-emporium-acrobat") } == "wrong_passphrase")
     }
 
     @Test func weakPassphraseRefusedUnlessOverridden() throws {
@@ -128,7 +128,7 @@ import Testing
             .vk: [hex(vaultVector["vk"])],
             .kdfSalt: [hex(vaultVector["salt"])],
             .vkWrapNonce: [hex(vaultVector["wrap_nonce"])],
-        ]) { try Vault.create(passphrase: passphrase) }
+        ]) { try Vault.create(passphrase: passphrase, allowWeakPassphrase: true) }
         #expect(source.isExhausted)
         #expect(created.vaultJSON == vaultJSONBytes)
         #expect(created.recoveryKey == vaultVector["recovery_key"] as! String)

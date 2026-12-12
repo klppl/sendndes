@@ -13,7 +13,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "AppCore", dependencies: ["NdesCore"]),
-        .executableTarget(name: "sendndes", dependencies: ["AppCore"]),
+        .executableTarget(name: "sendndes", dependencies: ["AppCore", "NdesCore"]),
         .testTarget(name: "AppCoreTests", dependencies: ["AppCore"]),
     ]
 )

@@ -86,6 +86,11 @@ scripts/test-app.sh             # Mac app core tests
 
 `core/` Go reference implementation · `cmd/` CLI and server · `app/` Mac app · `ios/` iPhone app · `swift/NdesCore` Swift implementation · `testvectors/` shared vectors. Server reference (flags, systemd, limits): [cmd/ndesd/DEPLOY.md](cmd/ndesd/DEPLOY.md). Mac app notes: [app/README.md](app/README.md).
 
+## Passphrase wordlists
+
+- [EFF's large wordlist](https://www.eff.org/deeplinks/2016/07/new-wordlists-random-passphrases) by Joseph Bonneau for the Electronic Frontier Foundation, licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). The bundled list removes the dice-roll columns and keeps the original word order.
+- [XATO 10,000 most frequent passwords from SecLists](https://github.com/danielmiessler/SecLists/blob/2e3e92569043d24297ca6c35070078e5cf41651e/Passwords/Common-Credentials/xato-net-10-million-passwords-10000.txt), derived from Mark Burnett's 2015 public-domain dataset.
+
 ## License
 
 [The Lagom License](LICENSE) ([klppl.github.io/lagom-license](https://klppl.github.io/lagom-license/)). Copyright (c) 2026 klppl.

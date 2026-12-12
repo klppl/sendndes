@@ -18,7 +18,7 @@ import (
 type jsonLines struct{ w io.Writer }
 
 // rec writes one record. kv is alternating key, value pairs after "type".
-func (j jsonLines) rec(typ string, kv ...any) {
+func (j jsonLines) rec(typ string, kv ...any) error {
 	var b bytes.Buffer
 	b.WriteString(`{"type":`)
 	writeJSON(&b, typ)
@@ -29,7 +29,8 @@ func (j jsonLines) rec(typ string, kv ...any) {
 		writeJSON(&b, kv[i+1])
 	}
 	b.WriteString("}\n")
-	_, _ = j.w.Write(b.Bytes()) // one Write per line
+	_, err := j.w.Write(b.Bytes()) // one Write per line
+	return err
 }
 
 func writeJSON(b *bytes.Buffer, v any) {

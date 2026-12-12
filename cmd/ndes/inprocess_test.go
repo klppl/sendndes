@@ -36,7 +36,7 @@ func (f *fakeTerminal) ReadPassword(prompt string) (string, error) {
 func interactiveInit(t *testing.T, dir string, retype func(string) string) (int, string) {
 	t.Helper()
 	var out, errb bytes.Buffer
-	term := &fakeTerminal{answers: []string{"interactive passphrase", "interactive passphrase"}}
+	term := &fakeTerminal{answers: []string{"trimming-robin-tamale-goofiness", "trimming-robin-tamale-goofiness"}}
 	// The retype answer depends on the key printed, so feed it lazily.
 	a := &app{stdin: strings.NewReader(""), stdout: &out, stderr: &errb}
 	a.term = &lazyRetype{fakeTerminal: term, out: &out, retype: retype}

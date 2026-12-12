@@ -61,7 +61,8 @@ has been authenticated. It never writes inside the vault directory.
 common flags:
   --vault <dir>             vault directory (default $NDES_VAULT, then .)
   --passphrase-stdin        read passphrases from stdin, one per line
-  --allow-weak-passphrase   accept a new passphrase under 12 characters (tests)
+  --generate-passphrase    generate and show a new passphrase once (init, passwd, recover)
+  --allow-weak-passphrase   bypass the strength check for a new passphrase (tests)
 `
 
 func main() {
@@ -70,14 +71,15 @@ func main() {
 
 // app holds what one invocation needs.
 type app struct {
-	stdin     io.Reader
-	stdout    io.Writer
-	stderr    io.Writer
-	term      terminal
-	vault     string
-	passStdin bool
-	allowWeak bool
-	lines     *lineReader
+	stdin              io.Reader
+	stdout             io.Writer
+	stderr             io.Writer
+	term               terminal
+	vault              string
+	passStdin          bool
+	allowWeak          bool
+	generatePassphrase bool
+	lines              *lineReader
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -136,7 +138,7 @@ func oneLine(s string) string {
 
 // flags returns a flag set with the common flags. withVault is false for
 // commands that take the vault directory as an argument; newPass adds
-// --allow-weak-passphrase.
+// the passphrase generation and policy override flags.
 func (a *app) flags(name string, withVault, newPass bool) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -145,7 +147,9 @@ func (a *app) flags(name string, withVault, newPass bool) *flag.FlagSet {
 	}
 	fs.BoolVar(&a.passStdin, "passphrase-stdin", false, "read passphrases from stdin")
 	if newPass {
-		fs.BoolVar(&a.allowWeak, "allow-weak-passphrase", false, "accept a short new passphrase")
+		fs.BoolVar(&a.allowWeak, "allow-weak-passphrase", false, "bypass the new passphrase strength check")
+		fs.BoolVar(&a.allowWeak, "allow-weak", false, "alias for --allow-weak-passphrase")
+		fs.BoolVar(&a.generatePassphrase, "generate-passphrase", false, "generate a new passphrase")
 	}
 	return fs
 }

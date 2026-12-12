@@ -40,7 +40,8 @@ Non-goals
 - **VK**: 32 random bytes, the vault master key. Generated once at `init`.
 - **KEK** = Argon2id(passphrase, salt, t=3, m=65536 KiB, p=1) -> 32 bytes. Its only job is to wrap VK (section 4.2).
 - **Passphrase encoding.** Reject a passphrase that is not valid UTF-8 as malformed, normalize it to NFC, and pass its UTF-8 bytes to Argon2. No trimming, no case folding. The core library takes the passphrase as a string and does this itself, so callers cannot skip it. Unicode normalization can differ between Unicode versions, so a passphrase with unusual characters could normalize differently on another platform or OS version. A mostly ASCII or word-based passphrase is safest. Both implementations normalize with the Unicode data of their platform (Go: the pinned `golang.org/x/text` version; Swift: the operating system's), so a passphrase that contains characters added or changed in a newer Unicode version can fail to unlock on a device with older data, with no way to tell it from a wrong passphrase. The recovery key (below) does not depend on normalization and is the only fallback in that case; for a vault you cannot afford to lose, use an ASCII or word-based passphrase and keep the recovery key.
-- **Passphrase length.** Tools refuse to set a passphrase (`init`, `passwd`, `recover`) shorter than 12 Unicode code points, counted after NFC, unless the user passes an explicit override (`--allow-weak-passphrase`, meant for tests). Unlocking accepts any passphrase.
+- **New passphrases.** `init`, `passwd` and `recover` require at least 12 Unicode code points after NFC and a strength estimate of at least 60 bits. Go and Swift use the same common-password and EFF dictionaries and discount predictable patterns, including product names, repetitions, sequences, dates and common letter substitutions. Four or more distinct EFF words separated by spaces, hyphens or underscores also qualify. Four independently sampled words give about 52 bits. The CLI's `--allow-weak-passphrase` override is intended for tests. The policy applies only when setting a passphrase, so existing vaults still unlock with their original passphrases.
+- **Generated passphrases.** The Mac app defaults to generating a passphrase and the CLI offers `--generate-passphrase`. The generator samples six independent words uniformly from the 7,776-word EFF large list via the system CSPRNG and rejection sampling. ASCII hyphens separate the words. This gives about 77.5 bits of entropy. The CLI displays the generated phrase once, before writing the new vault configuration.
 - **HKDF salt.** Every HKDF derivation from VK or FK uses an empty salt. Per RFC 5869 an empty salt is the same as 32 zero bytes; both implementations must match the test vectors on this. The only HKDF call with a non-empty salt is the inbox FK derivation (section 6.2). Every derivation outputs L=32 bytes.
 - **Subkeys from VK**: `HKDF-SHA256(ikm=VK, salt=empty, info=LABEL, L=32)`
   - `"ndes/v1/wrap"` -> K_wrap (wraps per-file keys)
@@ -130,6 +131,8 @@ Recovery-key unlock (no `wrapped_vk` involved):
 Failing is the default. Rebuilding vault.json from the recovery key is a separate, explicit operation (section 4.5).
 
 ### 4.4 Changing the passphrase
+
+The new passphrase follows the policy in section 3. The current passphrase is used to unlock the vault.
 
 Every passphrase change generates a fresh random 16-byte salt and a fresh random wrap nonce. The KDF parameters stay as section 4.2 requires. `config_aad` is recomputed (it includes the new salt). VK and all objects are unchanged.
 

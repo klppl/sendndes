@@ -68,7 +68,7 @@ final class IntegrationTests: XCTestCase {
         m.addToVault(urls: [env.writeSource("p.txt", Data("passphrase test".utf8))])
         await m.waitForAdds()
         m.enableTouchID()
-        let newPass = "a brand new passphrase"
+        let newPass = "vagabond-unshackle-emporium-acrobat"
         var ok = await m.changePassphrase(current: "wrong", new: newPass, repeated: newPass)
         XCTAssertFalse(ok); XCTAssertEqual(m.passphraseMessage, "The current passphrase is wrong.")
         ok = await m.changePassphrase(current: passphrase, new: newPass, repeated: "different")
@@ -110,7 +110,7 @@ final class IntegrationTests: XCTestCase {
     func testCreateVaultFromTheApp() async throws {
         let m = env.model
         let folder = env.tmp + "/created"
-        let pw = "a-brand-new-passphrase"
+        let pw = "snowplow-canary-ivory-pancreas"
         await m.createVault(at: folder, passphrase: pw, repeated: "different")
         XCTAssertEqual(m.createMessage, "The two passphrases are different.")
         await m.createVault(at: folder, passphrase: "short", repeated: "short")
@@ -130,7 +130,7 @@ final class IntegrationTests: XCTestCase {
         let copy = env.tmp + "/copy"
         try FileManager.default.copyItem(atPath: folder, toPath: copy)
         try FileManager.default.removeItem(atPath: copy + "/vault.json")
-        let r = runTool(env.helper, ["recover", copy, "--unverified-key", "--passphrase-stdin"], stdin: key + "\nnew-passphrase-123\n")
+        let r = runTool(env.helper, ["recover", copy, "--unverified-key", "--passphrase-stdin"], stdin: key + "\ntrimming-robin-tamale-goofiness\n")
         XCTAssertEqual(r.status, 0, String(decoding: r.err, as: UTF8.self))
         m.acknowledgeRecoveryKey()
         XCTAssertNil(m.recoveryKey)

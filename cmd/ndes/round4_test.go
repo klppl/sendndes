@@ -85,7 +85,7 @@ func countObjects(t *testing.T, vault string) int {
 	return n
 }
 
-const pass = "correct horse battery" // pw without the newline
+const pass = "vagabond-unshackle-emporium-acrobat" // pw without the newline
 
 // Review round 4, NEW 2: the vault path is swapped for a symlink while each
 // command waits at its first passphrase prompt. Every write must land in the
@@ -95,7 +95,7 @@ func TestRound4VaultSwappedAtPrompt(t *testing.T) {
 		v := newVault(t)
 		var orig, decoy string
 		before := mustRead(t, filepath.Join(v.dir, "vault.json"))
-		term := &promptTerminal{answers: []string{pass, "swapped passphrase", "swapped passphrase"},
+		term := &promptTerminal{answers: []string{pass, "snowplow-canary-ivory-pancreas", "snowplow-canary-ivory-pancreas"},
 			onFirst: func() { orig, decoy = swapVault(t, v.dir) }}
 		if code, _, stderr := runPrompted(t, term, "passwd", "--vault", v.dir); code != 0 {
 			t.Fatalf("passwd: %s", stderr)
@@ -106,7 +106,7 @@ func TestRound4VaultSwappedAtPrompt(t *testing.T) {
 			t.Fatal("the original vault.json was not changed")
 		}
 		c, _ := core.ParseConfig(after)
-		if _, err := core.Unlock(c, "swapped passphrase"); err != nil {
+		if _, err := core.Unlock(c, "snowplow-canary-ivory-pancreas"); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -147,7 +147,7 @@ func TestRound4VaultSwappedAtPrompt(t *testing.T) {
 		v.add("a.txt", []byte("data")) // so the key is verified by an object
 		os.Remove(filepath.Join(v.dir, "vault.json"))
 		var orig, decoy string
-		term := &promptTerminal{answers: []string{v.recoveryKey, "recovered passphrase", "recovered passphrase"},
+		term := &promptTerminal{answers: []string{v.recoveryKey, "trimming-robin-tamale-goofiness", "trimming-robin-tamale-goofiness"},
 			onFirst: func() { orig, decoy = swapVault(t, v.dir) }}
 		if code, _, stderr := runPrompted(t, term, "recover", v.dir); code != 0 {
 			t.Fatalf("recover: %s", stderr)
@@ -157,7 +157,7 @@ func TestRound4VaultSwappedAtPrompt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := core.Unlock(c, "recovered passphrase"); err != nil {
+		if _, err := core.Unlock(c, "trimming-robin-tamale-goofiness"); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -245,7 +245,7 @@ func TestRound4UnverifiedRecoveryAdvice(t *testing.T) {
 	copy(data[34:82], randBytes(48)) // decoy: nothing unwraps
 	os.WriteFile(p, data, 0o600)
 	os.Remove(filepath.Join(v.dir, "vault.json"))
-	r := ok(t, ndes(t, v.recoveryKey+"\nrecovered passphrase\n", "recover", "--passphrase-stdin", "--unverified-key", v.dir))
+	r := ok(t, ndes(t, v.recoveryKey+"\ntrimming-robin-tamale-goofiness\n", "recover", "--passphrase-stdin", "--unverified-key", v.dir))
 	want := "Run `ndes ls`. If every file fails with an authentication error, the key was probably wrong: run recover again with the right key and --force. If only some files fail, those objects may be damaged: run `ndes verify`."
 	if !strings.Contains(r.stdout, want) {
 		t.Fatalf("stdout: %s", r.stdout)
@@ -255,7 +255,7 @@ func TestRound4UnverifiedRecoveryAdvice(t *testing.T) {
 // L1: `recover` must not keep a per-file buffer for every inbox file. A host can plant tens of
 // thousands of files; before the fix each one pinned a 131 KB slice.
 func TestRecoverMemoryStaysBoundedWithManyInboxFiles(t *testing.T) {
-	pass := "correct-horse-battery"
+	pass := "vagabond-unshackle-emporium-acrobat"
 	tmp := t.TempDir()
 	dir := filepath.Join(tmp, "vault")
 	code, out, errOut := runInProcess([]string{"init", dir, "--passphrase-stdin", "--allow-weak-passphrase"}, pass+"\n")
@@ -297,7 +297,7 @@ func TestRecoverMemoryStaysBoundedWithManyInboxFiles(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	// All planted files are garbage, so the key is unverifiable: refused without --unverified-key,
 	// after every file has been looked at.
-	code, _, errOut = runInProcess([]string{"recover", "--passphrase-stdin", dir}, rk+"\nrecovered passphrase\n")
+	code, _, errOut = runInProcess([]string{"recover", "--passphrase-stdin", dir}, rk+"\ntrimming-robin-tamale-goofiness\n")
 	close(stop)
 	<-done
 	if code == 0 || !strings.Contains(errOut, "cannot be verified") {

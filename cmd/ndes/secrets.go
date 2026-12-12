@@ -8,16 +8,11 @@ import (
 	"io"
 	"os"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/klppl/sendndes/core"
+	"github.com/klppl/sendndes/swift/NdesCore/Sources/NdesCore/PassphraseData"
 	"golang.org/x/term"
-	"golang.org/x/text/unicode/norm"
 )
-
-// minPassphraseLen is the minimum for a new passphrase, in code points after
-// NFC (SPEC 3).
-const minPassphraseLen = 12
 
 // terminal reads secrets interactively. Tests replace it.
 type terminal interface {
@@ -88,9 +83,11 @@ func (a *app) readSecret(prompt string) (string, error) {
 	return a.term.ReadPassword(prompt)
 }
 
-// newPassphrase asks for a new passphrase, twice on a terminal, and enforces
-// the minimum length unless --allow-weak-passphrase was given.
+// newPassphrase generates a phrase or reads and checks a user-chosen one.
 func (a *app) newPassphrase() (string, error) {
+	if a.generatePassphrase {
+		return passphrase.Generate()
+	}
 	p, err := a.readSecret("New passphrase: ")
 	if err != nil {
 		return "", err
@@ -98,8 +95,10 @@ func (a *app) newPassphrase() (string, error) {
 	if p == "" {
 		return "", errors.New("the passphrase must not be empty")
 	}
-	if n := utf8.RuneCountInString(norm.NFC.String(p)); n < minPassphraseLen && !a.allowWeak {
-		return "", fmt.Errorf("the passphrase must have at least %d characters", minPassphraseLen)
+	if !a.allowWeak {
+		if _, refusal := passphrase.Assess(p); refusal != "" {
+			return "", errors.New(refusal)
+		}
 	}
 	if a.interactive() {
 		again, err := a.readSecret("Repeat passphrase: ")
@@ -111,6 +110,24 @@ func (a *app) newPassphrase() (string, error) {
 		}
 	}
 	return p, nil
+}
+
+// showGeneratedPassphrase runs before the vault config is installed so a
+// failed write to stdout cannot leave the user with an undisclosed secret.
+func (a *app) showGeneratedPassphrase(pass string, json bool) error {
+	if !a.generatePassphrase {
+		return nil
+	}
+	var err error
+	if json {
+		err = (jsonLines{a.stdout}).rec("generated-passphrase", "passphrase", pass)
+	} else {
+		_, err = fmt.Fprintf(a.stdout, "Generated passphrase (shown once, save it now):\n\n  %s\n\n", pass)
+	}
+	if err != nil {
+		return errors.New("could not write the generated passphrase")
+	}
+	return nil
 }
 
 // confirmRecoveryKey makes an interactive user retype the recovery key; it

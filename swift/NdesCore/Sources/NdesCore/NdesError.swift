@@ -19,8 +19,8 @@ public enum NdesError: Error, Equatable, Sendable, CustomStringConvertible {
     case recoveryTypo
     /// The path is not a valid object or inbox name, or does not match the header file_id.
     case path(String)
-    /// A new passphrase is shorter than 12 code points after NFC (SPEC 3).
-    case weakPassphrase
+    /// A new passphrase failed the strength policy (SPEC 3).
+    case weakPassphrase(String)
     /// Recovery-key unlock (SPEC 4.3 step 4): the key unwraps an object but
     /// `inbox_pub` does not match, so vault.json has been altered.
     case vaultJSONAltered
@@ -57,7 +57,7 @@ public enum NdesError: Error, Equatable, Sendable, CustomStringConvertible {
         case .inboxKeyMismatch: return "inbox_pub in vault.json does not match the key derived from VK"
         case .recoveryTypo: return "recovery key has a typo"
         case .path(let s): return "path check failed: \(s)"
-        case .weakPassphrase: return "passphrase is shorter than 12 characters"
+        case .weakPassphrase(let reason): return reason
         case .vaultJSONAltered: return "vault.json has been altered"
         case .wrongRecoveryKeyOrAlteredVaultJSON: return "wrong recovery key or altered vault.json"
         case .io(let s): return "I/O error: \(s)"

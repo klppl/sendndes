@@ -143,11 +143,11 @@ func TestN4RecoverVerifiedByInbox(t *testing.T) {
 	_, kAuth := v.serverConfig()
 	v.seal(kAuth, core.Metadata{Name: "scan.pdf", MTime: 1}, []byte("scan"))
 	os.Remove(filepath.Join(v.dir, "vault.json"))
-	r := ok(t, ndes(t, v.recoveryKey+"\nrecovered passphrase\n", "recover", "--passphrase-stdin", v.dir))
+	r := ok(t, ndes(t, v.recoveryKey+"\ntrimming-robin-tamale-goofiness\n", "recover", "--passphrase-stdin", v.dir))
 	if !strings.Contains(r.stdout, "inbox file") {
 		t.Fatalf("stdout: %s", r.stdout)
 	}
-	v.pass = "recovered passphrase\n"
+	v.pass = "trimming-robin-tamale-goofiness\n"
 	ok(t, v.run("ingest"))
 }
 
@@ -161,7 +161,7 @@ func TestN4RecoverUnverifiable(t *testing.T) {
 	os.WriteFile(filepath.Join(v.dir, "inbox", core.InboxName(id)), randBytes(500), 0o600)
 	cfg := filepath.Join(v.dir, "vault.json")
 	os.Remove(cfg)
-	in := v.recoveryKey + "\nrecovered passphrase\n"
+	in := v.recoveryKey + "\ntrimming-robin-tamale-goofiness\n"
 	r := fails(t, ndes(t, in, "recover", "--passphrase-stdin", v.dir))
 	if !strings.Contains(r.stderr, "cannot be verified: 0 of 0 readable objects unwrap") {
 		t.Fatalf("stderr: %s", r.stderr)
@@ -179,7 +179,7 @@ func TestN4RecoverUnverifiable(t *testing.T) {
 	os.WriteFile(p, mustRead(t, p)[:50], 0o600)
 	cfg2 := filepath.Join(v2.dir, "vault.json")
 	os.Remove(cfg2)
-	in2 := v2.recoveryKey + "\nrecovered passphrase\n"
+	in2 := v2.recoveryKey + "\ntrimming-robin-tamale-goofiness\n"
 	r = fails(t, ndes(t, in2, "recover", "--passphrase-stdin", v2.dir))
 	if !strings.Contains(r.stderr, "cannot be verified: 0 of 0 readable objects unwrap") {
 		t.Fatalf("stderr: %s", r.stderr)
@@ -194,7 +194,7 @@ func TestN4RecoverUnverifiable(t *testing.T) {
 	os.Remove(filepath.Join(v3.dir, "vault.json"))
 	var wrong [core.KeySize]byte
 	rand.Read(wrong[:])
-	in3 := core.EncodeRecoveryKey(wrong) + "\nrecovered passphrase\n"
+	in3 := core.EncodeRecoveryKey(wrong) + "\ntrimming-robin-tamale-goofiness\n"
 	r = fails(t, ndes(t, in3, "recover", "--passphrase-stdin", v3.dir))
 	if !strings.Contains(r.stderr, "cannot be verified: 0 of 1 readable objects unwrap") {
 		t.Fatalf("stderr: %s", r.stderr)
@@ -217,7 +217,7 @@ func TestN4RecoverRetypeInteractive(t *testing.T) {
 		t.Fatalf("wrong retype accepted: %s", stderr)
 	}
 	notExist(t, cfg)
-	if code, stderr := run(v.recoveryKey, strings.ToLower(v.recoveryKey), "interactive passphrase", "interactive passphrase"); code != 0 {
+	if code, stderr := run(v.recoveryKey, strings.ToLower(v.recoveryKey), "trimming-robin-tamale-goofiness", "trimming-robin-tamale-goofiness"); code != 0 {
 		t.Fatalf("recover: %s", stderr)
 	}
 	if _, err := os.Stat(cfg); err != nil {
@@ -231,7 +231,7 @@ func TestN5InitCleansUpCreatedDirs(t *testing.T) {
 	defer func() { initTestHook = nil }()
 	tmp := t.TempDir()
 	initRun := func(dir string) int {
-		a := &app{stdin: strings.NewReader("init passphrase\n"), stdout: io.Discard, stderr: io.Discard, term: &fakeTerminal{}, passStdin: true}
+		a := &app{stdin: strings.NewReader("snowplow-canary-ivory-pancreas\n"), stdout: io.Discard, stderr: io.Discard, term: &fakeTerminal{}, passStdin: true}
 		return a.run([]string{"init", "--passphrase-stdin", dir})
 	}
 
@@ -374,7 +374,7 @@ func TestN9SymlinkedDirectories(t *testing.T) {
 			t.Fatalf("%v: %s", args, r.stderr)
 		}
 	}
-	fails(t, ndes(t, v.recoveryKey+"\nrecovered passphrase\n", "recover", "--passphrase-stdin", "--force", v.dir))
+	fails(t, ndes(t, v.recoveryKey+"\ntrimming-robin-tamale-goofiness\n", "recover", "--passphrase-stdin", "--force", v.dir))
 	os.Remove(objects)
 	os.Rename(elsewhere, objects)
 	ok(t, v.run("verify"))

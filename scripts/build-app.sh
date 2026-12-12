@@ -40,6 +40,7 @@ printf 'let helperSHA256: String? = "%s"\n' "$HASH" > "$SRC/Sources/sendndes/Hel
 (cd "$SRC" && swift build -c release --arch arm64) 2>&1 | tee build/swift-build.log
 BIN=$(cd "$SRC" && swift build -c release --arch arm64 --show-bin-path)
 cp "$BIN/sendndes" "$APP/Contents/MacOS/sendndes"
+cp -R "$BIN/NdesCore_NdesCore.bundle" "$APP/Contents/Resources/"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

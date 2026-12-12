@@ -118,7 +118,7 @@ func TestF1OutputPathForms(t *testing.T) {
 // verified", overridable; a vault where one object unwraps and another does
 // not is verified with a note.
 func TestF2RecoverDecoysAndWrongKeys(t *testing.T) {
-	pass := "recovered passphrase\n"
+	pass := "trimming-robin-tamale-goofiness\n"
 
 	// Only a decoy (structurally valid, random wrapped_fk), right key.
 	v := newVault(t)

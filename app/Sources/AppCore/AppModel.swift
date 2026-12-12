@@ -1,4 +1,5 @@
 import Foundation
+import NdesCore
 import Observation
 
 /// Holds the passphrase between unlock and lock. A Swift String cannot be wiped; dropping the
@@ -286,8 +287,6 @@ public final class AppModel {
 
     // MARK: Create a vault
 
-    public static let minPassphraseCharacters = 12
-
     /// Runs `ndes init` in an empty (or new) folder, then unlocks the new vault. The recovery key is kept in
     /// `recoveryKey` until `acknowledgeRecoveryKey()`; the vault already exists at that point.
     public func createVault(at folder: String, passphrase: String, repeated: String) async {
@@ -295,11 +294,8 @@ public final class AppModel {
         createMessage = nil
         guard !folder.isEmpty else { createMessage = "Choose a folder for the vault."; return }
         guard passphrase == repeated else { createMessage = "The two passphrases are different."; return }
-        guard !passphrase.contains("\n"), !passphrase.contains("\r") else {
-            createMessage = "The passphrase can't contain line breaks."; return
-        }
-        guard passphrase.precomposedStringWithCanonicalMapping.unicodeScalars.count >= Self.minPassphraseCharacters else {
-            createMessage = "Use at least \(Self.minPassphraseCharacters) characters."; return
+        if let refusal = PassphrasePolicy.assess(passphrase).refusal {
+            createMessage = refusal; return
         }
         creating = true
         defer { creating = false }
@@ -641,9 +637,8 @@ public final class AppModel {
         }
         guard Self.sameSecret(current, held) else { passphraseMessage = "The current passphrase is wrong."; return false }
         guard new == repeated else { passphraseMessage = "The two new passphrases are different."; return false }
-        guard !new.contains("\n"), !new.contains("\r") else { passphraseMessage = "The passphrase can't contain line breaks."; return false }
-        guard new.precomposedStringWithCanonicalMapping.unicodeScalars.count >= Self.minPassphraseCharacters else {
-            passphraseMessage = "Use at least \(Self.minPassphraseCharacters) characters."; return false
+        if let refusal = PassphrasePolicy.assess(new).refusal {
+            passphraseMessage = refusal; return false
         }
         guard !Self.sameSecret(new, held) else { passphraseMessage = "That is the passphrase you already use."; return false }
         let gen = generation

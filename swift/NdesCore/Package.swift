@@ -29,7 +29,9 @@ let package = Package(
     targets: [
         .target(
             name: "NdesCore",
-            dependencies: [.product(name: "Clibsodium", package: "swift-sodium")]
+            dependencies: [.product(name: "Clibsodium", package: "swift-sodium")],
+            exclude: ["PassphraseData/policy.go", "PassphraseData/policy_test.go"],
+            resources: [.copy("PassphraseData/eff-large.txt"), .copy("PassphraseData/common-passwords.txt")]
         ),
         .executableTarget(
             name: "ndes-swift-tool",

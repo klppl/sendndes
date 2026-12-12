@@ -39,7 +39,7 @@ func (a *app) cmdInit(args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
-	if *jsonFlag && !a.passStdin {
+	if *jsonFlag && !a.passStdin && !a.generatePassphrase {
 		return errors.New("init: --json needs --passphrase-stdin")
 	}
 	dir := pos[0]
@@ -69,13 +69,18 @@ func (a *app) cmdInit(args []string) (retErr error) {
 	}
 	defer keys.Wipe()
 
+	if err := a.showGeneratedPassphrase(pass, *jsonFlag); err != nil {
+		return err
+	}
 	// Show the recovery key before anything is written (SPEC 4.3).
 	if *jsonFlag {
-		js.rec("recovery-key", "key", recoveryKey)
+		if err := js.rec("recovery-key", "key", recoveryKey); err != nil {
+			return errors.New("could not write the recovery key")
+		}
 	} else if _, err := fmt.Fprintf(a.stdout, "Recovery key (shown once; store it offline):\n\n  %s\n\n", recoveryKey); err != nil {
 		return fmt.Errorf("could not write the recovery key (%v); vault not created", err)
 	}
-	if a.interactive() {
+	if a.interactive() && !*jsonFlag && (!a.generatePassphrase || a.term.IsTerminal()) {
 		if err := a.confirmRecoveryKey(&keys.VK); err != nil {
 			return fmt.Errorf("%w; vault not created", err)
 		}
@@ -903,6 +908,9 @@ func (a *app) cmdPasswd(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := a.showGeneratedPassphrase(pass, false); err != nil {
+		return err
+	}
 	if err := replaceConfig(v, data, pass, keys); err != nil {
 		return err
 	}
@@ -985,6 +993,9 @@ func (a *app) cmdRecover(args []string) error {
 		return fmt.Errorf("rebuilt vault.json does not unlock: %w", err)
 	}
 	defer keys.Wipe()
+	if err := a.showGeneratedPassphrase(pass, false); err != nil {
+		return err
+	}
 	if err := replaceConfig(v, data, pass, keys); err != nil {
 		return err
 	}

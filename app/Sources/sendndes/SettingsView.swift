@@ -211,8 +211,7 @@ struct RecoveryReveal: View {
 struct ChangePassphrase: View {
     @Bindable var model: AppModel
     @State private var current = ""
-    @State private var new = ""
-    @State private var again = ""
+    @State private var draft = NewPassphraseDraft()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -220,24 +219,31 @@ struct ChangePassphrase: View {
                 Text("Unlock the vault to change its passphrase.").foregroundStyle(.secondary)
             } else {
                 SecureField("Current passphrase", text: $current)
-                SecureField("New passphrase (at least \(AppModel.minPassphraseCharacters) characters)", text: $new)
-                SecureField("New passphrase again", text: $again).onSubmit { change() }
+                NewPassphraseFields(draft: $draft, submit: change)
+                    .disabled(model.changingPassphrase)
                 HStack {
                     Button(model.changingPassphrase ? "Changing…" : "Change passphrase") { change() }
-                        .disabled(current.isEmpty || new.isEmpty || again.isEmpty || model.changingPassphrase)
+                        .disabled(current.isEmpty || !draft.ready || model.changingPassphrase)
                     if model.touchIDEnabled { Text("The saved Touch ID passphrase is replaced too.").font(.caption).foregroundStyle(.secondary) }
                 }
             }
             if let m = model.passphraseMessage { Text(verbatim: m).font(.callout) }
         }
-        .onChange(of: model.lockState) { _, _ in current = ""; new = ""; again = "" }
-        .onDisappear { current = ""; new = ""; again = "" }
+        .onChange(of: model.lockState) { _, state in
+            if state != .unlocked { current = ""; draft = NewPassphraseDraft() }
+        }
+        .onDisappear { current = ""; draft = NewPassphraseDraft() }
     }
 
     private func change() {
-        let (c, n, a) = (current, new, again)
+        guard !current.isEmpty, draft.ready, !model.changingPassphrase else { return }
+        let (c, n, a) = (current, draft.passphrase, draft.repeated)
         Task {
-            if await model.changePassphrase(current: c, new: n, repeated: a) { current = ""; new = ""; again = "" }
+            if await model.changePassphrase(current: c, new: n, repeated: a) {
+                current = ""
+                draft = NewPassphraseDraft()
+                draft.generate()
+            }
         }
     }
 }

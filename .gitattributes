@@ -2,3 +2,5 @@
 * text=auto
 # Test vectors are byte-exact; never convert line endings
 testvectors/** -text
+# Passphrase wordlist digests are shared by Go and Swift on all platforms.
+swift/NdesCore/Sources/NdesCore/PassphraseData/*.txt text eol=lf

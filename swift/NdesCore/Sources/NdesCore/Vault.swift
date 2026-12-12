@@ -4,8 +4,6 @@ import Foundation
 /// Passphrase encoding (SPEC 3): valid UTF-8, then NFC, then its UTF-8 bytes.
 /// No trimming, no case folding.
 enum Passphrase {
-    static let minimumCodePoints = 12
-
     static func normalizedUTF8(_ s: String) -> [UInt8] {
         // A Swift String is always valid Unicode, so only NFC is needed here.
         Array(s.precomposedStringWithCanonicalMapping.utf8)
@@ -16,11 +14,6 @@ enum Passphrase {
         defer { wipe(&raw) }
         guard isValidUTF8(raw) else { throw NdesError.malformed("passphrase is not valid UTF-8") }
         return normalizedUTF8(String(decoding: raw, as: UTF8.self))
-    }
-
-    /// Code points counted after NFC.
-    static func isLongEnough(normalized: [UInt8]) -> Bool {
-        String(decoding: normalized, as: UTF8.self).unicodeScalars.count >= minimumCodePoints
     }
 }
 
@@ -120,9 +113,11 @@ public final class Vault: Sendable {
 
     /// Generates VK, salt and nonce and builds vault.json in memory (SPEC 4.3 init step 1).
     public static func create(passphrase: String, allowWeakPassphrase: Bool = false) throws -> Created {
+        if !allowWeakPassphrase, let refusal = PassphrasePolicy.assess(passphrase).refusal {
+            throw NdesError.weakPassphrase(refusal)
+        }
         var pw = Passphrase.normalizedUTF8(passphrase)
         defer { wipe(&pw) }
-        guard allowWeakPassphrase || Passphrase.isLongEnough(normalized: pw) else { throw NdesError.weakPassphrase }
         var vkRaw = Random.bytes(32, for: .vk)
         let vault = try Vault(vkKey: takeKey(&vkRaw))
         let json = try vault.wrap(normalizedPassphrase: pw)
@@ -132,9 +127,11 @@ public final class Vault: Sendable {
     /// A new vault.json for this VK under a new passphrase, with a fresh
     /// random salt and wrap nonce (SPEC 4.4, 4.5 step 3).
     public func makeVaultJSON(passphrase: String, allowWeakPassphrase: Bool = false) throws -> Data {
+        if !allowWeakPassphrase, let refusal = PassphrasePolicy.assess(passphrase).refusal {
+            throw NdesError.weakPassphrase(refusal)
+        }
         var pw = Passphrase.normalizedUTF8(passphrase)
         defer { wipe(&pw) }
-        guard allowWeakPassphrase || Passphrase.isLongEnough(normalized: pw) else { throw NdesError.weakPassphrase }
         return try wrap(normalizedPassphrase: pw)
     }
 

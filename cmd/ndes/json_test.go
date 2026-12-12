@@ -38,7 +38,7 @@ var hostileNames = []string{
 }
 
 func TestLsJSONHostileNames(t *testing.T) {
-	pass := "correct-horse-battery"
+	pass := "vagabond-unshackle-emporium-acrobat"
 	vaultDir, keys, _, _ := setupPullVault(t, pass)
 	_ = keys
 	for i, n := range hostileNames {
@@ -77,7 +77,7 @@ func TestLsJSONHostileNames(t *testing.T) {
 }
 
 func TestLsJSONErrorRecords(t *testing.T) {
-	pass := "correct-horse-battery"
+	pass := "vagabond-unshackle-emporium-acrobat"
 	vaultDir, _, _, _ := setupPullVault(t, pass)
 	code, out, _ := runInProcess([]string{"ls", "--json", "--vault", vaultDir, "--passphrase-stdin"}, "wrong-passphrase-x\n")
 	recs := parseJSONLines(t, out)
@@ -97,7 +97,7 @@ func TestLsJSONErrorRecords(t *testing.T) {
 }
 
 func TestPullJSON(t *testing.T) {
-	pass := "correct-horse-battery"
+	pass := "vagabond-unshackle-emporium-acrobat"
 	vaultDir, keys, tokenFile, token := setupPullVault(t, pass)
 	mock := newMockInboxServer(token)
 	srvURL := withPullHandler(t, mock)
@@ -146,7 +146,7 @@ func TestPullJSON(t *testing.T) {
 }
 
 func TestPullJSONErrorCodes(t *testing.T) {
-	pass := "correct-horse-battery"
+	pass := "vagabond-unshackle-emporium-acrobat"
 	vaultDir, _, tokenFile, token := setupPullVault(t, pass)
 	mock := newMockInboxServer("other-token-than-the-file")
 	srvURL := withPullHandler(t, mock)
@@ -204,7 +204,7 @@ func openOtherKeys(t *testing.T, dir string) *core.VaultKeys {
 
 func TestInitJSON(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "newvault")
-	code, out, _ := runInProcess([]string{"init", dir, "--json", "--passphrase-stdin"}, "a-long-enough-passphrase\n")
+	code, out, _ := runInProcess([]string{"init", dir, "--json", "--passphrase-stdin"}, pw)
 	recs := parseJSONLines(t, out)
 	if code != 0 || len(recs) != 2 || recs[0]["type"] != "recovery-key" || recs[1]["type"] != "end" {
 		t.Fatalf("code=%d %q", code, out)
@@ -213,7 +213,7 @@ func TestInitJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Same folder again: not empty, error record, no key printed.
-	code, out, _ = runInProcess([]string{"init", dir, "--json", "--passphrase-stdin"}, "a-long-enough-passphrase\n")
+	code, out, _ = runInProcess([]string{"init", dir, "--json", "--passphrase-stdin"}, pw)
 	recs = parseJSONLines(t, out)
 	if code == 0 || len(recs) != 1 || recs[0]["code"] != "not-empty" {
 		t.Fatalf("code=%d %q", code, out)
@@ -231,7 +231,7 @@ func TestInitJSON(t *testing.T) {
 }
 
 func TestAddJSON(t *testing.T) {
-	pass := "correct-horse-battery"
+	pass := "vagabond-unshackle-emporium-acrobat"
 	vaultDir, _, _, _ := setupPullVault(t, pass)
 	src := filepath.Join(t.TempDir(), "s.txt")
 	writeFile(t, src, []byte("data"))
