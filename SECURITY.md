@@ -20,6 +20,12 @@ This is a one-person project, so replies are best effort. There is no bug bounty
 
 Only the [latest release](https://github.com/klppl/sendndes/releases/latest) gets fixes.
 
+## Passphrase cost and the Mac app's session key
+
+The passphrase is stretched with Argon2id. New vaults use t=3 and 1 GiB of memory (about 2.5 s per unlock on an M1 Pro); older vaults (64 MiB) are raised to that on the next passphrase unlock, and `vault.json` records the cost (within fixed bounds, [SPEC.md §4.2](SPEC.md)). Unlocking with the passphrase needs about 1 GiB of free memory on each machine that does it.
+
+The Mac app runs that KDF once per unlock. It then keeps the vault key in memory and hands it to the `ndes` helper on stdin (`--vault-key-stdin`) for each job, and overwrites it when the app locks ([SPEC.md §4.6](SPEC.md)). The app already held the passphrase while unlocked, and the passphrase plus the public `vault.json` gives the same key, so this exposes nothing new to someone who can read the app's memory. Unlike a passphrase, the vault key cannot be changed with `passwd`, but a leaked passphrase cannot be fixed that way either once the host has an old copy of `vault.json`.
+
 ## In scope
 
 Anything that breaks what [SPEC.md §7](SPEC.md) promises, for example:
