@@ -210,7 +210,6 @@ struct NewPassphraseSheet: View {
         .padding(24).frame(width: 540)
         .background(Theme.paper)
         .interactiveDismissDisabled()
-        .onAppear { if draft.passphrase.isEmpty { draft.generate() } }
     }
 
     private var bindHere: Bool { model.bindAvailable && bindAgain }

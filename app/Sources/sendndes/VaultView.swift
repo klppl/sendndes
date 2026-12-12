@@ -21,7 +21,8 @@ struct VaultView: View {
 struct VaultBrowser: View {
     @Bindable var model: AppModel
     let goSend: () -> Void
-    @State private var selection = Set<FileEntry.ID>()
+    /// Row ids: a file's id, or `VaultRow.folderID(path)` for a folder row.
+    @State private var selection = Set<String>()
     @State private var query = ""
     @State private var targeted = false
     @State private var confirmOpen: FileEntry?
@@ -36,6 +37,15 @@ struct VaultBrowser: View {
         return model.entries.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.dir.localizedCaseInsensitiveContains(q) }
     }
 
+    private var searching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
+
+    /// The table's rows: the subfolders of the folder being browsed, then its files. A search lists files only.
+    private var rows: [VaultRow] {
+        let files = visible.map(VaultRow.file)
+        guard !searching else { return files }
+        return FolderTree.children(of: folder, in: model.entries).map(VaultRow.folder) + files
+    }
+
     private var chosen: [FileEntry] { visible.filter { selection.contains($0.id) } }
 
     private var subtitle: String {
@@ -46,23 +56,13 @@ struct VaultBrowser: View {
     }
 
     var body: some View {
-        let shown = visible
+        let shown = rows
         let arrived = model.arrivedIDs
         VStack(alignment: .leading, spacing: 12) {
             PaneHeader(mood: model.busy || model.adding || model.pullRunning ? .working : .smitten, title: "Your vault",
                        subtitle: subtitle, sparkle: model.addItems.filter { $0.state == .sent }.count + arrived.count) {
                 HStack(spacing: 8) {
                     if model.serverConfigured { inboxButton }
-                    Button { Task { await model.rebuildListing() } } label: {
-                        Image(systemName: "arrow.clockwise").frame(height: 20)
-                    }
-                    .buttonStyle(.chunkyQuiet).disabled(model.busy)
-                    .help("Refresh the list (⌘R)").accessibilityLabel("Refresh")
-                    Button { Task { await model.verifyVault() } } label: {
-                        Image(systemName: "checkmark.seal").frame(height: 20)
-                    }
-                    .buttonStyle(.chunkyQuiet).disabled(model.busy || model.verifying)
-                    .help("Check that every file is intact and authentic").accessibilityLabel("Verify vault")
                     Button { FilePanels.addToVault(model) } label: { Label("Add files…", systemImage: "plus") }
                         .buttonStyle(.chunkyPrimary).disabled(model.adding)
                 }
@@ -84,8 +84,8 @@ struct VaultBrowser: View {
             return true
         } isTargeted: { targeted = $0 }
         .searchable(text: $query, placement: .toolbar, prompt: "Search names and folders")
-        .onChange(of: query) { _, _ in selection = selection.intersection(Set(visible.map(\.id))) }
-        .onChange(of: folder) { _, _ in selection = selection.intersection(Set(visible.map(\.id))) }
+        .onChange(of: query) { _, _ in selection = selection.intersection(Set(rows.map(\.id))) }
+        .onChange(of: folder) { _, _ in selection = selection.intersection(Set(rows.map(\.id))) }
         .onChange(of: model.entries) { _, e in if !FolderTree.exists(folder, in: e) { folder = "" } }
         .onChange(of: model.adding) { _, _ in clearWhenSealed() }
         .onAppear { clearWhenSealed() }
@@ -133,8 +133,8 @@ struct VaultBrowser: View {
         }
         .buttonStyle(.chunky).disabled(model.pullRunning)
         .help(model.inboxWatching
-              ? "New files come in by themselves while the vault is unlocked. Check now (⇧⌘I)"
-              : "Bring in files waiting on your server (⇧⌘I)")
+              ? "New files come in by themselves while the vault is unlocked. Check now and refresh the list (⇧⌘I)"
+              : "Bring in files waiting on your server and refresh the list (⇧⌘I)")
     }
 
     /// One summary for the last pull, with the details a click away.
@@ -147,17 +147,25 @@ struct VaultBrowser: View {
             let items = model.pullItems
             let added = items.filter { $0.kind == .ingested }.count
             let trouble = items.filter { $0.kind != .ingested && $0.kind != .alreadyIngested && $0.kind != .replay }
-            if added > 0 || !trouble.isEmpty {
+            // Only good news goes away by itself; a pull with trouble stays until the next one.
+            if !trouble.isEmpty || (added > 0 && !model.pullNoticeShown) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Banner(kind: trouble.isEmpty ? .success : .warn, text: inboxText(added: added, trouble: trouble.count))
                     if !trouble.isEmpty { PullDetails(items: items) }
+                }
+                .transition(.opacity)
+                .task(id: model.pullSummary) {
+                    guard trouble.isEmpty else { return }
+                    try? await Task.sleep(nanoseconds: 6_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.snappy(duration: 0.25)) { model.pullNoticeShown = true }
                 }
             }
         }
     }
 
     private func inboxText(added: Int, trouble: Int) -> String {
-        var s = added > 0 ? "\(added) new \(plural(added, "file", "files")) arrived from your inbox, marked new below." : "Nothing new in your inbox."
+        var s = added > 0 ? "\(added) new \(plural(added, "file", "files")) arrived from your inbox, marked new in the list." : "Nothing new in your inbox."
         if trouble > 0 { s += " \(trouble) couldn't be brought in and \(plural(trouble, "was", "were")) left on the server." }
         return s
     }
@@ -205,40 +213,21 @@ struct VaultBrowser: View {
 
     // MARK: Folders
 
-    /// Breadcrumbs and the folders one level down. Hidden while searching, and when the vault has no folders.
+    /// Where you are, inside a folder. The folders themselves are rows in the table. Hidden while searching.
     @ViewBuilder private var folderBar: some View {
-        let searching = !query.trimmingCharacters(in: .whitespaces).isEmpty
-        let kids = FolderTree.children(of: folder, in: model.entries)
-        if !searching, !folder.isEmpty || !kids.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Button { folder = "" } label: { Label("Vault", systemImage: "archivebox") }
-                        .buttonStyle(.chunkyQuietSmall).disabled(folder.isEmpty)
-                    ForEach(FolderTree.crumbs(folder)) { c in
-                        Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(Theme.inkSoft)
-                        Button { folder = c.path } label: { Text(verbatim: c.name) }
-                            .buttonStyle(.chunkyQuietSmall).disabled(c.path == folder)
-                    }
-                    Spacer()
-                    if !folder.isEmpty {
-                        Button { folder = FolderTree.parent(of: folder) } label: { Label("Up", systemImage: "arrow.up") }
-                            .buttonStyle(.chunkyQuietSmall).keyboardShortcut(.upArrow, modifiers: .command)
-                            .help("Go up one folder (⌘↑)")
-                    }
+        if !searching, !folder.isEmpty {
+            HStack(spacing: 6) {
+                Button { folder = "" } label: { Label("Vault", systemImage: "archivebox") }
+                    .buttonStyle(.chunkyQuietSmall)
+                ForEach(FolderTree.crumbs(folder)) { c in
+                    Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(Theme.inkSoft)
+                    Button { folder = c.path } label: { Text(verbatim: c.name) }
+                        .buttonStyle(.chunkyQuietSmall).disabled(c.path == folder)
                 }
-                if !kids.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(kids) { k in
-                                Button { folder = k.path } label: {
-                                    Label { Text(verbatim: "\(k.name) · \(k.fileCount)") } icon: { Image(systemName: "folder.fill") }
-                                }
-                                .buttonStyle(.chunkySmall)
-                            }
-                        }
-                        .padding(.vertical, 2).padding(.trailing, 6)
-                    }
-                }
+                Spacer()
+                Button { folder = FolderTree.parent(of: folder) } label: { Label("Up", systemImage: "arrow.up") }
+                    .buttonStyle(.chunkyQuietSmall).keyboardShortcut(.upArrow, modifiers: .command)
+                    .help("Go up one folder (⌘↑)")
             }
         }
     }
@@ -272,27 +261,49 @@ struct VaultBrowser: View {
 
     // MARK: Table
 
-    private func table(_ shown: [FileEntry], arrived: Set<String>) -> some View {
+    private func table(_ shown: [VaultRow], arrived: Set<String>) -> some View {
         Table(shown, selection: $selection) {
-            TableColumn("Name") { e in
-                HStack(spacing: 8) {
-                    FileGlyph(name: e.name, size: 20)
-                    Text(verbatim: e.name).label(.body, weight: .semibold).lineLimit(1).truncationMode(.middle)
-                    if arrived.contains(e.id) { Pill(text: "new", tint: Theme.mint) }
+            TableColumn("Name") { r in
+                switch r {
+                case .folder(let k):
+                    HStack(spacing: 8) {
+                        Image(systemName: "folder.fill").font(.system(size: 16)).foregroundStyle(Theme.grape).frame(width: 20)
+                        Text(verbatim: k.name).label(.body, weight: .semibold).lineLimit(1).truncationMode(.middle)
+                        if newCount(in: k.path, arrived: arrived) > 0 { Pill(text: "new", tint: Theme.mint) }
+                    }
+                case .file(let e):
+                    HStack(spacing: 8) {
+                        FileGlyph(name: e.name, size: 20)
+                        Text(verbatim: e.name).label(.body, weight: .semibold).lineLimit(1).truncationMode(.middle)
+                        if arrived.contains(e.id) { Pill(text: "new", tint: Theme.mint) }
+                    }
                 }
             }
             .width(min: 150, ideal: 220)
-            TableColumn("Folder") { e in Text(verbatim: e.dir).foregroundStyle(Theme.inkSoft).lineLimit(1).truncationMode(.middle) }
-                .width(min: 50, ideal: 80)
-            TableColumn("Size") { e in Text(verbatim: ByteCountFormatter.string(fromByteCount: e.size, countStyle: .file)) }
-                .width(70)
-            TableColumn("Modified") { e in
-                Text(verbatim: e.mtime.formatted(.dateTime.year().month(.abbreviated).day()))
-                    .help(e.mtime.formatted(date: .complete, time: .shortened))
+            TableColumn("Folder") { r in
+                if case .file(let e) = r { Text(verbatim: e.dir).foregroundStyle(Theme.inkSoft).lineLimit(1).truncationMode(.middle) }
+            }
+            .width(min: 50, ideal: 80)
+            TableColumn("Size") { r in
+                switch r {
+                case .folder(let k): Text("\(k.fileCount) \(plural(k.fileCount, "file", "files"))").foregroundStyle(Theme.inkSoft)
+                case .file(let e): Text(verbatim: ByteCountFormatter.string(fromByteCount: e.size, countStyle: .file))
+                }
+            }
+            .width(70)
+            TableColumn("Modified") { r in
+                if case .file(let e) = r {
+                    Text(verbatim: e.mtime.formatted(.dateTime.year().month(.abbreviated).day()))
+                        .help(e.mtime.formatted(date: .complete, time: .shortened))
+                }
             }
             .width(min: 90, ideal: 100)
-            TableColumn("ID") { e in Text(verbatim: e.shortID).font(.system(.callout, design: .monospaced)).foregroundStyle(Theme.inkSoft) }
-                .width(72)
+            TableColumn("ID") { r in
+                if case .file(let e) = r {
+                    Text(verbatim: e.shortID).font(.system(.callout, design: .monospaced)).foregroundStyle(Theme.inkSoft)
+                }
+            }
+            .width(72)
         }
         .scrollContentBackground(.hidden)
         .frame(minHeight: 140, idealHeight: 340)
@@ -301,21 +312,44 @@ struct VaultBrowser: View {
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.ink, lineWidth: 2))
         .overlay { if shown.isEmpty { emptyTable } }
         .onKeyPress(.space) {
-            guard chosen.count == 1 else { return .ignored }
-            openSelected()
+            guard selection.count == 1, let id = selection.first else { return .ignored }
+            activate(id)
             return .handled
         }
-        .contextMenu(forSelectionType: FileEntry.ID.self) { ids in
-            if ids.count == 1 {
-                Button("Open") { selection = ids; openSelected() }
-                Button("Open in Default App…") { selection = ids; openExternallySelected() }
-                Button("Delete…", role: .destructive) { confirmDelete = shown.first { ids.contains($0.id) } }
-                    .disabled(model.deleting || model.busy)
-            }
-            Button("Export…") { selection = ids; exportSelected() }
-        } primaryAction: { ids in
-            if ids.count == 1 { selection = ids; openSelected() }
+        .onKeyPress(.return) {
+            guard selection.count == 1, let id = selection.first, let path = VaultRow.folderPath(id) else { return .ignored }
+            folder = path
+            return .handled
         }
+        .contextMenu(forSelectionType: String.self) { ids in
+            if ids.count == 1, let id = ids.first, let path = VaultRow.folderPath(id) {
+                Button("Open") { folder = path }
+            } else {
+                let files = ids.filter { VaultRow.folderPath($0) == nil }
+                if files.count == 1, let id = files.first {
+                    Button("Open") { selection = files; openSelected() }
+                    Button("Open in Default App…") { selection = files; openExternallySelected() }
+                    Button("Delete…", role: .destructive) { confirmDelete = model.entries.first { $0.id == id } }
+                        .disabled(model.deleting || model.busy)
+                }
+                if !files.isEmpty { Button("Export…") { selection = files; exportSelected() } }
+            }
+        } primaryAction: { ids in
+            if ids.count == 1, let id = ids.first { activate(id) }
+        }
+    }
+
+    /// Double-click, Space: a folder opens in place, a file in the viewer.
+    private func activate(_ id: String) {
+        if let path = VaultRow.folderPath(id) { folder = path; return }
+        selection = [id]
+        openSelected()
+    }
+
+    /// How many of the files that just arrived are in `path` or below it.
+    private func newCount(in path: String, arrived: Set<String>) -> Int {
+        guard !arrived.isEmpty else { return 0 }
+        return model.entries.filter { arrived.contains($0.id) && ($0.dir == path || $0.dir.hasPrefix(path + "/")) }.count
     }
 
     private var emptyTable: some View {
@@ -324,9 +358,8 @@ struct VaultBrowser: View {
             if model.entries.isEmpty {
                 Text("Nothing in here yet").display(20).foregroundStyle(Theme.ink)
                 Text("Drop files anywhere in this window, or press ⌘O.").label(.callout, weight: .medium).foregroundStyle(Theme.inkSoft)
-            } else if query.trimmingCharacters(in: .whitespaces).isEmpty {
-                Text("No files directly in this folder").display(20).foregroundStyle(Theme.ink)
-                Text("Open one of the folders above.").label(.callout, weight: .medium).foregroundStyle(Theme.inkSoft)
+            } else if !searching {
+                Text("This folder is empty").display(20).foregroundStyle(Theme.ink)
             } else {
                 Text("No matches").display(20).foregroundStyle(Theme.ink)
                 Text(verbatim: "Nothing in the vault matches “\(query)”.").label(.callout, weight: .medium).foregroundStyle(Theme.inkSoft)
@@ -468,6 +501,23 @@ struct TransferList: View {
                     }
                 }
             }
+        }
+    }
+}
+
+/// A row of the vault table: a subfolder of the folder being browsed, or a file.
+enum VaultRow: Identifiable, Hashable {
+    case folder(FolderTree.Child)
+    case file(FileEntry)
+
+    /// File ids are hex, so a leading "/" can never collide with one.
+    static func folderID(_ path: String) -> String { "/" + path }
+    static func folderPath(_ id: String) -> String? { id.hasPrefix("/") ? String(id.dropFirst()) : nil }
+
+    var id: String {
+        switch self {
+        case .folder(let k): Self.folderID(k.path)
+        case .file(let e): e.id
         }
     }
 }

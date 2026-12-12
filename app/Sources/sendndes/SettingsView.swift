@@ -108,9 +108,6 @@ private struct SecurityTab: View {
                 ChangePassphrase(model: model)
             } header: {
                 Text("Passphrase")
-            } footer: {
-                Text("Changing the passphrase does not change your files or your recovery key: only the lock on the vault key is replaced. Old copies of vault.json (backups, cloud history) still open with the old passphrase.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
             Section {
                 RecoveryReveal(model: model)
@@ -189,45 +186,93 @@ struct RecoveryReveal: View {
 }
 
 
-/// Change the vault passphrase (`ndes passwd`). Asks for the current one again.
+/// The Passphrase row in Settings: what it is, and a button that opens the change sheet.
 struct ChangePassphrase: View {
     @Bindable var model: AppModel
-    @State private var current = ""
-    @State private var draft = NewPassphraseDraft()
+    @State private var sheet = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if model.lockState != .unlocked {
-                Text("Unlock the vault to change its passphrase.").foregroundStyle(.secondary)
-            } else if model.sessionFromRecoveryKey {
-                Text("You opened the vault with the recovery key.").foregroundStyle(.secondary)
-                Button("Set a new passphrase…") { model.offerNewPassphrase() }
-            } else {
-                SecureField("Current passphrase", text: $current)
+            LabeledContent {
+                if model.lockState != .unlocked {
+                    Text("Unlock the vault first").foregroundStyle(.secondary)
+                } else if model.sessionFromRecoveryKey {
+                    Button("Set a new one…") { model.offerNewPassphrase() }
+                } else {
+                    Button("Change…") { model.passphraseMessage = nil; sheet = true }
+                }
+            } label: {
+                Text("Vault passphrase")
+                Text(model.sessionFromRecoveryKey && model.lockState == .unlocked
+                     ? "You opened the vault with the recovery key this time."
+                     : "What you type to unlock the vault.")
+            }
+            if !sheet, let m = model.passphraseMessage {
+                Label { Text(verbatim: m) } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.mint) }
+                    .font(.callout)
+            }
+        }
+        .sheet(isPresented: $sheet) { ChangePassphraseSheet(model: model, close: { sheet = false }) }
+        .onChange(of: model.lockState) { _, state in if state != .unlocked { sheet = false } }
+    }
+}
+
+/// Change the vault passphrase (`ndes passwd`): confirm the current one, pick the new one, save.
+struct ChangePassphraseSheet: View {
+    @Bindable var model: AppModel
+    let close: () -> Void
+    @State private var current = ""
+    @State private var draft = NewPassphraseDraft()
+    @State private var saved = false
+
+    /// A generated passphrase has to be written down first; a typed one is confirmed by typing it twice.
+    private var ready: Bool { !current.isEmpty && draft.ready && (draft.typing || saved) && !model.changingPassphrase }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            SheetHeader(mood: model.changingPassphrase ? .working : (ready ? .smitten : .happy), title: "Change passphrase",
+                        subtitle: "Your files and recovery key stay as they are.")
+            FieldLabel(title: "1 · Current passphrase") {
+                SecureField("The one you unlock with today", text: $current)
+                    .textFieldStyle(.roundedBorder).labelsHidden()
+            }
+            FieldLabel(title: "2 · New passphrase") {
                 NewPassphraseFields(draft: $draft, submit: change)
-                    .disabled(model.changingPassphrase)
-                HStack {
-                    Button(model.changingPassphrase ? "Changing…" : "Change passphrase") { change() }
-                        .disabled(current.isEmpty || !draft.ready || model.changingPassphrase)
-                    if model.touchIDEnabled { Text("The saved Touch ID passphrase is replaced too.").font(.caption).foregroundStyle(.secondary) }
+                if !draft.typing {
+                    Toggle("I've saved the new passphrase somewhere safe", isOn: $saved)
+                        .toggleStyle(.checkbox).padding(.top, 2)
                 }
             }
-            if let m = model.passphraseMessage { Text(verbatim: m).font(.callout) }
+            .disabled(model.changingPassphrase)
+            .onChange(of: draft.passphrase) { _, _ in saved = false }
+            VStack(alignment: .leading, spacing: 6) {
+                if model.touchIDEnabled { Note(text: "Touch ID keeps working: it switches to the new passphrase.") }
+                Note(text: "Backups and synced older copies of the vault folder still open with the old passphrase.")
+            }
+            if let m = model.passphraseMessage { Banner(kind: .error, text: m) }
+            HStack(spacing: 10) {
+                Spacer()
+                Button("Cancel") { model.passphraseMessage = nil; close() }
+                    .buttonStyle(.chunky).keyboardShortcut(.cancelAction).disabled(model.changingPassphrase)
+                Button(model.changingPassphrase ? "Changing…" : "Change passphrase") { change() }
+                    .buttonStyle(.chunkyPrimary).keyboardShortcut(.defaultAction).disabled(!ready)
+            }
         }
-        .onChange(of: model.lockState) { _, state in
-            if state != .unlocked { current = ""; draft = NewPassphraseDraft() }
-        }
+        .padding(24).frame(width: 540)
+        .background(Theme.paper)
+        .interactiveDismissDisabled(model.changingPassphrase)
+        .onAppear { model.passphraseMessage = nil }
         .onDisappear { current = ""; draft = NewPassphraseDraft() }
     }
 
     private func change() {
-        guard !current.isEmpty, draft.ready, !model.changingPassphrase else { return }
+        guard ready else { return }
         let (c, n, a) = (current, draft.passphrase, draft.repeated)
         Task {
             if await model.changePassphrase(current: c, new: n, repeated: a) {
                 current = ""
                 draft = NewPassphraseDraft()
-                draft.generate()
+                close()
             }
         }
     }

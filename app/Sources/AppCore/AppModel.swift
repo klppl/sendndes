@@ -80,6 +80,8 @@ public final class AppModel {
     public private(set) var arrivedIDs: Set<String> = []
     public private(set) var pullSummary: String?
     public private(set) var pullMessage: String?
+    /// The vault pane hides the "new files arrived" banner a few seconds after showing it; the "new" marks stay.
+    public var pullNoticeShown = false
 
     // Inbox watcher: brings in new files by itself while the vault is unlocked (see watchInbox).
     /// The key predates the watcher: it was "check the inbox when the vault unlocks", which the watcher's
@@ -424,15 +426,14 @@ public final class AppModel {
         createMessage = nil
         guard !folder.isEmpty else { createMessage = "Choose a folder for the vault."; return }
         guard passphrase == repeated else { createMessage = "The two passphrases are different."; return }
-        if let refusal = PassphrasePolicy.assess(passphrase).refusal {
-            createMessage = refusal; return
-        }
+        // The strength check only warns (in the form); the passphrase is the user's choice.
+        guard !passphrase.isEmpty else { createMessage = "Type a passphrase."; return }
         creating = true
         defer { creating = false }
         let gen = generation
         let acc = InitAccumulator()
         do {
-            let o = try await runner.run(args: ["init", "--json", "--passphrase-stdin", "--", folder],
+            let o = try await runner.run(args: ["init", "--json", "--passphrase-stdin", "--allow-weak-passphrase", "--", folder],
                                          passphrase: { passphrase }, onLine: { acc.feed($0) })
             guard gen == generation, !Task.isCancelled else { return }
             guard o.exitStatus == 0, !o.outputViolation, acc.endSeen, acc.errorCode == nil, let key = acc.recoveryKey else {
@@ -754,7 +755,7 @@ public final class AppModel {
         guard lockState == .unlocked, sessionFromRecoveryKey, !changingPassphrase, !bindBusy, !busy,
               let key = keyBox.get() else { return false }
         guard new == repeated else { newPassphraseMessage = "The two passphrases are different."; return false }
-        if let refusal = PassphrasePolicy.assess(new).refusal { newPassphraseMessage = refusal; return false }
+        guard !new.isEmpty else { newPassphraseMessage = "Type a passphrase."; return false }
         let path = vaultPath
         guard let config = pinnedConfig() else { newPassphraseMessage = Self.configChangedMessage; return false }
         let recordKey = Self.bindingRecordKey(key)
@@ -762,7 +763,7 @@ public final class AppModel {
         var secret: DeviceSecretBox?
         var newKID: [UInt8]?
         defer { secret?.wipe() }
-        var arguments = ["passwd", "--json", "--vault-key-stdin", "--expect-config-sha256=\(config.sha256Hex)", "--vault=\(path)"]
+        var arguments = ["passwd", "--json", "--vault-key-stdin", "--allow-weak-passphrase", "--expect-config-sha256=\(config.sha256Hex)", "--vault=\(path)"]
 
         if let oldKID, deviceKeys?.location(kid: oldKID) != nil {
             guard let local = deviceKeys?.load(kid: oldKID) else {
@@ -1326,9 +1327,7 @@ public final class AppModel {
         }
         guard Self.sameSecret(current, held) else { passphraseMessage = "The current passphrase is wrong."; return false }
         guard new == repeated else { passphraseMessage = "The two new passphrases are different."; return false }
-        if let refusal = PassphrasePolicy.assess(new).refusal {
-            passphraseMessage = refusal; return false
-        }
+        guard !new.isEmpty else { passphraseMessage = "Type a new passphrase."; return false }
         guard !Self.sameSecret(new, held) else { passphraseMessage = "That is the passphrase you already use."; return false }
         // A bound vault stays bound: the helper needs this Mac's device key for that (SPEC 4.7).
         guard let config = pinnedConfig() else { passphraseMessage = Self.configChangedMessage; return false }
@@ -1347,7 +1346,7 @@ public final class AppModel {
             // The helper reads the device key (bound vaults), the vault key (the current passphrase was checked
             // above), then the new passphrase, one per line.
             let o = try await runner.run(
-                args: ["passwd", "--json", "--vault-key-stdin", "--expect-config-sha256=\(config.sha256Hex)"] + (secret != nil ? ["--device-secret-stdin"] : []) + ["--vault=\(vaultPath)"],
+                args: ["passwd", "--json", "--vault-key-stdin", "--allow-weak-passphrase", "--expect-config-sha256=\(config.sha256Hex)"] + (secret != nil ? ["--device-secret-stdin"] : []) + ["--vault=\(vaultPath)"],
                 passphrase: { [keyBox] in keyBox.get().map { Self.stdin(secret, "\($0)\n\(new)") } },
                 onLine: { acc.feed($0) })
             guard gen == generation else { return false }
@@ -1895,10 +1894,10 @@ public final class AppModel {
 
     public func pull() async { await runPull(automatic: false) }
 
-    /// Pull, then refresh the list so the arrivals show up by name.
+    /// Pull, then refresh the list: arrivals show up by name, and the button doubles as Refresh.
     public func pullAndRefresh() async {
         await pull()
-        if listingStale { await rebuildListing() }
+        if lockState == .unlocked { await rebuildListing() }
     }
 
     /// Runs `ndes pull`. Returns true when the helper finished (whatever happened to each file). An automatic
@@ -1974,6 +1973,7 @@ public final class AppModel {
         if other > 0 { parts.append("\(other) failed") }
         if r.deleteFailed > 0 { parts.append("\(r.deleteFailed) could not be deleted from the server (the next pull will absorb them)") }
         pullSummary = parts.joined(separator: ", ") + "."
+        pullNoticeShown = false
         if !automatic { listingStale = r.ingested > 0 || r.already > 0 }
         return true
     }

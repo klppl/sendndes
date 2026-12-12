@@ -120,16 +120,6 @@ struct ContentView: View {
             .background(Theme.paper.ignoresSafeArea())
         }
         .animation(.snappy(duration: 0.2), value: pane)
-        .toolbar {
-            ToolbarItemGroup {
-                if model.lockState == .unlocked {
-                    Button { model.lock() } label: { Label("Lock", systemImage: "lock") }
-                        .help("Lock the vault (⌘L)")
-                }
-                SettingsLink { Label("Settings", systemImage: "gearshape") }
-                    .help("Settings (⌘,)")
-            }
-        }
         .sheet(isPresented: Binding(get: { model.recoveryKey != nil }, set: { _ in })) {
             RecoveryKeyView(model: model).background(RecoveryWindowProtection()).interactiveDismissDisabled()
         }
@@ -165,7 +155,12 @@ struct Sidebar: View {
             .padding(.leading, 4).padding(.bottom, 14)
             ForEach(Pane.allCases) { row($0) }
             Spacer()
-            lockChip
+            HStack(spacing: 8) {
+                lockChip
+                SettingsLink { Image(systemName: "gearshape.fill").frame(height: 16) }
+                    .buttonStyle(.chunkyQuietSmall)
+                    .help("Settings (⌘,)").accessibilityLabel("Settings")
+            }
         }
         .padding(.horizontal, 12).padding(.bottom, 14).padding(.top, 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
