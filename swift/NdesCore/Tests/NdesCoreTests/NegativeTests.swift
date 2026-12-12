@@ -13,7 +13,8 @@ import Testing
         let got: String?
         switch n["kind"] as! String {
         case "vault":
-            got = errorClass { _ = try Vault.unlock(vaultJSON: data, passphrase: n["passphrase"] as! String) }
+            let secret = n["device_secret"].map { hex($0) }
+            got = errorClass { _ = try Vault.unlock(vaultJSON: data, passphrase: n["passphrase"] as! String, deviceSecret: secret) }
         case "object":
             got = errorClass {
                 let id = try FileID(objectPath: n["path"] as! String)

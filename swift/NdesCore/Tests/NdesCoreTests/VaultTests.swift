@@ -148,6 +148,36 @@ import Testing
         #expect(v.exportVK() == hex(vaultVector["vk"]))
     }
 
+    @Test func vaultV3BoundVector() throws {
+        let data = vfile(vaultV3Vector["file"] as! String)
+        #expect([UInt8](data) == hex(vaultV3Vector["vault_json_hex"]))
+        let cfg = try VaultConfig.parse(data)
+        #expect(cfg.version == 3 && cfg.isBound)
+        #expect(cfg.serialized() == data)
+        let secret = hex(vaultV3Vector["device_secret"])
+        #expect(cfg.bindKID == hex(vaultV3Vector["kid"]))
+        #expect(Vault.bindKID(deviceSecret: secret) == hex(vaultV3Vector["kid"]))
+        #expect(cfg.configAAD == hex(vaultV3Vector["config_aad"]))
+        #expect(cfg.configAAD.count == 99)
+        #expect(Array(cfg.configAAD.prefix(14)) == Array("ndes-config-v3".utf8))
+        let pw = Passphrase.normalizedUTF8(vaultV3Vector["passphrase"] as! String)
+        let argon = try Argon2id.deriveKEK(passphraseUTF8: pw, salt: cfg.salt, params: cfg.kdf)
+        #expect(keyBytes(argon) == hex(vaultV3Vector["argon2id_out"]))
+        #expect(keyBytes(try Vault.kek(cfg, normalizedPassphrase: pw, deviceSecret: secret)) == hex(vaultV3Vector["kek"]))
+        let pass = vaultV3Vector["passphrase"] as! String
+        #expect(errorClass { _ = try Vault.unlock(vaultJSON: data, passphrase: pass) } == "device_bound")
+        let v = try Vault.unlock(vaultJSON: data, passphrase: pass, deviceSecret: secret)
+        #expect(v.exportVK() == hex(vaultVector["vk"]))
+        // The recovery key needs no device secret (SPEC 4.7).
+        #expect(try Vault.unlock(vaultJSON: data, recoveryKey: vaultVector["recovery_key"] as! String, sampleObject: nil).exportVK() == hex(vaultVector["vk"]))
+        #expect(cfg.upgradeTarget(.minimum) == nil)
+        // A writer round trip: bound, and readable only with the secret.
+        let again = try v.makeVaultJSON(passphrase: "x", allowWeakPassphrase: true, kdf: .minimum, deviceSecret: secret)
+        #expect(try VaultConfig.parse(again).bindKID == cfg.bindKID)
+        #expect(try Vault.unlock(vaultJSON: again, passphrase: "x", deviceSecret: secret).exportVK() == v.exportVK())
+        #expect(errorClass { _ = try Vault.unlock(vaultJSON: again, passphrase: "x", deviceSecret: [UInt8](repeating: 7, count: 32)) } == "device_bound")
+    }
+
     @Test func kdfBoundsAreInclusiveAndCheckedBeforeTheKDF() throws {
         let s = String(decoding: vfile(vaultV2Vector["file"] as! String), as: UTF8.self)
         func with(t: String, m: String) -> Data {
@@ -177,6 +207,17 @@ import Testing
     }
 
     #if NDES_TESTVECTORS
+    @Test func makeVaultJSONReproducesVaultV3Exactly() throws {
+        let kdf = KDFParams(t: UInt32(vaultV3Vector["t"] as! Int), mKiB: UInt32(vaultV3Vector["m_kib"] as! Int))
+        let (json, source) = try TestHooks.withFixedRandom([
+            .kdfSalt: [hex(vaultV3Vector["salt"])],
+            .vkWrapNonce: [hex(vaultV3Vector["wrap_nonce"])],
+        ]) { try testVault.makeVaultJSON(passphrase: passphrase, allowWeakPassphrase: true, kdf: kdf,
+                                         deviceSecret: hex(vaultV3Vector["device_secret"])) }
+        #expect(source.isExhausted)
+        #expect(json == vfile(vaultV3Vector["file"] as! String))
+    }
+
     @Test func createReproducesVaultV2JSONExactly() throws {
         let kdf = KDFParams(t: UInt32(vaultV2Vector["t"] as! Int), mKiB: UInt32(vaultV2Vector["m_kib"] as! Int))
         let (created, source) = try TestHooks.withFixedRandom([

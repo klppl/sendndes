@@ -26,6 +26,10 @@ public enum NdesError: Error, Equatable, Sendable, CustomStringConvertible {
     case vaultJSONAltered
     /// Recovery-key unlock (SPEC 4.3 step 4): nothing confirms the key.
     case wrongRecoveryKeyOrAlteredVaultJSON
+    /// The vault is bound to a device (vault.json version 3, SPEC 4.7) and no
+    /// device secret, or not the one `bind.kid` names, was given. Checked
+    /// before the KDF runs. The recovery key still unlocks the vault.
+    case deviceBound
     /// Reading or writing failed.
     case io(String)
 
@@ -43,6 +47,7 @@ public enum NdesError: Error, Equatable, Sendable, CustomStringConvertible {
         case .weakPassphrase: return "weak_passphrase"
         case .vaultJSONAltered: return "vault_json_altered"
         case .wrongRecoveryKeyOrAlteredVaultJSON: return "wrong_recovery_key"
+        case .deviceBound: return "device_bound"
         case .io: return "io"
         }
     }
@@ -60,6 +65,7 @@ public enum NdesError: Error, Equatable, Sendable, CustomStringConvertible {
         case .weakPassphrase(let reason): return reason
         case .vaultJSONAltered: return "vault.json has been altered"
         case .wrongRecoveryKeyOrAlteredVaultJSON: return "wrong recovery key or altered vault.json"
+        case .deviceBound: return "this vault is bound to another Mac; unlock with the recovery key"
         case .io(let s): return "I/O error: \(s)"
         }
     }

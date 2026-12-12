@@ -15,8 +15,12 @@ enum Label {
     /// The config_aad label names the vault.json version (SPEC 4.2), so a file
     /// relabelled from one version to the other no longer unwraps.
     static func configAAD(version: Int) -> [UInt8] {
-        Array((version == 1 ? "ndes-config-v1" : "ndes-config-v2").utf8)
+        Array("ndes-config-v\(version)".utf8)
     }
+    /// A device-bound vault (SPEC 4.7): KEK = HKDF(Argon2id output, salt = device secret).
+    static let kekDeviceBound = Array("ndes/v1/kek-device-bound".utf8)
+    /// bind.kid = the first 16 bytes of HKDF(device secret, salt = empty).
+    static let bindKID = Array("ndes/v1/bind-kid".utf8)
 }
 
 /// Argon2id cost of a vault.json (SPEC 4.2). p is always 1.

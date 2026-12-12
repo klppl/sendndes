@@ -35,6 +35,7 @@ type vectorFile struct {
 	Format       string           `json:"format"`
 	Vault        vaultVector      `json:"vault"`
 	VaultV2      vaultV2Vector    `json:"vault_v2"`
+	VaultV3      vaultV3Vector    `json:"vault_v3_bound"`
 	Objects      []objectVector   `json:"objects"`
 	Inbox        []inboxVector    `json:"inbox"`
 	Metadata     []metadataVector `json:"metadata"`
@@ -79,6 +80,28 @@ type vaultV2Vector struct {
 	T            int      `json:"t"`
 	MKiB         int      `json:"m_kib"`
 	P            int      `json:"p"`
+	KEK          hexBytes `json:"kek"`
+	VK           hexBytes `json:"vk"`
+	WrapNonce    hexBytes `json:"wrap_nonce"`
+	ConfigAAD    hexBytes `json:"config_aad"`
+	WrappedVK    hexBytes `json:"wrapped_vk"`
+	InboxPub     hexBytes `json:"inbox_pub"`
+	VaultJSONHex hexBytes `json:"vault_json_hex"`
+}
+
+// vaultV3Vector is a version 3 (device-bound) vault.json (SPEC 4.7) for the
+// same VK. ArgonOut is Argon2id(passphrase); KEK is HKDF of it with the
+// device secret as salt.
+type vaultV3Vector struct {
+	File         string   `json:"file"`
+	Passphrase   string   `json:"passphrase"`
+	DeviceSecret hexBytes `json:"device_secret"`
+	KID          hexBytes `json:"kid"`
+	Salt         hexBytes `json:"salt"`
+	T            int      `json:"t"`
+	MKiB         int      `json:"m_kib"`
+	P            int      `json:"p"`
+	ArgonOut     hexBytes `json:"argon2id_out"`
 	KEK          hexBytes `json:"kek"`
 	VK           hexBytes `json:"vk"`
 	WrapNonce    hexBytes `json:"wrap_nonce"`
@@ -216,6 +239,7 @@ type negativeVector struct {
 	File          string   `json:"file"`
 	Path          string   `json:"path,omitempty"` // vault path for object and inbox cases
 	Passphrase    string   `json:"passphrase,omitempty"`
+	DeviceSecret  hexBytes `json:"device_secret,omitempty"` // vault cases: this device's secret, if any
 	MetaPlaintext hexBytes `json:"meta_plaintext,omitempty"`
 	Expect        string   `json:"expect"`
 }
@@ -231,6 +255,7 @@ var errorClasses = map[string]error{
 	"inbox_key_mismatch": ErrInboxKeyMismatch,
 	"path":               ErrPathMismatch,
 	"recovery_typo":      ErrRecoveryKeyTypo,
+	"device_bound":       ErrDeviceBound,
 }
 
 func errorClass(err error) string {

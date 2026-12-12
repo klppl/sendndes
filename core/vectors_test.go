@@ -142,6 +142,73 @@ func TestVectorVaultV2(t *testing.T) {
 	}
 }
 
+func TestVectorVaultV3(t *testing.T) {
+	v := loadVectors(t)
+	vv := v.VaultV3
+	data := readVectorFile(t, vv.File)
+	if !bytes.Equal(data, vv.VaultJSONHex) {
+		t.Fatal("vault_v3_bound.json differs from vault_json_hex")
+	}
+	c, err := ParseConfig(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := KDFParams{T: uint32(vv.T), MKiB: uint32(vv.MKiB)}
+	if c.V != 3 || !c.Bound() || c.KDF != want || vv.P != kdfP {
+		t.Fatalf("parsed v%d %+v, vector t=%d m_kib=%d p=%d", c.V, c.KDF, vv.T, vv.MKiB, vv.P)
+	}
+	var secret DeviceSecret
+	copy(secret[:], vv.DeviceSecret)
+	kid := secret.KID()
+	argon := deriveKEK([]byte(vv.Passphrase), &c.Salt, c.KDF)
+	kek := argon
+	bindKEK(&kek, &secret)
+	if _, err := Unlock(c, vv.Passphrase); !errors.Is(err, ErrDeviceBound) {
+		t.Fatalf("unlock without the device secret: %v", err)
+	}
+	keys, err := UnlockBound(c, vv.Passphrase, &secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keys.Wipe()
+	aad := c.configAAD()
+	for _, ch := range []struct {
+		name      string
+		got, want []byte
+	}{
+		{"kid", kid[:], vv.KID},
+		{"kid in file", c.KID[:], vv.KID},
+		{"salt", c.Salt[:], vv.Salt},
+		{"argon2id_out", argon[:], vv.ArgonOut},
+		{"kek", kek[:], vv.KEK},
+		{"vk", keys.VK[:], vv.VK},
+		{"vk (same as v1)", keys.VK[:], v.Vault.VK},
+		{"wrap_nonce", c.WrappedVK[:NonceSize], vv.WrapNonce},
+		{"config_aad", aad, vv.ConfigAAD},
+		{"config_aad label", aad[:14], []byte("ndes-config-v3")},
+		{"config_aad kid", aad[83:], vv.KID},
+		{"wrapped_vk", c.WrappedVK[:], vv.WrappedVK},
+		{"inbox_pub", keys.InboxPub[:], vv.InboxPub},
+	} {
+		if !bytes.Equal(ch.got, ch.want) {
+			t.Errorf("%s: got %x, want %x", ch.name, ch.got, ch.want)
+		}
+	}
+	if len(aad) != 99 {
+		t.Errorf("config_aad is %d bytes", len(aad))
+	}
+	rebuilt, _ := newConfigBound(3, c.KDF, []byte(vv.Passphrase), &keys.VK, vv.Salt, vv.WrapNonce, &keys.InboxPub, &secret)
+	if !bytes.Equal(rebuilt.Marshal(), data) {
+		t.Error("re-encrypting vault_v3_bound.json gives different bytes")
+	}
+	// The recovery key needs no device secret (SPEC 4.7).
+	rk, err := UnlockWithRecoveryKey(c, v.Vault.RecoveryKey, nil)
+	if err != nil {
+		t.Fatalf("recovery key on the bound vault: %v", err)
+	}
+	rk.Wipe()
+}
+
 func checkEncryptedFile(t *testing.T, e *encryptedFile, file []byte, plain []byte) {
 	t.Helper()
 	if s := sha256.Sum256(file); !bytes.Equal(s[:], e.FileSHA256) {
@@ -353,8 +420,13 @@ func TestVectorNegative(t *testing.T) {
 			case "vault":
 				var c *Config
 				if c, err = ParseConfig(data); err == nil {
+					var secret *DeviceSecret
+					if nv.DeviceSecret != nil {
+						secret = new(DeviceSecret)
+						copy(secret[:], nv.DeviceSecret)
+					}
 					var k *VaultKeys
-					if k, err = Unlock(c, nv.Passphrase); err == nil {
+					if k, err = UnlockBound(c, nv.Passphrase, secret); err == nil {
 						k.Wipe()
 					}
 				}

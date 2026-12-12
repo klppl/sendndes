@@ -34,6 +34,7 @@ func i64(_ s: Any?) -> Int64 {
 var vaultVector: JSONObject { vectors["vault"] as! JSONObject }
 var vaultJSONBytes: Data { vfile("vault/vault.json") }
 var vaultV2Vector: JSONObject { vectors["vault_v2"] as! JSONObject }
+var vaultV3Vector: JSONObject { vectors["vault_v3_bound"] as! JSONObject }
 var passphrase: String { vaultVector["passphrase"] as! String }
 
 /// The test vault, from VK (no Argon2), checked against vault.json.
