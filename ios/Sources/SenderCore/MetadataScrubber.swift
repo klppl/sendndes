@@ -70,12 +70,18 @@ public enum MetadataScrubber {
         let file = try FileHandle(forReadingFrom: input)
         defer { try? file.close() }
         let prefix = try file.read(upToCount: 256) ?? Data()
-        let images: [[UInt8]] = [
+        let unsupportedSignatures: [[UInt8]] = [
             [0xff, 0xd8], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
             [0x49, 0x49, 0x2a, 0], [0x4d, 0x4d, 0, 0x2a],
+            [0x1a, 0x45, 0xdf, 0xa3], // Matroska
+            [0x46, 0x4c, 0x56, 1], // FLV
+            [0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11], // ASF / WMV
+            [0, 0, 1, 0xba], // MPEG-PS
+            Array("OggS".utf8),
         ]
-        if images.contains(where: { prefix.starts(with: $0) }) || prefix.starts(with: "GIF".utf8) ||
-            prefix.starts(with: [0x1a, 0x45, 0xdf, 0xa3]) {
+        let isMPEGTransportStream = prefix.count > 188 && prefix[0] == 0x47 && prefix[188] == 0x47
+        if unsupportedSignatures.contains(where: { prefix.starts(with: $0) }) ||
+            prefix.starts(with: "GIF".utf8) || isMPEGTransportStream {
             throw Failure.cannotScrub
         }
         guard prefix.count >= 8 else { return nil }
