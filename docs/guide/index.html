@@ -352,13 +352,14 @@
               <tr><td><code>ndes add &lt;file&gt;</code></td><td>Encrypt a file into the vault. <code>--dir</code> and <code>--name</code> choose where and what.</td></tr>
               <tr><td><code>ndes ls</code></td><td>List files. <code>--dir</code> picks a folder.</td></tr>
               <tr><td><code>ndes get &lt;id-or-path&gt; -o &lt;out&gt;</code></td><td>Decrypt a file.</td></tr>
-              <tr><td><code>ndes pull --server &lt;url&gt; --token-file &lt;f&gt;</code></td><td>Pull sealed files from a server and ingest them.</td></tr>
-              <tr><td><code>ndes ingest</code></td><td>Move sealed files from an inbox folder into the vault.</td></tr>
+              <tr><td><code>ndes pull --server &lt;url&gt; --token-stdin</code></td><td>Pull sealed files from a server and ingest them.</td></tr>
+              <tr><td><code>ndes ingest --inbox &lt;dir&gt;</code></td><td>Ingest sealed files from a folder into the vault.</td></tr>
+              <tr><td><code>ndes rm &lt;id&gt;</code></td><td>Delete a file. Cloud trash and version history keep copies.</td></tr>
               <tr><td><code>ndes verify</code></td><td>Read and authenticate every file in the vault.</td></tr>
               <tr><td><code>ndes passwd</code></td><td>Change the passphrase. The vault key and recovery key stay the same.</td></tr>
               <tr><td><code>ndes recovery-key</code></td><td>Print the recovery key (needs the passphrase).</td></tr>
               <tr><td><code>ndes recover &lt;vault-dir&gt;</code></td><td>Rebuild <code>vault.json</code> from the recovery key.</td></tr>
-              <tr><td><code>ndes sender-config</code></td><td>Make a phone pairing payload and the matching server line.</td></tr>
+              <tr><td><code>ndes device add|list|revoke</code></td><td>Pair a phone (prints the QR payload), list paired devices, revoke one.</td></tr>
             </tbody>
           </table>
         </div>

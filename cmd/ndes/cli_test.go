@@ -413,7 +413,7 @@ func TestCLIEndToEnd(t *testing.T) {
 	}
 	fails(t, v.run("get", "no/such/file", "-o", filepath.Join(outDir, "none")))
 
-	// ingest a genuine inbox file (sealed with server-config's K_auth)
+	// ingest a genuine inbox file (sealed as a paired device)
 	_, kAuth := v.serverConfig()
 	inboxData := randBytes(core.ChunkSize + 77)
 	inID, inboxFile := v.seal(kAuth, core.Metadata{Name: "scan.pdf", Dir: "Inbox", MTime: 1, MIME: "application/pdf"}, inboxData)

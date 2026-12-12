@@ -24,8 +24,9 @@ The picture: the phone seals a file on the device and uploads the ciphertext wit
 
    `--trusted-proxies` (`NDESD_TRUSTED_PROXIES`) names the proxies whose forwarding headers ndesd believes: for a request from one of them it reads `X-Forwarded-For` right to left, skipping the listed proxies, or else `Cf-Connecting-Ip`, to find the client for the rate limits. List exactly the address `cloudflared` connects from: loopback on the same host, the Docker network (`172.16.0.0/12`) for a container, or its host's address. Without it every request counts as coming from the proxy, so all wrong-token attempts share one bucket (a valid token is never blocked by it, but you lose per-client limiting). A header from any other peer is ignored.
 2. Point a tunnel at it, in `cloudflared`'s config: `ingress: - hostname: inbox.example.com, service: http://127.0.0.1:8485` and a final `service: http_status:404`. Do not expose `ndesd` on a public port; the tunnel is the only way in.
-3. Pair a phone (Mac app, Settings > Devices, or `ndes sender-config --server https://inbox.example.com --label iphone-1`), add the printed line to `/etc/ndesd/tokens`, run `sudo systemctl reload ndesd`.
-4. Tokens must be random and at least 32 bytes. `sender-config` makes them with the system's secure random generator. Never reuse one token on two devices: you could not revoke one without the other.
+3. Pair a phone from the Mac app (Settings > Devices), or by hand with `ndes device add --label iphone-1 --server https://inbox.example.com`. The phone gets its server token by approval (`--pairing`), or you add an `upload` line for a token you made to `/etc/ndesd/tokens` and run `sudo systemctl reload ndesd` (see DEPLOY.md).
+4. Tokens must be random and at least 32 bytes. Never reuse one token on two devices: you could not revoke one without the other.
+5. Pulling, listing, deleting and device management are refused through the tunnel (403) unless you set `NDESD_OWNER_VIA_PROXY=1`. The Mac should reach the server over Tailscale; the tunnel is for phones uploading.
 
 ### Docker variant
 
