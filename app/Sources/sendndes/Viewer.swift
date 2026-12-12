@@ -146,7 +146,24 @@ private final class LinkBlocker: NSObject, PDFViewDelegate {
 @MainActor
 enum ViewerPasteboard {
     private static var written: Int?
-    static func noteCopy() { written = NSPasteboard.general.changeCount }
+    static let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+    static let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+
+    /// Runs a view's own copy, then, if it put something on the pasteboard, writes it again as plain text
+    /// for this Mac only (no Universal Clipboard) and marked concealed and transient (clipboard managers
+    /// don't keep it), and notes it so lock can take it off.
+    static func copy(_ superCopy: () -> Void) {
+        let pb = NSPasteboard.general
+        let before = pb.changeCount
+        superCopy()
+        guard pb.changeCount != before else { return }
+        let text = pb.string(forType: .string) ?? ""
+        pb.prepareForNewContents(with: .currentHostOnly)
+        pb.setString(text, forType: .string)
+        pb.setData(Data(), forType: concealed)
+        pb.setData(Data(), forType: transient)
+        written = pb.changeCount
+    }
     /// Clears the pasteboard if it still holds what a viewer copied (nothing else was copied since).
     static func clearIfOurs() {
         guard let w = written else { return }
@@ -168,7 +185,7 @@ private func viewerMenu(_ extra: [(String, Selector)] = []) -> NSMenu {
 
 final class SafeTextView: NSTextView {
     override func menu(for event: NSEvent) -> NSMenu? { viewerMenu() }
-    override func copy(_ sender: Any?) { super.copy(sender); ViewerPasteboard.noteCopy() }
+    override func copy(_ sender: Any?) { ViewerPasteboard.copy { super.copy(sender) } }
     /// No dragging the selection out (a drop on Finder would write a .textClipping).
     override func dragSelection(with event: NSEvent, offset mouseOffset: NSSize, slideBack: Bool) -> Bool { false }
     override func validRequestor(forSendType sendType: NSPasteboard.PasteboardType?, returnType: NSPasteboard.PasteboardType?) -> Any? { nil }
@@ -180,7 +197,14 @@ final class SafePDFView: PDFView {
     override func menu(for event: NSEvent) -> NSMenu? {
         viewerMenu([("Zoom In", #selector(PDFView.zoomIn(_:))), ("Zoom Out", #selector(PDFView.zoomOut(_:)))])
     }
-    override func copy(_ sender: Any?) { super.copy(sender); ViewerPasteboard.noteCopy() }
+    override func copy(_ sender: Any?) { ViewerPasteboard.copy { super.copy(sender) } }
     override func validRequestor(forSendType sendType: NSPasteboard.PasteboardType?, returnType: NSPasteboard.PasteboardType?) -> Any? { nil }
     override func quickLook(with event: NSEvent) {}
+    override func showDefinition(for attrString: NSAttributedString?, at textBaselineOrigin: NSPoint) {}
+    /// Only jumps within the document run (the document was cleaned by `PDFSanitizer`; this is a second guard).
+    override func perform(_ action: PDFAction) {
+        if type(of: action) == PDFActionGoTo.self { super.perform(action) }
+    }
+    // Known limit: PDFView lets a text selection be dragged out (a drop on Finder writes a .textClipping).
+    // PDFKit has no public hook to refuse that drag without also breaking selection, so it is left as is.
 }

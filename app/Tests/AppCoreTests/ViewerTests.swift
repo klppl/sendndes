@@ -19,6 +19,7 @@ final class CaptureTests: XCTestCase {
           big) head -c 200000 /dev/zero ;;
           slow) printf 'x'; exec sleep 30 ;;
           mark) : > "$2" ;;
+          nap) sleep 1; printf ok ;;
         esac
         """
         try Data(script.utf8).write(to: URL(fileURLWithPath: path))
@@ -92,6 +93,45 @@ final class CaptureTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: marker))
     }
 
+    /// Lock, then a quick unlock that starts new work before the lock's async `terminateAll` runs: the old
+    /// running and queued jobs stop, the new ones are not touched.
+    func testLateTerminateAllSparesWorkFromAfterTheLock() async throws {
+        let r = try fakeHelper()
+        final class Pids: @unchecked Sendable { let l = NSLock(); var n = 0
+            func add() { l.lock(); n += 1; l.unlock() }
+            var count: Int { l.lock(); defer { l.unlock() }; return n } }
+        let spawned = Pids()
+        r.afterSpawn = { _ in spawned.add() }
+        func waitSpawns(_ n: Int) async throws {
+            for _ in 0..<100 where spawned.count < n { try await Task.sleep(nanoseconds: 20_000_000) }
+            XCTAssertGreaterThanOrEqual(spawned.count, n)
+        }
+        let old = Task { try await r.run(args: ["slow"], passphrase: { "pw" }, onLine: { _ in true }) }
+        try await waitSpawns(1)
+        let oldQueued = Task { try await r.run(args: ["nap"], passphrase: { "pw" }, onLine: { _ in true }) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let stop = r.terminateNow()                       // lock
+        let fresh = Task { try await r.run(args: ["nap"], passphrase: { "pw" }, onLine: { _ in true }) } // after unlock
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await r.terminateAll(upTo: stop)                  // the lock's late async part
+        let o = try await old.value
+        XCTAssertTrue(o.killedByUs)
+        do { _ = try await oldQueued.value; XCTFail("a job from before the lock ran") }
+        catch let e as HelperError { XCTAssertEqual(e, .cancelled) }
+        let f = try await fresh.value
+        XCTAssertEqual(f.exitStatus, 0)
+        XCTAssertFalse(f.killedByUs)
+
+        // A fresh job already running when the late terminateAll comes is not killed either.
+        let stop2 = r.terminateNow()
+        let running = Task { try await r.capture(args: ["nap"], passphrase: { "pw" }, into: SecureBuffer(expected: 0, limit: 64)) }
+        try await waitSpawns(3)
+        await r.terminateAll(upTo: stop2)
+        let ro = try await running.value
+        XCTAssertEqual(ro.exitStatus, 0)
+        XCTAssertFalse(ro.killedByUs)
+    }
+
     func testPassphraseGoneBeforeSpawnStopsTheJob() async throws {
         let r = try fakeHelper()
         let marker = realTemp() + "/ran"
@@ -113,11 +153,15 @@ final class CaptureTests: XCTestCase {
         XCTAssertEqual(L.range(offset: 5, length: 10, start: 0, toEnd: false, size: 100), 5..<10, "resumes at currentOffset")
         XCTAssertEqual(L.range(offset: 90, length: 0, start: 90, toEnd: true, size: 100), 90..<100)
         XCTAssertEqual(L.range(offset: 100, length: 0, start: 100, toEnd: true, size: 100), 100..<100)
-        XCTAssertNil(L.range(offset: 95, length: 10, start: 95, toEnd: false, size: 100), "past the end")
+        XCTAssertEqual(L.range(offset: 95, length: 10, start: 95, toEnd: false, size: 100), 95..<100, "a read past EOF gets what there is")
+        XCTAssertEqual(L.range(offset: 97, length: 10, start: 95, toEnd: false, size: 100), 97..<100)
+        XCTAssertNil(L.range(offset: 100, length: 10, start: 100, toEnd: false, size: 100), "starts at EOF")
+        XCTAssertEqual(L.range(offset: 100, length: 0, start: 100, toEnd: false, size: 100), 100..<100)
+        XCTAssertEqual(L.range(offset: 10, length: Int.max, start: 10, toEnd: false, size: 100), 10..<100, "overflow clamps")
         XCTAssertNil(L.range(offset: 101, length: 0, start: 101, toEnd: true, size: 100))
         XCTAssertNil(L.range(offset: -1, length: 1, start: -1, toEnd: false, size: 100))
         XCTAssertNil(L.range(offset: 0, length: 1, start: 5, toEnd: false, size: 100), "offset before start")
-        XCTAssertNil(L.range(offset: Int64.max - 1, length: Int.max, start: Int64.max - 1, toEnd: false, size: 100), "overflow")
+        XCTAssertNil(L.range(offset: Int64.max - 1, length: Int.max, start: Int64.max - 1, toEnd: false, size: 100), "far past the end")
     }
 
     /// A QuickTime reference movie (moov/rmra/rmda/rdrf with a URL) must not make the app fetch that URL.
@@ -166,6 +210,61 @@ final class CaptureTests: XCTestCase {
         let left = try XCTUnwrap(reread.page(at: 0)).annotations
         XCTAssertEqual(left.count, 1)
         XCTAssertTrue(left.first?.action is PDFActionGoTo)
+    }
+
+    /// A PDF built by hand: objects as written, with a correct xref table.
+    private func rawPDF(_ objects: [String]) -> Data {
+        var out = "%PDF-1.7\n"
+        var offsets: [Int] = []
+        for (i, o) in objects.enumerated() {
+            offsets.append(out.utf8.count)
+            out += "\(i + 1) 0 obj\n\(o)\nendobj\n"
+        }
+        let xref = out.utf8.count
+        out += "xref\n0 \(objects.count + 1)\n0000000000 65535 f \n"
+        for o in offsets { out += String(format: "%010d 00000 n \n", o) }
+        out += "trailer\n<< /Size \(objects.count + 1) /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n"
+        return Data(out.utf8)
+    }
+
+    func testPDFAdditionalActionsAttachmentsChainsAndOutlineStripped() throws {
+        let pdf = rawPDF([
+            "<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R 5 0 R 6 0 R 7 0 R] >>",
+            // A link with no /A but /AA /D (mouse down) URI: a.url and a.action are nil.
+            "<< /Type /Annot /Subtype /Link /Rect [0 0 40 40] /Border [0 0 0] /AA << /D << /S /URI /URI (http://127.0.0.1:9/aa) >> >> >>",
+            "<< /Type /Annot /Subtype /FileAttachment /Rect [50 0 70 20] /FS << /Type /Filespec /F (x.txt) >> /Name /PushPin >>",
+            // A jump inside the document with a URI chained behind it.
+            "<< /Type /Annot /Subtype /Link /Rect [80 0 120 40] /Border [0 0 0] /A << /S /GoTo /D [3 0 R /Fit] /Next << /S /URI /URI (http://127.0.0.1:9/next) >> >> >>",
+            "<< /Type /Annot /Subtype /Link /Rect [130 0 170 40] /Border [0 0 0] /A << /S /GoTo /D [3 0 R /Fit] >> >>",
+            "<< /Type /Outlines /First 9 0 R /Last 10 0 R /Count 2 >>",
+            "<< /Title (web) /Parent 8 0 R /Next 10 0 R /A << /S /URI /URI (http://127.0.0.1:9/outline) >> >>",
+            "<< /Title (jump) /Parent 8 0 R /Prev 9 0 R /A << /S /GoTo /D [3 0 R /Fit] >> >>",
+        ])
+        let doc = try XCTUnwrap(PDFDocument(data: pdf))
+        let page = try XCTUnwrap(doc.page(at: 0))
+        XCTAssertEqual(page.annotations.count, 4, "fixture parsed")
+        XCTAssertNotNil(page.annotations.first?.value(forAnnotationKey: .additionalActions), "fixture has /AA")
+        let root = try XCTUnwrap(doc.outlineRoot)
+        XCTAssertTrue(root.child(at: 0)?.action is PDFActionURL, "fixture outline has a URI")
+
+        PDFSanitizer.stripOutsideActions(doc)
+
+        let left = page.annotations
+        XCTAssertEqual(left.count, 2, "/AA link and file attachment removed: \(left.map { $0.type ?? "?" })")
+        for a in left {
+            XCTAssertNil(a.value(forAnnotationKey: .additionalActions))
+            XCTAssertTrue(type(of: try XCTUnwrap(a.action)) == PDFActionGoTo.self)
+        }
+        XCTAssertFalse(left.contains { ($0.type ?? "").contains("FileAttachment") })
+        // The chained jump is rebuilt: what is written back has no /Next and no URI anywhere.
+        let written = String(decoding: try XCTUnwrap(doc.dataRepresentation()), as: UTF8.self)
+        XCTAssertFalse(written.contains("127.0.0.1:9/next"), "the /Next URI survived")
+        XCTAssertFalse(written.contains("127.0.0.1:9/aa"))
+        XCTAssertFalse(written.contains("127.0.0.1:9/outline"))
+        XCTAssertNil(root.child(at: 0)?.action, "outline URI dropped")
+        XCTAssertTrue(root.child(at: 1)?.action is PDFActionGoTo, "outline jump kept")
     }
 
     func testViewerKinds() {

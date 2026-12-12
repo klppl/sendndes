@@ -67,14 +67,16 @@ public final class MemoryAssetLoader: NSObject, AVAssetResourceLoaderDelegate, @
     }
 
     /// The bytes still to send for a data request: from `offset` (where the request stands now) to the end
-    /// of what was asked for. Nil when any of it lies outside `0..<size` or the numbers overflow.
+    /// of what was asked for, cut off at the end of the data (a read that runs past EOF gets what there is).
+    /// Nil when the request starts at or past the end (and wants bytes), or the numbers make no sense.
     static func range(offset: Int64, length: Int, start: Int64, toEnd: Bool, size: Int) -> Range<Int>? {
-        guard start >= 0, offset >= start, offset <= Int64(size), length >= 0 else { return nil }
+        let size64 = Int64(size)
+        guard start >= 0, offset >= start, offset <= size64, length >= 0 else { return nil }
         let end: Int64
-        if toEnd { end = Int64(size) } else {
+        if toEnd { end = size64 } else {
+            guard length == 0 || start < size64 else { return nil }
             let (e, over) = start.addingReportingOverflow(Int64(length))
-            guard !over, e <= Int64(size) else { return nil }
-            end = e
+            end = over ? size64 : min(e, size64)
         }
         guard offset <= end else { return nil }
         return Int(offset)..<Int(end)
