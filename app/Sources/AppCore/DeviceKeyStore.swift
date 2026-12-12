@@ -63,8 +63,26 @@ public final class DeviceSecretBox: @unchecked Sendable {
     var isZeroForTests: Bool { withBytes { $0.allSatisfy { $0 == 0 } } }
 }
 
+/// Which keychain holds a device key (Settings says it in plain words).
+public enum DeviceKeyLocation: Equatable, Sendable {
+    /// The data-protection keychain, this device only: not in iCloud Keychain, backups or Migration Assistant.
+    case thisMacOnly
+    /// The login keychain (the fallback for builds without a keychain entitlement): never synchronized, but in
+    /// Time Machine backups of the login keychain (encrypted with the Mac login password).
+    case loginKeychain
+
+    public var label: String {
+        switch self {
+        case .thisMacOnly: return "This Mac only (not in backups)"
+        case .loginKeychain: return "Login keychain (included in Time Machine backups, protected by your Mac login password)"
+        }
+    }
+}
+
 /// Where the device secrets of vaults bound to this Mac live, one item per `bind.kid`.
 public protocol DeviceKeyStoring: AnyObject {
+    /// Which keychain holds the item for `kid`, found without reading the secret; nil if there is none.
+    func location(kid: [UInt8]) -> DeviceKeyLocation?
     /// Stores `secret` under `kid`. Throws if it could not be stored.
     func save(_ secret: DeviceSecretBox, kid: [UInt8]) throws
     /// The secret stored under `kid`, or nil (none on this Mac, or the Keychain refused).
@@ -109,6 +127,15 @@ public final class KeychainDeviceKeyStore: DeviceKeyStoring {
             s = SecItemAdd(legacy as CFDictionary, nil)
         }
         if s != errSecSuccess { throw KeychainError(status: s) }
+    }
+
+    public func location(kid: [UInt8]) -> DeviceKeyLocation? {
+        for (dp, where_) in [(true, DeviceKeyLocation.thisMacOnly), (false, .loginKeychain)] {
+            var q = base(kid, dataProtection: dp)
+            q[kSecMatchLimit as String] = kSecMatchLimitOne
+            if SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess { return where_ }
+        }
+        return nil
     }
 
     public func load(kid: [UInt8]) -> DeviceSecretBox? {

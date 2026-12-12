@@ -187,6 +187,8 @@ public final class AppModel {
     public private(set) var vaultBound: Bool?
     /// This Mac's Keychain has the device key the bound vault.json names.
     public private(set) var deviceKeyHere = false
+    /// Which keychain holds that device key (read from the Keychain, not assumed), for Settings.
+    public private(set) var deviceKeyLocation: DeviceKeyLocation?
     /// Binding needs somewhere to keep the device key.
     public var bindAvailable: Bool { deviceKeys != nil }
     public private(set) var bindBusy = false
@@ -574,8 +576,10 @@ public final class AppModel {
         if let kid = cfg?.bindKID, let s = deviceKeys?.load(kid: kid) {
             s.wipe()
             deviceKeyHere = true
+            deviceKeyLocation = deviceKeys?.location(kid: kid)
         } else {
             deviceKeyHere = false
+            deviceKeyLocation = nil
         }
     }
 
@@ -1323,7 +1327,10 @@ public final class AppModel {
     public func unlock(recoveryKey typed: String) async {
         guard lockState == .locked, !vaultPath.isEmpty else { return }
         guard !typed.contains("\n"), !typed.contains("\r") else { vaultMessage = "The recovery key can't contain line breaks."; return }
-        do { _ = try Vault(recoveryKey: typed) } catch {
+        // The canonical form (14 groups of 4, 69 bytes) goes into the key box: a typed key with extra spaces
+        // could exceed its capacity and be refused there.
+        let canonical: String
+        do { canonical = try Vault(recoveryKey: typed).recoveryKey } catch {
             vaultMessage = (error as? NdesError) == .recoveryTypo
                 ? "The recovery key has a typo (its checksum does not match)."
                 : "That is not a recovery key: it has 56 letters and digits in groups of four."
@@ -1332,7 +1339,7 @@ public final class AppModel {
         lockState = .unlocking
         vaultMessage = nil
         let gen = generation
-        keyBox.set(typed)
+        keyBox.set(canonical)
         let acc = InitAccumulator()
         do {
             let o = try await runner.run(
@@ -1351,6 +1358,7 @@ public final class AppModel {
                 return
             }
             keyBox.set(key)
+            kdfUpgradeAvailable = acc.kdfUpgradeAvailable
         } catch {
             guard gen == generation else { return }
             keyBox.set(nil)

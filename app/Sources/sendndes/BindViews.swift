@@ -17,6 +17,9 @@ struct BindSection: View {
                 set: { on in sheet = on ? .bind : .unbind }))
                 .disabled(model.lockState != .unlocked || model.sessionFromRecoveryKey || model.bindBusy
                           || (model.vaultBound == true && !model.deviceKeyHere))
+            if model.vaultBound == true, model.deviceKeyHere, let loc = model.deviceKeyLocation {
+                LabeledContent("Device key stored in") { Text(verbatim: loc.label).multilineTextAlignment(.trailing) }
+            }
             if model.vaultBound == true && !model.deviceKeyHere {
                 Text(verbatim: "This vault is bound to another Mac. Open it with the recovery key and set a new passphrase to remove the binding.")
                     .font(.callout)

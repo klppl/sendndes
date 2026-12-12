@@ -77,6 +77,10 @@ final class BindTests: XCTestCase {
         XCTAssertTrue(model.deviceKeyHere)
         XCTAssertEqual(env.deviceKeys.items.count, 1)
         XCTAssertEqual(env.deviceKeys.items.keys.first, cfg.bindKID)
+        XCTAssertEqual(model.deviceKeyLocation, .loginKeychain, "the label comes from the store, not an assumption")
+        env.deviceKeys.where_ = .thisMacOnly
+        model.refreshBinding()
+        XCTAssertEqual(model.deviceKeyLocation?.label, "This Mac only (not in backups)")
 
         model.lock()
         let spawns = watchSpawns()
@@ -219,6 +223,25 @@ final class BindTests: XCTestCase {
         XCTAssertNil(after.upgradeTarget(KDFParams.minimum))
     }
 
+    /// Review: a recovery-key unlock reports a vault below the current cost, and a key typed with extra
+    /// spaces (past the key box's 128 bytes) still unlocks: the canonical form is stored.
+    func testRecoveryUnlockOfAV1VaultWithSpacedKey() async throws {
+        let v1 = env.tmp + "/v1vault"
+        for d in ["", "/objects", "/inbox"] {
+            try FileManager.default.createDirectory(atPath: v1 + d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        try Data(contentsOf: KDFSessionTests.vectors.appendingPathComponent("vault/vault.json")).write(to: URL(fileURLWithPath: v1 + "/vault.json"))
+        try model.saveSettings(serverURL: "http://127.0.0.1:\(env.port)", token: nil, vaultPath: v1)
+        let rk = String(decoding: runTool(env.helper, ["recovery-key", "--vault=\(v1)", "--passphrase-stdin"], stdin: KDFSessionTests.v1Pass + "\n").out,
+                        as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let spaced = rk.replacingOccurrences(of: "-", with: "   -   ")
+        XCTAssertGreaterThan(spaced.utf8.count, VaultKeyBox.capacity)
+        await model.unlock(recoveryKey: spaced)
+        XCTAssertEqual(model.lockState, .unlocked, model.vaultMessage ?? "nil")
+        XCTAssertEqual(model.keyBox.get(), rk)
+        XCTAssertTrue(model.kdfUpgradeAvailable, "a 64 MiB vault must not show as Strong")
+    }
+
     func testDeviceSecretBoxWipes() {
         let b = DeviceSecretBox.random()!
         XCTAssertFalse(b.isZeroForTests)
@@ -246,7 +269,9 @@ final class KeychainDeviceKeySmokeTests: XCTestCase {
         try store.save(s, kid: kid)
         let back = try XCTUnwrap(store.load(kid: kid))
         XCTAssertTrue(back.same(as: s))
+        XCTAssertNotNil(store.location(kid: kid))
         store.remove(kid: kid)
+        XCTAssertNil(store.location(kid: kid))
         XCTAssertNil(store.load(kid: kid))
     }
 }

@@ -26,6 +26,8 @@ final class MemoryBiometric: BiometricUnlocking {
 final class MemoryDeviceKeys: DeviceKeyStoring {
     var items: [[UInt8]: Data] = [:]
     var failSave = false
+    var where_: DeviceKeyLocation = .loginKeychain
+    func location(kid: [UInt8]) -> DeviceKeyLocation? { items[kid] == nil ? nil : where_ }
     func save(_ secret: DeviceSecretBox, kid: [UInt8]) throws {
         if failSave { throw KeychainError(status: errSecIO) }
         items[kid] = secret.withBytes { Data($0) }
