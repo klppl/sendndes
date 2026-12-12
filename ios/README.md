@@ -26,12 +26,16 @@ scripts/build-ios.sh test   # SenderCore tests on macOS + unsigned builds for th
 
 1. Server: `ndesd` with pairing on (the Docker image has it), reachable from the phone at an https address with a DNS name. Any way works: for example `tailscale serve` gives `https://<host>.<tailnet>.ts.net`, or a Cloudflare tunnel ([cmd/ndesd/CLOUDFLARE.md](../cmd/ndesd/CLOUDFLARE.md)). The app only talks https.
 2. Mac: Settings > Server > type the address > Connect, and approve the code on the server's web page (once, for the Mac).
-3. Mac: Settings > Devices > name the device > Show QR code (the server's pairing window opens by itself).
-4. iPhone: open send n*des > scan the QR code from your Mac > compare the check value with the Mac > Pair. The phone shows a code; your Mac's QR window shows the same code: press Approve there. Then Test connection.
+3. Mac: Settings > Devices > name the device > Show QR code (`ndes device add`: a new device record in the vault; the server's pairing window opens by itself, for role upload).
+4. iPhone: open send n*des > scan the QR code from your Mac > compare the 16-character check value with the Mac > Pair. The phone shows a code; your Mac's QR window shows the same code: press Approve there. Then Test connection.
 
 If the camera cannot read the screen, tap "Paste pairing code instead" under the camera and paste the code from **Copy pairing code** in the Mac's QR window; the check value and approval steps are the same.
 
-No token is typed, copied or saved anywhere by you. (The older way, `ndes sender-config` without `--pair` and a tokens-file line, still works.)
+The QR code is an `ndes-sender3:` code (SPEC 6.4): the server address, the vault's inbox key, this phone's own `device_id` and its own sender key K_auth_d, the name, and a check value (64 bits of SHA-256 over all of them). It holds no server token: the phone gets an upload-only token from the server once you approve. Every file the phone seals carries its `device_id`, and the Mac files it under `Inbox/<device name>/`. Only `ndes-sender3:` codes are accepted; older codes are refused.
+
+What the phone stores: the token, the `device_id`, K_auth_d and the inbox key in the Keychain (this device only, never synced; only the token is readable before the first unlock), and the address, name and check value in `pairing.json`. Pairing again replaces all of it (the old token, `device_id` and key are deleted first). A pairing saved by an older version of the app is not migrated: it is deleted when the app starts, and you pair again.
+
+No token is typed, copied or saved anywhere by you.
 
 ## Send
 
@@ -53,14 +57,14 @@ Network: TLS 1.3 minimum, no redirects, no cookies or cache, and any authenticat
 
 ## Remove or revoke
 
-- On the phone: Settings > Remove configuration deletes the keys, the saved address, waiting files and the history.
-- On the server (what actually stops a lost phone): delete its line from the tokens file, reload, check the log. The phone still holds `k_auth`, which cannot be rotated in format v1: with a token anyone could upload files that ingest accepts as authentic. Revoking the token is what stops that.
+- On the phone: Settings > Remove configuration deletes the token, the `device_id`, the keys, the saved address, waiting files and the history.
+- A lost phone: on the Mac, revoke the device (Settings > Devices, or `ndes device revoke <name>`): from then on ingest refuses every file that phone sealed, including ones already uploaded. Also revoke its server token (the Mac's device list, or delete its line from the tokens file and reload) so it cannot fill the server.
 
 ## Status, honestly
 
 - Made by AI for one person. Model-reviewed only (two fresh AI reviewers on the server and the app, not human); no human security audit, none planned.
 - If a Cloudflare tunnel is in front, Cloudflare terminates TLS and sees the upload token, file ids, sizes and timing, never names or contents (everything is locked on the phone first).
-- `k_auth` cannot be rotated in v1. A stolen phone = remove its token line and reload.
+- Each phone has its own sender key (format v4). A stolen phone = revoke the device in the vault and its token on the server.
 - Run on the iOS Simulator (iOS 27.1, 2026-10-23): pairing against a real `ndesd`, the share extension (a link from Safari), the background upload and `ndes pull` reading the file back in the vault. The simulator has no camera, so pairing there used the paste field (now in every build, under the camera). On a real iPhone (same day): QR scan, approval and the token check were done, and the owner then tried the share sheet and the background upload there and they worked (which item types were shared was not recorded). Everything that can run on macOS also did: the payload parser (incl. a 20,000-case fuzz), URL and name rules, sealing of 0 to 90 MiB files (memory flat), the outbox state machine with a fake transport, and real uploads to a real `ndesd` that `ndes pull` then reads back byte for byte.
 
 ## What the second review changed
@@ -71,7 +75,7 @@ A fresh AI reviewer attacked the app and found 3 High and 7 Medium problems; all
 - Uploading works while the phone is locked (it needs only the address and the token); a locked Keychain is no longer mistaken for "not paired".
 - Wi-Fi only now applies at once; files are only sent to the server they were locked for; Remove configuration cancels running uploads; the app and the extension share one lock file for the outbox; text and links are not copied twice; Cancel in the share sheet really cancels; retries back off (30 s, 60 s, ... up to an hour).
 
-Open owner question (the format is frozen, so I did not change anything): the check value shown on both screens is 8 hex characters (32 bits). Someone who can get a QR code scanned could, with hours of CPU, grind a key with the same check value. Showing more digits needs no format change (the phone can compute them from the key), but the Mac's `sender-config` and QR window would show the same longer value. Say if you want that.
+The check value shown on both screens is now 16 hex characters (64 bits over every field of the code, format v4), shown on the phone in groups of four.
 
 Also yours to decide: export-compliance (`ITSAppUsesNonExemptEncryption` is now `true` in `project.yml`, since the app's job is encryption; App Store Connect will ask the follow-up export questions at upload, and the answers are yours to give), and what the phone keeps about files (see Send: no names, no exact sizes).
 

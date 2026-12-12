@@ -1,99 +1,88 @@
-import CryptoKit
 import Foundation
+import NdesCore
 
-/// What a pairing QR code holds (`ndes sender-config`): the server address, the two server keys that let the
-/// phone seal for the vault, and a token that may only upload.
+/// A pairing code from the Mac (`ndes device add`, SPEC 6.4): an `ndes-sender3:` payload, parsed and verified by
+/// NdesCore, plus the server address checked against the phone's own rules. It carries this phone's device_id and
+/// its own sender key K_auth_d, but no server token: the phone asks the server for one and the owner approves.
 public struct SenderPayload: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
-    public var description: String { "SenderPayload(\(server.host), \(label), check \(fingerprint))" }
+    public var description: String { "SenderPayload(\(server.host), \(label), device \(deviceID.hex), check \(fingerprint))" }
     public var debugDescription: String { description }
-    /// A code that carries a token made on the Mac (older flow).
-    public static let prefix = "ndes-sender1:"
-    /// A code without a token: the phone asks the server to pair and the owner approves.
-    public static let pairPrefix = "ndes-sender2:"
 
+    public let payload: PairingPayload
     public let server: ServerURL
-    public let inboxPub: [UInt8]
-    public let kAuth: [UInt8]
-    /// nil in a pairing code (version 2): the phone gets its token from the server after approval.
-    public let token: String?
-    public let label: String
-    /// First 8 hex characters of SHA-256(inbox_pub), shown on both screens so the owner can compare them.
-    public let fingerprint: String
+
+    public var label: String { payload.label }
+    public var deviceID: DeviceID { payload.deviceID }
+    public var inboxPub: [UInt8] { payload.inboxPub }
+    /// This phone's own K_auth_d. Secret.
+    public var kAuth: [UInt8] { payload.kAuth }
+    /// 16 lowercase hex characters over every field of the code. The owner compares it with the Mac's.
+    public var fingerprint: String { payload.fingerprint }
+    /// "abcd ef01 2345 6789", easier to compare by eye.
+    public var spacedFingerprint: String { Self.spaced(fingerprint) }
 
     public enum Failure: Error, Equatable, Sendable {
-        case notAPairingCode, tooLarge, badEncoding, badJSON, unsupportedVersion
-        case badField(String)
+        /// Not an `ndes-sender3:` code (the old `ndes-sender1:`/`ndes-sender2:` codes included).
+        case notAPairingCode
+        case tooLarge
+        /// Bad encoding, JSON or field.
+        case damaged
+        case unsupportedVersion
         case fingerprintMismatch
+        /// A code made without `--server`: the phone has nowhere to send to.
+        case noServer
         case badURL(ServerURL.Failure)
     }
 
-    private static let keys1: Set<String> = ["v", "url", "inbox_pub", "k_auth", "token", "label", "fp"]
-    private static let keys2: Set<String> = ["v", "url", "inbox_pub", "k_auth", "label", "fp"]
-
-    /// The same payload with the token the server gave this phone.
-    public func withToken(_ t: String) -> SenderPayload {
-        SenderPayload(server: server, inboxPub: inboxPub, kAuth: kAuth, token: t, label: label, fingerprint: fingerprint)
-    }
-
     public static func parse(_ text: String) throws -> SenderPayload {
-        try parse(text, urlParser: ServerURL.parse)
+        try parse(text, urlParser: ServerURL.parse, canonical: PairingPayload.isCanonicalURL)
     }
 
+    /// Tests only: also accepts http://127.0.0.1:port for a loopback ndesd.
     package static func parseForTests(_ text: String) throws -> SenderPayload {
-        try parse(text, urlParser: ServerURL.parseForTests)
+        try parse(text, urlParser: ServerURL.parseForTests, canonical: { _ in true })
     }
 
-    private static func parse(_ text: String, urlParser: (String) throws -> ServerURL) throws -> SenderPayload {
-        let v2 = text.hasPrefix(pairPrefix)
-        guard text.hasPrefix(prefix) || v2 else { throw Failure.notAPairingCode }
-        guard text.utf8.count <= SenderLimits.maxPayloadCharacters else { throw Failure.tooLarge }
-        let body = String(text.dropFirst(prefix.count))
-        guard let raw = base64URLDecode(body) else { throw Failure.badEncoding }
-        let obj: [String: StrictJSON.Value]
-        do { obj = try StrictJSON.parseFlatObject(raw) } catch { throw Failure.badJSON }
-        guard Set(obj.keys) == (v2 ? keys2 : keys1) else { throw Failure.badJSON }
-        guard case .int(let ver)? = obj["v"], ver == (v2 ? 2 : 1) else { throw Failure.unsupportedVersion }
-        func str(_ k: String) throws -> String {
-            guard case .string(let s)? = obj[k] else { throw Failure.badField(k) }
-            return s
-        }
-        let server: ServerURL
-        do { server = try urlParser(try str("url")) } catch let f as ServerURL.Failure { throw Failure.badURL(f) }
-        let pub = try key32(try str("inbox_pub"), "inbox_pub")
-        let auth = try key32(try str("k_auth"), "k_auth")
-        var token: String?
-        if !v2 {
-            let t = try str("token")
-            // 32 random bytes in base64url is 43 characters; longer is fine, shorter is not.
-            guard t.utf8.count >= 43, t.utf8.count <= 512,
-                  t.utf8.allSatisfy({ ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x2D || $0 == 0x5F }) else {
-                throw Failure.badField("token")
+    private static func parse(_ text: String, urlParser: (String) throws -> ServerURL, canonical: (String) -> Bool) throws -> SenderPayload {
+        var urlFailure: ServerURL.Failure?
+        let p: PairingPayload
+        do {
+            p = try PairingPayload.parse(text) { s in
+                do {
+                    let u = try urlParser(s)
+                    // The code is signed over the exact text, so only the canonical form is stored and compared.
+                    guard canonical(s), u.canonical == s else { urlFailure = .malformed; return false }
+                    return true
+                } catch let f as ServerURL.Failure {
+                    urlFailure = f
+                    return false
+                } catch {
+                    urlFailure = .malformed
+                    return false
+                }
             }
-            token = t
+        } catch let f as PairingPayload.Failure {
+            switch f {
+            case .notAPairingCode: throw Failure.notAPairingCode
+            case .tooLarge: throw Failure.tooLarge
+            case .unsupportedVersion: throw Failure.unsupportedVersion
+            case .fingerprintMismatch: throw Failure.fingerprintMismatch
+            case .badField("url"): throw Failure.badURL(urlFailure ?? .malformed)
+            case .badEncoding, .badJSON, .badField: throw Failure.damaged
+            }
         }
-        let label = try str("label")
-        guard (1...32).contains(label.utf8.count), label.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7F }) else { throw Failure.badField("label") }
-        let fp = try str("fp")
-        guard fp.utf8.count == 8, fp.utf8.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }) else { throw Failure.badField("fp") }
-        let digest = SHA256.hash(data: Data(pub))
-        let want = digest.prefix(4).map { String(format: "%02x", $0) }.joined()
-        guard fp == want else { throw Failure.fingerprintMismatch }
-        return SenderPayload(server: server, inboxPub: pub, kAuth: auth, token: token, label: label, fingerprint: fp)
+        guard !p.url.isEmpty else { throw Failure.noServer }
+        let server: ServerURL
+        do { server = try urlParser(p.url) } catch let f as ServerURL.Failure { throw Failure.badURL(f) }
+        return SenderPayload(payload: p, server: server)
     }
 
-    private static func key32(_ s: String, _ name: String) throws -> [UInt8] {
-        guard s.utf8.count == 44, let d = Data(base64Encoded: s), d.count == 32, d.base64EncodedString() == s,
-              d.contains(where: { $0 != 0 }) else { throw Failure.badField(name) }
-        return [UInt8](d)
-    }
-
-    /// Unpadded base64url only; any other character, padding or length that cannot be valid is rejected.
-    static func base64URLDecode(_ s: String) -> [UInt8]? {
-        guard !s.isEmpty, s.utf8.count % 4 != 1,
-              s.utf8.allSatisfy({ ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x2D || $0 == 0x5F }) else { return nil }
-        var t = s.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        t += String(repeating: "=", count: (4 - t.count % 4) % 4)
-        guard let d = Data(base64Encoded: t) else { return nil }
-        return [UInt8](d)
+    public static func spaced(_ fp: String) -> String {
+        var out = ""
+        for (i, c) in fp.enumerated() {
+            if i > 0 && i % 4 == 0 { out.append(" ") }
+            out.append(c)
+        }
+        return out
     }
 }

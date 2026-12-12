@@ -10,11 +10,11 @@ Do this once with your own signing team. Use a throwaway vault and a test hostna
 
 ## 1. Pair
 
-1. Mac app > Settings > Devices: device name `iphone-1` > Show QR code. Note the check value.
-2. iPhone: Scan the QR code. Allow the camera. The Confirm screen shows the host, the name and the same check value. Pair.
+1. Mac app > Settings > Devices: device name `iphone-1` > Show QR code. Note the check value (16 hex characters).
+2. iPhone: Scan the QR code. Allow the camera. The Confirm screen shows the host, the name and the same check value (in groups of four). Pair.
 3. The phone shows a code; the Mac's QR window shows the same code. Approve on the Mac. The phone says it is paired.
-4. Test connection: "Connected". Then repeat with a wrong QR (an old one after revoking, a random QR code): the app says it is not a send n*des code, nothing is saved.
-5. Remove configuration, pair again with "Paste pairing code instead" (paste the `ndes-sender2:…` text) instead of the camera: same Confirm screen and approval. Try once with Deny on the Mac: the phone must not end up paired.
+4. Test connection: "Connected". An old `ndes-sender2:` code is refused as "not a send n*des pairing code". Then repeat with a random QR code: the app says it is not a send n*des code, nothing is saved. A code for a device you revoked on the Mac still scans, but the owner must deny its approval request; files it seals anyway are refused at ingest.
+5. Remove configuration, pair again with "Paste pairing code instead" (paste the `ndes-sender3:…` text) instead of the camera: same Confirm screen and approval. Try once with Deny on the Mac: the phone must not end up paired.
 
 ## 2. Send
 
@@ -25,7 +25,7 @@ Share each of these from the share sheet and check the Mac afterwards (`ndes pul
 - 25 items at once: the first 20 queue, the rest say only 20 can be sent at once,
 - the same file twice (two different ids, both arrive).
 
-Check on the VPS: the inbox folder holds only `.inb` files (`ls /var/lib/ndesd/inbox`), the journal shows no file names, no ids, no tokens. `ndes pull` ingests them; `ndes ls` shows them under the folder `iPhone`.
+Check on the VPS: the inbox folder holds only `.inb` files (`ls /var/lib/ndesd/inbox`), the journal shows no file names, no ids, no tokens. `ndes pull` ingests them; `ndes ls` shows them under `Inbox/iphone-1/iPhone`.
 
 ## 3. Failure paths
 

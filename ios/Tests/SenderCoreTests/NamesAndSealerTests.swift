@@ -111,12 +111,14 @@ import Testing
         if n > 1000 { #expect(!itemJSON.contains(":\(n),") && !itemJSON.contains(":\(n)}")) }
         let bytes = try Data(contentsOf: outbox.sealedURL(item.id))
         #expect(Int64(bytes.count) == item.sealedSize)
-        #expect(Array(bytes.prefix(6)) == Array("NDES".utf8) + [2, 2], "magic, version 2, kind inbox")
-        #expect(bytes.count > 58 + 540)
-        // header (58 + meta_len) + padded content + one 16-byte tag per 64 KiB chunk
-        let metaLen = Int(bytes[54]) << 24 | Int(bytes[55]) << 16 | Int(bytes[56]) << 8 | Int(bytes[57])
+        #expect(Array(bytes.prefix(6)) == Array("NDES".utf8) + [3, 2], "magic, version 3, kind inbox")
+        #expect(bytes.count > 74 + 540)
+        // The sender's device_id follows the file id (SPEC 6.1).
+        #expect([UInt8](bytes[22..<38]) == Fixture().device)
+        // header (74 + meta_len) + padded content + one 16-byte tag per 64 KiB chunk
+        let metaLen = Int(bytes[70]) << 24 | Int(bytes[71]) << 16 | Int(bytes[72]) << 8 | Int(bytes[73])
         let padded = paddedSize(n)
-        #expect(bytes.count == 58 + metaLen + padded + 16 * ((padded + 65535) / 65536))
+        #expect(bytes.count == 74 + metaLen + padded + 16 * ((padded + 65535) / 65536))
         // The plaintext does not appear in what was written.
         if n >= 64 { #expect(bytes.range(of: pattern(n).prefix(64)) == nil) }
         // The file id in the header is the item id and the file name.

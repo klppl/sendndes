@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-/// Where the three secrets of a pairing live. Behind a protocol so the logic is tested with a fake.
+/// Where the secrets of a pairing live (and this phone's device_id, kept with them so nothing new sits in a plain file). Behind a protocol so the logic is tested with a fake.
 public protocol SecretStoring: AnyObject, Sendable {
     func read(_ item: SecretItem) throws -> Data?
     func write(_ item: SecretItem, _ data: Data) throws
@@ -9,14 +9,15 @@ public protocol SecretStoring: AnyObject, Sendable {
 }
 
 public enum SecretItem: String, CaseIterable, Sendable {
-    case token, kAuth = "k_auth", inboxPub = "inbox_pub"
+    case token, deviceID = "device_id", kAuth = "k_auth", inboxPub = "inbox_pub"
 }
 
 public struct SecretStoreError: Error, Equatable, Sendable { public let status: Int32 }
 
 /// Keychain items in the shared access group: never synchronizable, never leaving this device.
 /// The token is readable after the first unlock (a background upload may start while the phone is locked);
-/// the keys that seal files only while the phone is unlocked (the share extension runs in front of the owner).
+/// the device_id and the keys that seal files only while the phone is unlocked (the share extension runs in front of
+/// the owner).
 public final class KeychainSecrets: SecretStoring, @unchecked Sendable {
     private let service: String
     private let accessGroup: String?

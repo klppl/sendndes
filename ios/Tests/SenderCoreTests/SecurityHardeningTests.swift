@@ -90,7 +90,7 @@ final class LockableSecrets: SecretStoring, @unchecked Sendable {
         let configDir = dir.appendingPathComponent("config")
         let outbox = try Outbox(directory: outboxDir, files: prot)
         let store = PairingStore(directory: configDir, secrets: secrets, files: prot)
-        try store.save(SenderPayload.parse(Fixture().payload()))
+        try store.save(SenderPayload.parse(Fixture().payload()), token: testToken)
 
         let src = dir.appendingPathComponent("secret-vacation-photo.jpg")
         try pattern(250_000).write(to: src)
@@ -129,7 +129,7 @@ final class LockableSecrets: SecretStoring, @unchecked Sendable {
         let outboxDir = dir.appendingPathComponent("outbox")
         let outbox = try Outbox(directory: outboxDir, files: prot, now: { clock.now })
         let store = PairingStore(directory: dir.appendingPathComponent("config"), secrets: secrets, files: prot)
-        try store.save(SenderPayload.parse(Fixture().payload()))
+        try store.save(SenderPayload.parse(Fixture().payload()), token: testToken)
         let transport = FakeTransport()
         let coordinator = UploadCoordinator(outbox: outbox, pairings: store, transport: transport,
                                             wifiOnly: { outbox.wifiOnly() }, maxParallel: 2)
