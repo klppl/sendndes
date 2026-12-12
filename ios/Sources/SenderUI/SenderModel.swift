@@ -1,4 +1,5 @@
 import Foundation
+import NdesCore
 import Observation
 import SenderCore
 
@@ -21,6 +22,10 @@ public final class SenderModel {
     public private(set) var uploader: BackgroundUploader?
 
     public let env: SenderEnvironment
+    /// Reading the server's vault copy (only once the owner allowed this phone and gave it the key).
+    public private(set) var reader: ReaderModel!
+    /// The vault browser is on screen.
+    public var showVault = false
     private let wifi = FlagBox()
     let secrets: SecretStoring
     let outbox: Outbox
@@ -28,7 +33,11 @@ public final class SenderModel {
     private var coordinator: UploadCoordinator?
     private let files: FileProtecting = StandardFileProtection()
 
-    public init(env: SenderEnvironment, secrets: SecretStoring? = nil) throws {
+    public convenience init(env: SenderEnvironment, secrets: SecretStoring? = nil) throws {
+        try self.init(env: env, secrets: secrets, readerKeys: KeychainReaderKey())
+    }
+
+    public init(env: SenderEnvironment, secrets: SecretStoring?, readerKeys: ReaderKeyStoring) throws {
         self.env = env
         let sec = secrets ?? KeychainSecrets(accessGroup: env.keychainGroup)
         self.secrets = sec
@@ -46,6 +55,7 @@ public final class SenderModel {
         reloadPairing()
         screen = pairedInfo == nil ? .welcome : .home
         refresh()
+        reader = ReaderModel(keys: readerKeys) { [weak self] in self?.pairing }
     }
 
     /// Reads the pairing again. A phone that is still locked (a background launch) is not "not paired".
@@ -127,6 +137,20 @@ public final class SenderModel {
 
     /// A scanned QR code. Nothing is saved until the owner confirms host and check value.
     public func scanned(_ text: String) {
+        if text.hasPrefix(ReaderHandover.prefix) {
+            // The vault key for this phone, from the Mac's Settings > Devices > Give vault key…
+            pairingError = nil
+            guard pairing != nil else {
+                pairingError = "Pair this phone with your server first, then scan the vault key code."
+                screen = .welcome
+                return
+            }
+            screen = .home
+            showVault = true
+            let r = reader!
+            Task { await r.receiveKey(text) }
+            return
+        }
         do {
             screen = .confirm(try SenderPayload.parse(text))
             pairingError = nil
@@ -229,6 +253,8 @@ public final class SenderModel {
     /// sending with the old token), the old identity's queue and sealed files are deleted, then `change` writes or
     /// removes the pairing (R4-X-04). The upload session starts again afterwards for the new pairing.
     func replaceIdentity(_ change: () throws -> Void) throws {
+        // Another pairing (or none): a vault key from the old one goes. A new one is given from the Mac.
+        reader?.forget()
         let running = [uploader].compactMap { $0 } + Array(extraUploaders.values)
         uploader = nil; coordinator = nil; extraUploaders = [:]
         let env = self.env

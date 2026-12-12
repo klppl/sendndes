@@ -14,8 +14,10 @@ public protocol ReaderKeyStoring: AnyObject, Sendable {
 }
 
 /// One Keychain item: never synchronized, only on this device, only while a passcode is set, and readable only
-/// after Face ID, Touch ID or the passcode (`.userPresence`). Its own service, apart from the pairing's items,
-/// and no shared access group: the share extension never needs it. Removing the passcode deletes it (iOS).
+/// after Face ID, Touch ID or the passcode (`.userPresence`). Its own service, apart from the pairing's items.
+/// It names no access group, so iOS puts it in the app's default one (the first in its entitlements, which the
+/// share extension shares); the extension never asks for it, and reading it needs Face ID either way.
+/// Removing the passcode deletes it (iOS).
 public final class KeychainReaderKey: ReaderKeyStoring, @unchecked Sendable {
     private let service: String
 
