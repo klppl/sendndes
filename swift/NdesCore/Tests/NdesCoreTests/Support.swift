@@ -33,12 +33,32 @@ func i64(_ s: Any?) -> Int64 {
 
 var vaultVector: JSONObject { vectors["vault"] as! JSONObject }
 var vaultJSONBytes: Data { vfile("vault/vault.json") }
-var vaultV2Vector: JSONObject { vectors["vault_v2"] as! JSONObject }
-var vaultV3Vector: JSONObject { vectors["vault_v3_bound"] as! JSONObject }
+var boundVector: JSONObject { vectors["vault_bound"] as! JSONObject }
 var passphrase: String { vaultVector["passphrase"] as! String }
+var stateVectors: [JSONObject] { vectors["state"] as! [JSONObject] }
+var deviceVectors: [JSONObject] { vectors["devices"] as! [JSONObject] }
 
-/// The test vault, from VK (no Argon2), checked against vault.json.
-let testVault: Vault = try! Vault(vk: hex(vaultVector["vk"]), vaultJSON: vfile("vault/vault.json"))
+func deviceVector(_ label: String) -> JSONObject {
+    deviceVectors.first { $0["label"] as! String == label }!
+}
+
+/// The test vault, from VK (no Argon2).
+let testVault: Vault = try! Vault(vk: hex(vaultVector["vk"]))
+
+/// The state records of testvectors/state/ as candidates at their vault paths.
+var stateCandidates: [RecoveryCandidate] {
+    stateVectors.map { r in
+        let data = vfile(r["file"] as! String)
+        return RecoveryCandidate(path: r["path"] as! String) { DataInput(data) }
+    }
+}
+
+/// The state the inbox vectors are checked against.
+let testState: VaultState = {
+    let (st, skipped) = testVault.loadState(stateCandidates)
+    precondition(skipped.isEmpty)
+    return st
+}()
 
 /// Metadata exactly as stored by the vector (bypasses the writer's NFC step,
 /// for the NFD vector written "by another writer").

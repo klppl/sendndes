@@ -33,21 +33,26 @@ import Testing
     func sealIngestRoundTrip(_ n: Int) throws {
         let plain = pattern(n, seed: 99)
         let inb = DataOutput()
-        let id = try testVault.makeInboxSealer().seal(plaintext: TrickleInput(plain), metadata: meta(n), to: inb)
-        let inboxID = try FileID(inboxPath: id.inboxPath)
+        let phone = try DeviceID(hex: deviceVector("phone")["device_id"] as! String)
+        let id = try testVault.makeInboxSealer(deviceID: phone).seal(plaintext: TrickleInput(plain), metadata: meta(n), to: inb)
+        let inboxID = try FileID(inboxPath: id.inboxName)
+        #expect(inb.data.count == expectedLength(n) - 86 + 74)
 
         let direct = DataOutput()
-        try testVault.openInbox(DataInput(inb.data), expected: inboxID).decryptAll(to: direct)
+        try testVault.openInbox(DataInput(inb.data), expected: inboxID, state: testState).decryptAll(to: direct)
         #expect(direct.data == plain)
 
         let obj = DataOutput()
-        try testVault.ingest(inbox: DataInput(inb.data), expected: inboxID, to: obj)
-        let objID = try FileID(objectPath: id.objectPath)
+        let r = try testVault.ingest(inbox: DataInput(inb.data), expected: inboxID, state: testState, to: obj)
+        let objID = try FileID(objectPath: testVault.ingestID(inboxID).objectPath)
+        #expect(r.objectID == objID)
         let out = DataOutput()
-        #expect(try testVault.decryptObject(DataInput(obj.data), expected: objID, to: out) == (try meta(n)))
+        let m = try testVault.decryptObject(DataInput(obj.data), expected: objID, to: out)
+        #expect(m == (try Metadata(name: "file-\(n).bin", dir: "Inbox/phone/Round/Trip", mtime: Int64.max - 1,
+                                   mime: "application/octet-stream", rev: 1, size: Int64(n))))
         #expect(out.data == plain)
         #expect(try testVault.compareIngested(inbox: DataInput(inb.data), existingObject: DataInput(obj.data),
-                                              expected: inboxID) == .alreadyIngested)
+                                              expected: inboxID, state: testState) == .alreadyIngested)
     }
 
     @Test func freshRandomnessEveryWrite() throws {
@@ -62,7 +67,8 @@ import Testing
 
     @Test func inboxSealRequiresRev1() throws {
         let m = try Metadata(name: "x", dir: "", mtime: 0, mime: "", rev: 2, size: 0)
-        #expect(errorClass { _ = try testVault.makeInboxSealer().seal(plaintext: DataInput(Data()), metadata: m, to: DiscardOutput()) } == "metadata")
+        let d = try DeviceID(hex: deviceVector("phone")["device_id"] as! String)
+        #expect(errorClass { _ = try testVault.makeInboxSealer(deviceID: d).seal(plaintext: DataInput(Data()), metadata: m, to: DiscardOutput()) } == "metadata")
     }
 
     @Test func wrongExpectedIDIsPathError() throws {
@@ -106,7 +112,7 @@ import Testing
         var fk = try testVault.unwrapFK(header)
         let keys = FileKeys(fk: fk)
         fk = keys.fk
-        let blob = try sealMetadata(meta(5000), key: keys.meta, fileID: expected)
+        let blob = try sealMetadata(meta(5000), key: keys.meta, kind: .object, fileID: expected)
         var bad = [UInt8](valid.data)
         bad.replaceSubrange(86..<(86 + blob.count), with: blob)
         #expect(decrypt(Data(bad)) == "malformed")

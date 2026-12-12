@@ -3,8 +3,11 @@ import Foundation
 
 enum Format {
     static let magic: [UInt8] = Array("NDES".utf8)
-    /// Object and inbox files (SPEC 5.1, 6.1). vault.json has its own "v", which stays 1.
-    static let version: UInt8 = 0x02
+    /// Object, inbox and state-record files (SPEC 4.8, 5.1, 6.1). Any other
+    /// version is unsupported; vault.json has its own "v" (4).
+    static let version: UInt8 = 0x03
+    /// magic | version | kind | id: the AAD of wrapped_fk, meta_blob and records.
+    static let prefixSize = 22
     /// Content padding (SPEC 5.3): every file stores at least this many plaintext bytes.
     static let minPadded: Int64 = 4096
     static let maxPlaintextSize: Int64 = 1 << 60
@@ -18,9 +21,31 @@ enum Format {
 enum FileKind: UInt8 {
     case object = 0x01
     case inbox = 0x02
+    case record = 0x03
 
-    /// Bytes before meta_blob: 86 for objects, 58 for inbox files.
-    var fixedHeaderLength: Int { self == .object ? 86 : 58 }
+    /// Bytes before meta_blob: 86 for objects, 74 for inbox files.
+    var fixedHeaderLength: Int {
+        switch self {
+        case .object: return 86
+        case .inbox: return 74
+        case .record: preconditionFailure("a state record has no meta_blob")
+        }
+    }
+}
+
+/// magic | version | kind | id (22 bytes), the header prefix and AAD (SPEC 4.8, 5.1).
+func headerPrefix(_ kind: FileKind, _ id: FileID) -> [UInt8] {
+    Format.magic + [Format.version, kind.rawValue] + id.bytes
+}
+
+/// Checks magic, version and kind of a 22-byte-or-longer header, in that
+/// order (SPEC 5.1), and returns its id.
+func checkPrefix(_ b: [UInt8], kind: FileKind) throws -> FileID {
+    precondition(b.count >= Format.prefixSize)
+    guard b.copy(from: 0, count: 4) == Format.magic else { throw NdesError.malformed("bad magic") }
+    guard b[4] == Format.version else { throw NdesError.unsupported("format version \(b[4])") }
+    guard b[5] == kind.rawValue else { throw NdesError.malformed("wrong kind \(b[5])") }
+    return FileID(bytes: b.copy(from: 6, count: 16))
 }
 
 // MARK: - Padding (SPEC 5.3)
@@ -116,12 +141,12 @@ struct FileHeader {
     let metaBlob: [UInt8]
     let layout: ChunkLayout
 
-    /// magic | version | kind | file_id (22 bytes).
-    var wrapAAD: [UInt8] { fixed.copy(from: 0, count: 22) }
+    /// magic | version | kind | file_id (22 bytes): the AAD of wrapped_fk and meta_blob.
+    var prefix: [UInt8] { fixed.copy(from: 0, count: Format.prefixSize) }
     var wrapNonce: [UInt8] { precondition(kind == .object); return fixed.copy(from: 22, count: 12) }
     var wrappedFK: [UInt8] { precondition(kind == .object); return fixed.copy(from: 34, count: 48) }
-    var ephPub: [UInt8] { precondition(kind == .inbox); return fixed.copy(from: 22, count: 32) }
-    var metaAAD: [UInt8] { NdesCore.metaAAD(fileID) }
+    var deviceID: DeviceID { precondition(kind == .inbox); return DeviceID(bytes: fixed.copy(from: 22, count: 16)) }
+    var ephPub: [UInt8] { precondition(kind == .inbox); return fixed.copy(from: 38, count: 32) }
 
     /// Reads and checks the header and meta_blob, and runs the structural
     /// check, leaving `input` at the first chunk. Nothing is decrypted.
@@ -129,28 +154,21 @@ struct FileHeader {
         let total = try input.totalLength()
         let fixedLen = kind.fixedHeaderLength
         let fixed = try input.readFull(fixedLen)
-        guard fixed.count >= 4, fixed.copy(from: 0, count: 4) == Format.magic else {
-            throw NdesError.malformed("bad magic")
-        }
-        guard fixed.count >= 5 else { throw NdesError.malformed("truncated header") }
-        guard fixed[4] == Format.version else { throw NdesError.unsupported("format version \(fixed[4])") }
-        guard fixed.count >= 6 else { throw NdesError.malformed("truncated header") }
-        guard fixed[5] == kind.rawValue else { throw NdesError.malformed("wrong kind \(fixed[5])") }
-        guard fixed.count == fixedLen else { throw NdesError.malformed("truncated header") }
+        guard fixed.count == fixedLen else { throw NdesError.malformed("file ends early") }
+        let id = try checkPrefix(fixed, kind: kind)
 
         let metaLen = Int(fixed.readU32BE(at: fixedLen - 4))
         guard metaLen >= Format.metaLenMin, metaLen <= Format.metaLenMax, (metaLen - 28) % 512 == 0 else {
             throw NdesError.malformed("meta_len out of bounds")
         }
 
-        let id = FileID(bytes: fixed.copy(from: 6, count: 16))
+        let metaBlob = try input.readExactly(metaLen, what: "meta_blob")
         guard constantTimeEqual(id.bytes, expected.bytes) else {
             throw NdesError.path("header file_id does not match the file name")
         }
 
         let headerLen = try checkedAdd(Int64(fixedLen), Int64(metaLen))
         let layout = try ChunkLayout(ctTotal: checkedSub(total, headerLen))
-        let metaBlob = try input.readExactly(metaLen, what: "meta_blob")
         return FileHeader(kind: kind, fileID: id, fixed: fixed, metaLen: metaLen, metaBlob: metaBlob, layout: layout)
     }
 
@@ -161,20 +179,16 @@ struct FileHeader {
 
     func openMetadataBytes(_ kMeta: SymmetricKey) throws -> Data {
         try AEAD.open(metaBlob.copy(from: 12, count: metaLen - 12), key: kMeta,
-                      nonce: metaBlob.copy(from: 0, count: 12), aad: metaAAD, what: "meta_blob")
+                      nonce: metaBlob.copy(from: 0, count: 12), aad: prefix, what: "meta_blob")
     }
 }
 
-/// magic | version | file_id (21 bytes; kind deliberately excluded).
-func metaAAD(_ id: FileID) -> [UInt8] {
-    Format.magic + [Format.version] + id.bytes
-}
-
-/// meta_blob = nonce | ChaCha20-Poly1305(K_meta, nonce, meta_aad, padded metadata).
-func sealMetadata(_ m: Metadata, key: SymmetricKey, fileID: FileID) throws -> [UInt8] {
+/// meta_blob = nonce | ChaCha20-Poly1305(K_meta, nonce, padded metadata,
+/// AAD = the 22-byte header prefix, kind included, SPEC 5.1).
+func sealMetadata(_ m: Metadata, key: SymmetricKey, kind: FileKind, fileID: FileID) throws -> [UInt8] {
     let padded = try m.paddedPlaintext()
     let nonce = Random.bytes(12, for: .metaNonce)
-    return nonce + AEAD.seal(padded, key: key, nonce: nonce, aad: metaAAD(fileID))
+    return nonce + AEAD.seal(padded, key: key, nonce: nonce, aad: headerPrefix(kind, fileID))
 }
 
 // MARK: - Chunk streams
@@ -325,7 +339,7 @@ public final class ObjectReader {
 
 extension Vault {
     func unwrapFK(_ h: FileHeader) throws -> SymmetricKey {
-        var fk = try AEAD.open(h.wrappedFK, key: kWrap, nonce: h.wrapNonce, aad: h.wrapAAD, what: "wrapped_fk")
+        var fk = try AEAD.open(h.wrappedFK, key: kWrap, nonce: h.wrapNonce, aad: h.prefix, what: "wrapped_fk")
         defer { wipe(&fk) }
         return SymmetricKey(data: fk)
     }
@@ -357,7 +371,7 @@ extension Vault {
         let fileID = FileID(bytes: Random.bytes(16, for: .fileID))
         var fkRaw = Random.bytes(32, for: .fk)
         let keys = FileKeys(fk: takeKey(&fkRaw))
-        let metaBlob = try sealMetadata(metadata, key: keys.meta, fileID: fileID)
+        let metaBlob = try sealMetadata(metadata, key: keys.meta, kind: .object, fileID: fileID)
         try output.write(Data(objectHeader(fileID: fileID, fk: keys.fk, metaLen: metaBlob.count)))
         try output.write(Data(metaBlob))
         try encryptChunks(from: plaintext, size: metadata.size, key: keys.content, fileID: fileID, to: output)
@@ -366,7 +380,7 @@ extension Vault {
 
     /// The 86 fixed header bytes, with FK wrapped under K_wrap with a fresh nonce.
     func objectHeader(fileID: FileID, fk: SymmetricKey, metaLen: Int) -> [UInt8] {
-        var h = Format.magic + [Format.version, FileKind.object.rawValue] + fileID.bytes
+        var h = headerPrefix(.object, fileID)
         let wrapNonce = Random.bytes(12, for: .fkWrapNonce)
         let wrapped = fk.withUnsafeBytes { AEAD.seal($0, key: kWrap, nonce: wrapNonce, aad: h) }
         h += wrapNonce

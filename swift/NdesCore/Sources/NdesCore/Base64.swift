@@ -75,4 +75,30 @@ enum Base64 {
         }
         return out
     }
+
+    /// RFC 4648 base64url without padding (the pairing payload, SPEC 6.4).
+    static func encodeURLUnpadded(_ data: [UInt8]) -> String {
+        var out = [UInt8]()
+        for c in encode(data).utf8 where c != UInt8(ascii: "=") {
+            out.append(c == UInt8(ascii: "+") ? UInt8(ascii: "-") : c == UInt8(ascii: "/") ? UInt8(ascii: "_") : c)
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// Canonical unpadded base64url (unused trailing bits zero), or nil.
+    static func decodeURLUnpadded(_ c: [UInt8]) -> [UInt8]? {
+        guard c.count % 4 != 1 else { return nil }
+        var std = [UInt8]()
+        std.reserveCapacity(c.count + 2)
+        for ch in c {
+            switch ch {
+            case UInt8(ascii: "+"), UInt8(ascii: "/"), UInt8(ascii: "="): return nil
+            case UInt8(ascii: "-"): std.append(UInt8(ascii: "+"))
+            case UInt8(ascii: "_"): std.append(UInt8(ascii: "/"))
+            default: std.append(ch)
+            }
+        }
+        while std.count % 4 != 0 { std.append(UInt8(ascii: "=")) }
+        return decodeCanonical(std)
+    }
 }
