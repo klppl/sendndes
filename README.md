@@ -41,8 +41,8 @@ An optional **inbox server** lets your other devices send files into the vault. 
 | Piece | What it does |
 |---|---|
 | **Mac app** | Create, unlock and browse the vault. In-memory viewer, auto-lock and optional Touch ID on provisioned builds. Seals uploads while unlocked and pulls in what the inbox received. |
-| **iPhone app** | Send-only. Share photos and files from any app; they are encrypted on the phone. |
-| **Inbox server** (`ndesd`) | The drop box. Runs in Docker or as a Linux binary. |
+| **iPhone app** | Share photos and files from any app; they are encrypted on the phone. Optionally reads the vault from the server, if you allow it. |
+| **Inbox server** (`ndesd`) | The drop box. Runs in Docker or as a Linux binary. Optionally keeps an encrypted copy of the vault for phones you allow to read (`NDESD_STORAGE=vault`). |
 | **CLI** (`ndes`) | Everything the Mac app does, plus verify, recover, change passphrase, and pair, list and revoke sender devices (`ndes device`). |
 
 ## Get started
@@ -70,6 +70,7 @@ The [guide](https://klppl.github.io/sendndes/guide/) covers each step with scree
 - **Format v4:** vaults made by 0.1.6 or earlier are not readable by this version; create a fresh vault.
 - **Not protected:** malware on an unlocked device, a weak passphrase, losing both passphrase and recovery key, or a host deleting files or rolling them back.
 
+- **Optional:** *A vault copy on the server* (`NDESD_STORAGE=vault`, or Storage on the admin page). The Mac uploads the vault, still encrypted, and phones you allow (Settings → Devices → *Can read the vault*, then *Give vault key…*) can browse and stream it. The server still holds no key, but it then sees the vault's file count, sizes and which files a phone opens, and a phone with the key can read everything. See [SECURITY.md](SECURITY.md#the-vault-copy-on-the-server-optional).
 - **Optional:** *Bind vault to this Mac* (Settings → Security) adds a secret from this Mac's Keychain to the passphrase, so a copy of the vault folder can't be attacked by guessing passphrases. Elsewhere, only the recovery key opens it. When setting a new passphrase after recovery, you can bind it to this Mac in the same write. See [SECURITY.md](SECURITY.md).
 
 Argon2id for the passphrase, ChaCha20-Poly1305 for content, X25519 for inbox uploads. Full threat model: [SPEC.md §7](SPEC.md).

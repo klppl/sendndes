@@ -45,3 +45,14 @@ The user is a single owner who works in digital forensics. Assume the adversary 
 - The Mac and iPhone are the trusted computing base while unlocked.
 - Cloudflare is **not** trusted with plaintext, names or long-lived credentials that grant more than upload. If that cannot hold, the deployment should be Tailscale-only.
 - The VPS is trusted for availability only. It holds ciphertext and token hashes, and never K_auth or plaintext.
+
+## Storage mode vault (SPEC 8.1, added December 2026)
+
+With `NDESD_STORAGE=vault` the server also keeps a copy of the vault, and phones the owner allows can read it. This changes the model in four ways:
+
+- **D becomes A as well.** The VPS (its disk, process and backups, the hoster's snapshots) now holds the vault's ciphertext, `vault.json` and the state records, not only sealed uploads. Everything adversary A can learn, D can now learn too, from one place: file count, padded sizes, change times. D also sees which files a reader opens and which byte ranges it streams. Contents, names and folders stay protected by VK, and `vault.json` by the passphrase KDF, as on any vault host.
+- **D can roll back and omit for readers.** The server can show a reader an older vault, drop files, or drop tombstones so that a deleted file reappears on the phone. Non-goal 4 already covers this; the reader has no freshness check. The Mac's vault stays the master copy, and push never reads from the server.
+- **A reader phone holds VK.** Without read access a phone only seals (it holds no key that reads anything). A reader keeps VK in a Keychain item that is this-device-only, requires a passcode to exist (`WhenPasscodeSetThisDeviceOnly`) and needs Face ID, Touch ID or the passcode for every read (`.userPresence`). In memory it lives only while the vault browser is open, and is dropped when the app goes to the background. Against **B-off** and **B-AFU** the key is protected by the Secure Enclave and the passcode. An examiner who has the passcode, or the unlocked phone in hand, can read the whole vault, and every older copy of it. Taking read access away on the server does not take back a key already on the phone; only a new vault does.
+- **Decrypted files on the phone.** The viewer decrypts into memory only (images, PDFs, text) or streams through AVAssetResourceLoader (audio, video). Nothing is written to disk and nothing is handed to another app, so the phone has no recents, thumbnails or QuickLook cache from it. iOS can still keep parts of app memory in swap and in a crash log, and a screenshot or a screen recording made by the person is outside the app's control.
+
+Reader routes are owner routes: by default a phone can read only over Tailscale or the home network, never from the public internet. The key handover (SPEC 8.1) sends VK through the server only encrypted under a transfer key that travels in a QR code from the Mac's screen to the phone's camera; the server never sees it.

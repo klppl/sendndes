@@ -31,6 +31,9 @@ services:
     # environment:
     #   # Optional: the admin password (10+ characters). Skips the setup code; the page can't change it.
     #   NDESD_ADMIN_PASSWORD: "choose a long password"
+    #   # What the server keeps: inbox (default) or vault, which also keeps an encrypted copy of your vault that
+    #   # the Mac uploads and phones you allow can read. Set here, the admin page can't change it.
+    #   NDESD_STORAGE: "vault"
     #   # Days an uploaded file may wait in the inbox before it is deleted (default 30).
     #   NDESD_MAX_INBOX_AGE_DAYS: "30"
     #   # Only with a public tunnel or proxy (Cloudflare Tunnel) in front:

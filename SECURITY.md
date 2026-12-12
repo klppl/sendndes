@@ -64,6 +64,18 @@ Deleting the copy does not undo what the other app and macOS record while it is 
 
 Copies opened by builds before 0.2.0 used the real file name, so older recents entries can contain it. To clear them, use the other app's File > Open Recent > Clear Menu, and the Apple menu > Recent Items > Clear Menu.
 
+## The vault copy on the server (optional)
+
+Off by default. With `NDESD_STORAGE=vault` (or Storage on the server's admin page) the server also keeps a copy of the vault that the owner's Mac uploads (`ndes push`), so phones you allow can read it ([SPEC.md §8.1](SPEC.md)). The copy is the vault's own encrypted files: the server never holds a key and can't read contents, names or folders.
+
+What it does give the server, and anyone with its disk or backups: the number of files, their padded sizes and change times, which files a phone opens, and which parts of a video it streams. It can also show a phone an older vault, hide files, or make a deleted file reappear (rollback is not protected, SPEC §7). Your Mac's vault stays the master copy. Keep a backup of it somewhere other than the server.
+
+A phone reads only after you allow it (Mac app: Settings > Devices > "Can read the vault"; or the admin page) and give it the vault key (Give vault key…, a one-time QR code that works for 2 minutes). The key travels through the server only encrypted under a key that is in the QR code. On the phone it stays in the Keychain, on that device only, and needs Face ID or the passcode each time the vault opens; it is dropped from memory when the app goes to the background. Files open in memory only and are never handed to another app.
+
+**A phone with the vault key can read the whole vault**, like the recovery key. Someone who has the phone and its passcode can too. Unticking "Can read the vault" stops the server from serving the phone, but does not take back the key; "Forget the vault key" on the phone deletes it there. If a reader phone is lost, untick it, remove its server token, and treat the vault key as exposed: only a new vault replaces it.
+
+By default reading works only over Tailscale or your own network (vault routes are owner routes, SPEC §8).
+
 ## In scope
 
 Anything that breaks what [SPEC.md §7](SPEC.md) promises, for example:
@@ -71,6 +83,8 @@ Anything that breaks what [SPEC.md §7](SPEC.md) promises, for example:
 - reading file contents, names or folder structure without the passphrase or recovery key
 - tampering with a vault or an inbox upload without it being detected
 - the inbox server, or anyone who only has an upload token, reading files or getting the vault to accept an upload
+- a device without read access, or a reader with the wrong label, reading the vault copy or collecting another device's vault key
+- the server learning the vault key from a key handover
 - a revoked device, or a replay of a deleted file, getting an upload accepted
 - pairing or token handling that lets an unapproved device connect
 
