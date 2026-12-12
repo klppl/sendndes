@@ -51,9 +51,11 @@ func TestBindNeedsTheRecoveryKey(t *testing.T) {
 		t.Fatalf("another vault's key: %s", r.stdout)
 	}
 	typo := []byte(v.recoveryKey)
-	typo[0] ^= 'A' ^ 'B'
-	if typo[0] == v.recoveryKey[0] {
-		t.Fatal("no typo")
+	// Swap the first character for another one of the base32 alphabet (a XOR could leave it, e.g. 'C' -> '@').
+	if typo[0] == 'A' {
+		typo[0] = 'B'
+	} else {
+		typo[0] = 'A'
 	}
 	r = fails(t, v.bind(s, string(typo), "--json"))
 	if !strings.Contains(r.stdout, `"code":"recovery-typo"`) {
