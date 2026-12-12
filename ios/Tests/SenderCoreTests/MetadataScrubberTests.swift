@@ -96,6 +96,23 @@ struct MetadataScrubberTests {
         #expect(!FileManager.default.fileExists(atPath: output.path))
     }
 
+    @Test(arguments: [
+        ("FLV", [0x46, 0x4c, 0x56, 1] as [UInt8]),
+        ("ASF", [0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11]),
+        ("MPEG-PS", [0, 0, 1, 0xba]),
+        ("MPEG-TS", [0x47] + Array(repeating: 0, count: 187) + [0x47]),
+        ("Ogg", Array("OggS".utf8)),
+    ])
+    func extensionlessUnsupportedMediaDeclaredAsDataFailsClosed(fixture: (String, [UInt8])) async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let input = directory.appendingPathComponent("attachment")
+        try Data(fixture.1).write(to: input)
+        await #expect(throws: MetadataScrubber.Failure.cannotScrub, "\(fixture.0)") {
+            try await MetadataScrubber.scrub(input, type: .data, into: directory)
+        }
+    }
+
     @Test func extensionlessWebPDeclaredAsDataFailsClosed() async throws {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
