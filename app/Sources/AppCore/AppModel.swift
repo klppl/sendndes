@@ -11,6 +11,32 @@ final class PassphraseBox: @unchecked Sendable {
     func set(_ v: String?) { lock.lock(); value = v; lock.unlock() }
 }
 
+/// Holds the vault key (VK in recovery-key form) between unlock and lock: the session key that every helper
+/// job gets on stdin (`--vault-key-stdin`), so Argon2id runs once per unlock and not once per job (SPEC 4.6).
+/// Kept as bytes so lock can overwrite them; each job gets a short-lived String copy for the pipe.
+final class VaultKeyBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var bytes: [UInt8]?
+    func get() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return bytes.map { String(decoding: $0, as: UTF8.self) }
+    }
+    func set(_ key: String?) {
+        lock.lock(); defer { lock.unlock() }
+        wipe()
+        bytes = key.map { Array($0.utf8) }
+    }
+    private func wipe() {
+        guard var b = bytes else { return }
+        b.withUnsafeMutableBufferPointer { p in
+            guard let base = p.baseAddress else { return }
+            memset_s(base, p.count, 0, p.count)
+        }
+        bytes = nil
+    }
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return bytes != nil }
+}
+
 public enum LockState: Equatable { case noFolder, locked, unlocking, unlocked }
 
 @MainActor @Observable
@@ -143,6 +169,7 @@ public final class AppModel {
     private let biometric: BiometricUnlocking?
     private let tempBase: String?
     private let box = PassphraseBox()
+    let keyBox = VaultKeyBox()  // internal for tests
     private var generation = 0
 
     let routeGuard: RouteGuard
@@ -394,8 +421,8 @@ public final class AppModel {
         let lines = LineCollector()
         do {
             let o = try await runner.run(
-                args: ["recovery-key", "--passphrase-stdin", "--vault=\(vaultPath)"],
-                passphrase: { [box] in box.get() },
+                args: ["recovery-key", "--vault-key-stdin", "--vault=\(vaultPath)"],
+                passphrase: { [keyBox] in keyBox.get() },
                 onLine: { lines.add($0) })
             guard !o.outputViolation, o.exitStatus == 0, lines.values.count == 1,
                   InitAccumulator.plausibleKey(lines.values[0]) else {
@@ -533,10 +560,10 @@ public final class AppModel {
 
     // MARK: Add device
 
-    /// The helper's arguments for a pairing. Nothing secret goes on the command line: the passphrase is
+    /// The helper's arguments for a pairing. Nothing secret goes on the command line: the vault key is
     /// written to the helper's stdin, and the payload comes back on its stdout.
     static func senderConfigArguments(vault: String, server: String, label: String) -> [String] {
-        ["sender-config", "--json", "--passphrase-stdin", "--pair", "--vault=\(vault)", "--server=\(server)", "--label=\(label)"]
+        ["sender-config", "--json", "--vault-key-stdin", "--pair", "--vault=\(vault)", "--server=\(server)", "--label=\(label)"]
     }
 
     /// Makes the QR payload for a phone (`ndes sender-config --pair`): the server address and the vault's public
@@ -567,7 +594,7 @@ public final class AppModel {
         do {
             let o = try await runner.run(
                 args: Self.senderConfigArguments(vault: vaultPath, server: server, label: label),
-                passphrase: { [box] in box.get() },
+                passphrase: { [keyBox] in keyBox.get() },
                 onLine: { acc.feed($0) })
             guard gen == generation else { return false }
             guard !o.outputViolation, o.exitStatus == 0, let p = acc.result(label: label, server: server, expires: expires) else {
@@ -609,8 +636,8 @@ public final class AppModel {
         let acc = VerifyAccumulator()
         do {
             let o = try await runner.run(
-                args: ["verify", "--passphrase-stdin", "--vault=\(vaultPath)"],
-                passphrase: { [box] in box.get() },
+                args: ["verify", "--vault-key-stdin", "--vault=\(vaultPath)"],
+                passphrase: { [keyBox] in keyBox.get() },
                 onLine: { acc.feed($0) })
             guard gen == generation else { return }
             verifying = false
@@ -646,10 +673,11 @@ public final class AppModel {
         defer { if gen == generation { changingPassphrase = false } }
         let lines = LineCollector()
         do {
-            // The helper reads the current passphrase, then the new one twice, one per line.
+            // The helper reads the vault key (the current passphrase was checked above), then the new
+            // passphrase, one per line.
             let o = try await runner.run(
-                args: ["passwd", "--passphrase-stdin", "--vault=\(vaultPath)"],
-                passphrase: { "\(held)\n\(new)\n\(new)" },
+                args: ["passwd", "--vault-key-stdin", "--vault=\(vaultPath)"],
+                passphrase: { [keyBox] in keyBox.get().map { "\($0)\n\(new)" } },
                 onLine: { lines.add($0) })
             guard gen == generation else { return false }
             guard !o.outputViolation, o.exitStatus == 0, lines.values == ["Passphrase changed."] else {
@@ -704,9 +732,9 @@ public final class AppModel {
             var failure: String?
             do {
                 let o = try await runner.run(
-                    args: ["add", "--json", "--passphrase-stdin", "--vault=\(vaultPath)",
+                    args: ["add", "--json", "--vault-key-stdin", "--vault=\(vaultPath)",
                            "--name=\(spec.name)", "--dir=\(spec.dir)", "--", spec.url.path],
-                    passphrase: { [box] in box.get() },
+                    passphrase: { [keyBox] in keyBox.get() },
                     onLine: { acc.feed($0) })
                 if o.outputViolation { failure = "The helper produced unexpected output." }
                 else if !acc.succeeded { failure = Self.message(forAddError: acc.errorCode) }
@@ -756,13 +784,15 @@ public final class AppModel {
     private func get(_ e: FileEntry, to path: String) async -> String? {
         do {
             let o = try await runner.run(
-                args: ["get", "--passphrase-stdin", "--vault=\(vaultPath)", "-o=\(path)", "--", e.id],
-                passphrase: { [box] in box.get() }, onLine: { _ in true })
+                args: ["get", "--vault-key-stdin", "--vault=\(vaultPath)", "-o=\(path)", "--", e.id],
+                passphrase: { [keyBox] in keyBox.get() }, onLine: { _ in true })
             if o.exitStatus == 0 && !o.outputViolation && !o.killedByUs { return nil }
             if o.killedByUs { return "Locked." }
             let last = String(decoding: o.stderrTail, as: UTF8.self).split(separator: "\n").last.map(String.init) ?? ""
             switch last {
             case "ndes: wrong passphrase or altered vault.json": return "Wrong passphrase."
+            case "ndes: wrong recovery key or altered vault.json", "ndes: vault.json has been altered":
+                return "vault.json changed since the vault was unlocked. Lock and unlock again."
             case "ndes: the output file already exists (use --force to replace it)": return "A file with that name already exists."
             case "ndes: refusing to write inside the vault directory; choose another output location with -o":
                 return "Choose a folder outside the vault."
@@ -827,8 +857,8 @@ public final class AppModel {
         let outcome: HelperOutcome
         do {
             outcome = try await runner.capture(
-                args: ["get", "--passphrase-stdin", "--vault=\(vaultPath)", "-o=-", "--unverified-stream", "--", e.id],
-                passphrase: { [box] in box.get() }, into: buf)
+                args: ["get", "--vault-key-stdin", "--vault=\(vaultPath)", "-o=-", "--unverified-stream", "--", e.id],
+                passphrase: { [keyBox] in keyBox.get() }, into: buf)
         } catch {
             buf.wipe()
             if gen == generation { openMessage = Self.message(for: error) }
@@ -843,6 +873,8 @@ public final class AppModel {
             } else {
                 let last = String(decoding: outcome.stderrTail, as: UTF8.self).split(separator: "\n").last.map(String.init) ?? ""
                 openMessage = last == "ndes: wrong passphrase or altered vault.json" ? "Wrong passphrase."
+                    : last == "ndes: wrong recovery key or altered vault.json" || last == "ndes: vault.json has been altered"
+                    ? "vault.json changed since the vault was unlocked. Lock and unlock again."
                     : "The file could not be decrypted and checked (exit \(outcome.exitStatus)). Verify the vault."
             }
             return nil
@@ -886,6 +918,13 @@ public final class AppModel {
         vaultMessage = nil
         let gen = generation
         box.set(passphrase)
+        if let m = await openSession(generation: gen) {
+            guard gen == generation else { return } // locked meanwhile
+            box.set(nil)
+            lockState = .locked
+            vaultMessage = m
+            return
+        }
         let r = await runListing()
         guard gen == generation else { return } // locked meanwhile
         switch r {
@@ -896,13 +935,36 @@ public final class AppModel {
             Task { await self.updateServerKeysFromVault() }
         case .success(let res):
             box.set(nil)
+            keyBox.set(nil)
             lockState = .locked
             vaultMessage = Self.message(forListingError: res.errorCode)
         case .failure(let m):
             box.set(nil)
+            keyBox.set(nil)
             lockState = .locked
             vaultMessage = m
         }
+    }
+
+    /// Runs Argon2id once for this unlock: the helper unlocks with the passphrase (and raises vault.json's KDF
+    /// cost if it is below the current default, SPEC 4.6) and hands back the vault key, which every later job
+    /// of this session gets instead of the passphrase. Returns an error message, or nil once the key is held.
+    private func openSession(generation gen: Int) async -> String? {
+        let acc = InitAccumulator()
+        do {
+            let o = try await runner.run(
+                args: ["recovery-key", "--json", "--passphrase-stdin", "--vault=\(vaultPath)"],
+                passphrase: { [box] in box.get() },  // nil after a lock, so the job does not start
+                onLine: { acc.feed($0) })
+            if o.outputViolation { return "The helper produced unexpected output." }
+            guard acc.endSeen, acc.errorCode == nil, let key = acc.recoveryKey else {
+                return acc.errorCode == nil ? "The vault could not be unlocked (the helper failed, exit \(o.exitStatus))."
+                                            : Self.message(forListingError: acc.errorCode)
+            }
+            guard gen == generation else { return "Locked." } // never hold a key past a lock
+            keyBox.set(key)
+            return nil
+        } catch { return Self.message(for: error) }
     }
 
     /// User input in the app resets the inactivity timer.
@@ -938,6 +1000,7 @@ public final class AppModel {
         lastActivity = Date()
         generation += 1
         box.set(nil)
+        keyBox.set(nil)
         let stopEpoch = runner.terminateNow()
         Task { await runner.terminateAll(upTo: stopEpoch) }
         TokenFile.removeAll()
@@ -1007,8 +1070,8 @@ public final class AppModel {
         let acc = ListingAccumulator()
         do {
             let o = try await runner.run(
-                args: ["ls", "--json", "--passphrase-stdin", "--vault=\(vaultPath)"],
-                passphrase: { [box] in box.get() },
+                args: ["ls", "--json", "--vault-key-stdin", "--vault=\(vaultPath)"],
+                passphrase: { [keyBox] in keyBox.get() },
                 onLine: { acc.feed($0) })
             if o.outputViolation { return .failure("The helper produced unexpected output.") }
             let res = acc.result
@@ -1017,14 +1080,14 @@ public final class AppModel {
         } catch { return .failure(Self.message(for: error)) }
     }
 
-    /// Asks the helper for the inbox server's keys (the unlocked vault's passphrase is already held).
+    /// Asks the helper for the inbox server's keys (the unlocked vault's key is already held).
     public func serverKeys() async -> ServerKeys? {
         guard lockState == .unlocked, !vaultPath.isEmpty else { return nil }
         let lines = LineCollector()
         do {
             let o = try await runner.run(
-                args: ["server-config", "--passphrase-stdin", "--vault=\(vaultPath)"],
-                passphrase: { [box] in box.get() },
+                args: ["server-config", "--vault-key-stdin", "--vault=\(vaultPath)"],
+                passphrase: { [keyBox] in keyBox.get() },
                 onLine: { lines.add($0) })
             guard !o.outputViolation, o.exitStatus == 0 else { return nil }
             return ServerKeys(lines: lines.values)
@@ -1098,10 +1161,10 @@ public final class AppModel {
         let outcome: HelperOutcome
         do {
             outcome = try await runner.run(
-                args: ["pull", "--json", "--passphrase-stdin", "--vault=\(vaultPath)",
+                args: ["pull", "--json", "--vault-key-stdin", "--vault=\(vaultPath)",
                        "--server=\(server.canonical)", "--token-file=\(tf.filePath)"]
                     + (routeGuard.extraInterfaces().isEmpty ? [] : ["--tailscale-interfaces=\(routeGuard.extraInterfaces().joined(separator: ","))"]),
-                passphrase: { [box] in box.get() },
+                passphrase: { [keyBox] in keyBox.get() },
                 onLine: { acc.feed($0) })
         } catch {
             if gen == generation { fail(Self.message(for: error)) }
