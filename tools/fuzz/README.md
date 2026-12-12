@@ -15,20 +15,22 @@ No secrets: the only key in the code is the test-vector VK, which is public in `
 
 ## How it calls each implementation
 
-- **Go:** in-process calls to `github.com/klppl/sendndes/core` (via a `replace` to this repo): `ParseConfig`, metadata decoding, `DecryptObject`, `IngestInbox`, `DecodeRecoveryKey`, `ParseObjectPath`/`ParseInboxPath`, `CheckAlreadyIngested`.
-- **Swift:** one long-running `SwiftHarness` process linked against `swift/NdesCore`. The Go side writes `[cmd byte][u32 big-endian length][payload]` to its stdin and reads `[status byte][u32 length][data]` from its stdout. Commands 1–9 map to `VaultConfig.parse`, `Metadata.parse`, `vault.decryptObject`, `vault.openInbox`+`decryptAll`, `vault.ingest` (then decrypt), `Vault(recoveryKey:)`, `FileID(objectPath:)`, `FileID(inboxPath:)`, `vault.compareIngested`.
-- Both sides use the pre-derived VK from the test vectors, so there is no Argon2id in the loop. The RNG seed is fixed (`0x5EED`), so runs are repeatable.
+Format v4 (ported in December 2026):
+
+- **Go:** in-process calls to `github.com/klppl/sendndes/core` (via a `replace` to this repo): `ParseConfig`, metadata decoding, `DecryptObject`, `IngestInbox` (then `DecryptObject` of the result under its ingest id), `DecodeRecoveryKey`, `ParseObjectPath`, `ParseInboxName`, `CheckAlreadyIngested`, `OpenRecord`.
+- **Swift:** one long-running `SwiftHarness` process linked against `swift/NdesCore`, started as `SwiftHarness <vk hex> <testvectors dir>`. The Go side writes `[cmd byte][u32 big-endian length][payload]` to its stdin and reads `[status byte][u32 length][data]` from its stdout. Commands: 1 `VaultConfig.parse`, 2 `Metadata.parse`, 3 `vault.decryptObject`, 4 `vault.ingest` (then decrypt), 6 `Vault(recoveryKey:)`, 7 `FileID(objectPath:)`, 8 `FileID(inboxPath:)` (a bare `<id>.inb`), 9 `vault.compareIngested`, 10 `vault.openRecord`. On a rejection the harness returns the error's vector class; the Go side compares it with its own (`-classes=false` turns that off).
+- Both sides use the VK from `testvectors/vectors.json` and the vault state of `testvectors/state/`, so there is no Argon2id in the loop. Inbox cases also mutate `device_id` and draw from the inbox and record negatives (unknown, revoked, tombstoned). The RNG seed is `-seed` (default `0x5EED`), so runs are repeatable.
 
 ## Run
 
 From the repo root (needs Go and Swift; Swift fetches `swift-sodium`, the existing NdesCore dependency, if it is not cached):
 
 ```bash
-swift build -c release --package-path tools/fuzz/swift-harness --scratch-path /tmp/ndes-fuzz/swift
-(cd tools/fuzz/go-fuzzer && go build -o /tmp/ndes-fuzz/fuzzer .)
-(cd tools/fuzz/go-fuzzer && /tmp/ndes-fuzz/fuzzer -worker /tmp/ndes-fuzz/swift/release/SwiftHarness)
+swift build -c release --package-path tools/fuzz/swift-harness --scratch-path "$TMPDIR/ndes-fuzz/swift"
+(cd tools/fuzz/go-fuzzer && go build -o "$TMPDIR/ndes-fuzz/fuzzer" .)
+(cd tools/fuzz/go-fuzzer && "$TMPDIR/ndes-fuzz/fuzzer" -worker "$TMPDIR/ndes-fuzz/swift/release/SwiftHarness")
 ```
 
-`-repo` defaults to `../../..` (the repo root, seen from `go-fuzzer/`). Expected end: `Total mismatches: 0`. Last run on 2026-10-22, after content padding (format version 2): 25,000 inputs, 0 mismatches, 3.4 s.
+`-repo` defaults to `../../..` (the repo root, seen from `go-fuzzer/`). Expected end: `Total mismatches: 0`. Last run on 2026-12-12 (format v4): seeds 1–12, 27,000 inputs each (324,000 in all), 0 mismatches in acceptance, output and error class.
 
 `tools/fuzz/go-fuzzer` is its own Go module, so `go test ./...` at the repo root does not include it.

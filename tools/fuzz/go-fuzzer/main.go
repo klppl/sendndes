@@ -29,8 +29,8 @@ type Worker struct {
 	stdout io.Reader
 }
 
-func startWorker(binPath string) (*Worker, error) {
-	cmd := exec.Command(binPath)
+func startWorker(binPath string, args ...string) (*Worker, error) {
+	cmd := exec.Command(binPath, args...)
 	cmd.Stderr = os.Stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -144,6 +144,8 @@ func main() {
 	cliFlag := flag.String("cli", "", "path to ndes CLI binary for real-process sample")
 	swiftToolFlag := flag.String("swift-tool", "", "path to ndes-swift-tool binary for real-process sample")
 	cliCasesFlag := flag.Int("cli-cases", 2000, "number of real-process sample cases")
+	seedFlag := flag.Int64("seed", 0x5EED, "RNG seed of the library-mode run")
+	classesFlag := flag.Bool("classes", true, "also require both sides to reject with the same error class")
 	flag.Parse()
 	if *workerFlag == "" && (*cliFlag == "" || *swiftToolFlag == "") {
 		fmt.Println("usage: fuzzer [-worker <SwiftHarness>] [-cli <ndes> -swift-tool <ndes-swift-tool>] [-repo <repo root>]")
@@ -167,7 +169,12 @@ func main() {
 	var vecMap struct {
 		Vault struct {
 			RecoveryKey string `json:"recovery_key"`
+			VK          string `json:"vk"`
 		} `json:"vault"`
+		State []struct {
+			File string `json:"file"`
+			Path string `json:"path"`
+		} `json:"state"`
 		Objects []struct {
 			File   string `json:"file"`
 			FileID string `json:"file_id"`
@@ -206,24 +213,86 @@ func main() {
 	}
 
 	if *workerFlag != "" {
-		workerBin := *workerFlag
-		worker, err := startWorker(workerBin)
+		// Both sides use the test-vector VK and the vault state of
+		// testvectors/state/ (the harness loads the same files itself).
+		vkHex := vecMap.Vault.VK
+		var vkBytes [32]byte
+		if n, err := hex.Decode(vkBytes[:], []byte(vkHex)); err != nil || n != 32 {
+			fmt.Printf("FAIL: vectors.json vault.vk: %v\n", err)
+			os.Exit(1)
+		}
+		vaultKeys, err := core.DeriveVaultKeys(vkBytes)
+		if err != nil {
+			fmt.Printf("FAIL: DeriveVaultKeys: %v\n", err)
+			os.Exit(1)
+		}
+		absRepo, _ := filepath.Abs(repoDir)
+		worker, err := startWorker(*workerFlag, vkHex, filepath.Join(absRepo, "testvectors"))
 		if err != nil {
 			fmt.Printf("FAIL: Cannot start Swift worker: %v\n", err)
 			os.Exit(1)
 		}
 		defer worker.Close()
 
-		vkHex := "c660972aac797376ea9f855d87b834a1e8abf74fa2cb8940db2e92bfc5ea1ed4"
-		var vkBytes [32]byte
-		_, _ = hex.Decode(vkBytes[:], []byte(vkHex))
-		vaultKeys, err := core.DeriveVaultKeys(vkBytes)
-		if err != nil {
-			fmt.Printf("FAIL: DeriveVaultKeys: %v\n", err)
+		type recSeed struct {
+			data []byte
+			id   core.FileID
+		}
+		var recSeeds []recSeed
+		state := &core.State{}
+		for _, r := range vecMap.State {
+			data, err := os.ReadFile(filepath.Join(repoDir, "testvectors", r.File))
+			if err != nil {
+				fmt.Printf("FAIL: read %s: %v\n", r.File, err)
+				os.Exit(1)
+			}
+			id, err := parseRecordPath(r.Path)
+			if err != nil {
+				fmt.Printf("FAIL: record path %s: %v\n", r.Path, err)
+				os.Exit(1)
+			}
+			rec, err := core.OpenRecord(data, id, vaultKeys)
+			if err != nil {
+				fmt.Printf("FAIL: state record %s: %v\n", r.Path, err)
+				os.Exit(1)
+			}
+			state.Add(id, rec)
+			recSeeds = append(recSeeds, recSeed{data, id})
+		}
+
+		// The negative vectors of the inbox and record kinds, as extra seeds.
+		var negVec struct {
+			Negative []struct {
+				Kind string `json:"kind"`
+				File string `json:"file"`
+				Path string `json:"path"`
+			} `json:"negative"`
+		}
+		_ = json.Unmarshal(vectorsData, &negVec)
+		var inboxNegatives, recNegatives []recSeed
+		for _, n := range negVec.Negative {
+			data, err := os.ReadFile(filepath.Join(repoDir, "testvectors", n.File))
+			if err != nil {
+				continue
+			}
+			switch n.Kind {
+			case "inbox":
+				if id, err := core.ParseInboxName(n.Path); err == nil {
+					inboxNegatives = append(inboxNegatives, recSeed{data, id})
+				}
+			case "record":
+				if id, err := parseRecordPath(n.Path); err == nil {
+					recNegatives = append(recNegatives, recSeed{data, id})
+				}
+			}
+		}
+		if len(inboxNegatives) == 0 || len(recNegatives) == 0 || len(recSeeds) == 0 {
+			fmt.Println("FAIL: no inbox or record vectors found")
 			os.Exit(1)
 		}
 
-		rng := rand.New(rand.NewSource(0x5EED))
+		rng := rand.New(rand.NewSource(*seedFlag))
+		fmt.Printf("Seed: %#x\n", *seedFlag)
 
 		var totalTests int64
 		var totalMismatches int64
@@ -266,6 +335,17 @@ func main() {
 				return
 			}
 
+			if !goAccepted && *classesFlag && errorClass(goErr) != string(swiftData) {
+				atomic.AddInt64(&totalMismatches, 1)
+				fmt.Printf("CLASS MISMATCH in %s: Go %s (err=%v), Swift %s, payloadLen=%d\n",
+					category, errorClass(goErr), goErr, string(swiftData), len(payload))
+				if totalMismatches >= 20 {
+					fmt.Println("Too many mismatches, aborting early!")
+					os.Exit(1)
+				}
+				return
+			}
+
 			if goAccepted && swiftAccepted {
 				if !bytes.Equal(goOut, swiftData) {
 					atomic.AddInt64(&totalMismatches, 1)
@@ -288,9 +368,7 @@ func main() {
 			if err != nil {
 				return nil, err
 			}
-			marshaled := cfg.Marshal()
-			out := sha256Bytes(marshaled)
-			return append(out, cfg.InboxPub[:]...), nil
+			return sha256Bytes(cfg.Marshal()), nil
 		})
 
 		for i := 0; i < 4499; i++ {
@@ -316,16 +394,27 @@ func main() {
 			case 3:
 				s := string(vaultJSONBytes)
 				tampering := []struct{ from, to string }{
-					{`"v": 1`, fmt.Sprintf(`"v": %d`, rng.Intn(10)+2)},
-					{`"v": 1`, `"v": "1"`},
-					{`"v": 1`, `"v": 1.0`},
+					{`"v": 4`, fmt.Sprintf(`"v": %d`, rng.Intn(10))},
+					{`"v": 4`, `"v": "4"`},
+					{`"v": 4`, `"v": 4.0`},
+					{`"v": 4`, `"v": 04`},
+					{`"v": 4`, `"V": 4`},
+					{`"v": 4,`, `"v": 5, "x": [true, null, 1e3],`},
 					{`"alg": "argon2id"`, `"alg": "argon2i"`},
 					{`"alg": "argon2id"`, `"alg": "scrypt"`},
-					{`"t": 3`, fmt.Sprintf(`"t": %d`, rng.Intn(10)+4)},
-					{`"m_kib": 65536`, fmt.Sprintf(`"m_kib": %d`, rng.Intn(10000))},
+					{`"t": 3`, fmt.Sprintf(`"t": %d`, rng.Intn(12))},
+					{`"t": 3`, `"t": 3.0`},
+					{`"m_kib": 1048576`, fmt.Sprintf(`"m_kib": %d`, []int{65536, 1048575, 1048577, 4194304, 4194305, rng.Intn(1 << 23)}[rng.Intn(6)])},
+					{`"t": 3, "m_kib": 1048576`, `"m_kib": 1048576, "t": 3`},
 					{`"p": 1`, fmt.Sprintf(`"p": %d`, rng.Intn(10)+2)},
 					{`"wrapped_vk": "`, `"wrapped_vk": "AA==`},
-					{`"inbox_pub": "`, `"inbox_pub": "AA==`},
+					{`"salt": "`, `"salt": "AA==`},
+					{`"salt": `, `"bind": { "kid": "AAAAAAAAAAAAAAAAAAAAAA==" },\n  "salt": `},
+					{`"wrapped_vk"`, `"bind": {},\n  "wrapped_vk"`},
+					{`"wrapped_vk"`, `"bind": null,\n  "wrapped_vk"`},
+					{`"wrapped_vk"`, `"bind": { "kid": "AAAAAAAAAAAAAAAAAAAAAA==" },\n  "wrapped_vk"`},
+					{`"wrapped_vk"`, `"inbox_pub": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",\n  "wrapped_vk"`},
+					{`"salt": "`, `"kdf2": 1, "salt": "`},
 				}
 				t := tampering[rng.Intn(len(tampering))]
 				mutated = []byte(strings.Replace(s, t.from, t.to, 1))
@@ -344,9 +433,7 @@ func main() {
 				if err != nil {
 					return nil, err
 				}
-				marshaled := cfg.Marshal()
-				out := sha256Bytes(marshaled)
-				return append(out, cfg.InboxPub[:]...), nil
+				return sha256Bytes(cfg.Marshal()), nil
 			})
 		}
 
@@ -510,42 +597,54 @@ func main() {
 
 		// 4. FUZZ .inb inbox files & Ingest (4,500 cases)
 		fmt.Println("Fuzzing Inbox & Ingest (4,500 cases)...")
+		var devices [][16]byte
+		for _, d := range state.Devices() {
+			devices = append(devices, d.ID)
+		}
 		for i := 0; i < 4500; i++ {
 			var mutated []byte
 			var expectedID core.FileID = inboxID
 
-			mode := rng.Intn(8)
+			mode := rng.Intn(9)
 			switch mode {
 			case 0: // unmutated valid seed
 				mutated = bytes.Clone(inboxInbBytes)
+			case 8: // the inbox negatives: unknown, revoked, tombstoned and the rest
+				n := inboxNegatives[rng.Intn(len(inboxNegatives))]
+				mutated, expectedID = bytes.Clone(n.data), n.id
 			case 1:
 				mutated = mutateBytes(inboxInbBytes, rng)
 			case 2:
 				mutated = bytes.Clone(inboxInbBytes)
-				offset := rng.Intn(min(58, len(mutated)))
+				offset := rng.Intn(min(74, len(mutated)))
 				mutated[offset] = byte(rng.Intn(256))
 			case 3:
 				mutated = bytes.Clone(inboxInbBytes)
-				if len(mutated) >= 58 {
+				if len(mutated) >= 74 {
 					badLens := []uint32{0, 28, 512, 539, 541, 65565, 70000, 0xFFFFFFFF}
 					bl := badLens[rng.Intn(len(badLens))]
-					binary.BigEndian.PutUint32(mutated[54:58], bl)
+					binary.BigEndian.PutUint32(mutated[70:74], bl)
 				}
 			case 4:
 				mutated = bytes.Clone(inboxInbBytes)
-				if len(mutated) >= 54 {
-					if rng.Intn(2) == 0 {
-						for k := 22; k < 54; k++ {
+				if len(mutated) >= 74 {
+					switch rng.Intn(4) {
+					case 0: // all-zero eph_pub
+						for k := 38; k < 70; k++ {
 							mutated[k] = 0
 						}
-					} else {
-						mutated[22+rng.Intn(32)] ^= 0xFF
+					case 1:
+						mutated[38+rng.Intn(32)] ^= 0xFF
+					case 2: // another known device: authenticates as nothing
+						copy(mutated[22:38], devices[rng.Intn(len(devices))][:])
+					case 3:
+						mutated[22+rng.Intn(16)] ^= 0xFF
 					}
 				}
 			case 5:
 				mutated = bytes.Clone(inboxInbBytes)
-				if len(mutated) > 58+540 {
-					pos := 58 + 540 + rng.Intn(len(mutated)-(58+540))
+				if len(mutated) > 74+540 {
+					pos := 74 + 540 + rng.Intn(len(mutated)-(74+540))
 					mutated[pos] ^= byte(rng.Intn(255) + 1)
 				}
 			case 6:
@@ -559,14 +658,14 @@ func main() {
 			}
 
 			payload := append(expectedID[:], mutated...)
-			runDiff("inbox-decrypt", 4, payload, func() ([]byte, error) {
+			runDiff("inbox-ingest", 4, payload, func() ([]byte, error) {
 				var objBuf bytes.Buffer
-				meta, err := core.IngestInbox(bytes.NewReader(mutated), int64(len(mutated)), expectedID, vaultKeys, &objBuf)
+				info, err := core.IngestInbox(bytes.NewReader(mutated), int64(len(mutated)), expectedID, vaultKeys, state, &objBuf)
 				if err != nil {
 					return nil, err
 				}
 				var plainBuf bytes.Buffer
-				_, err = core.DecryptObject(bytes.NewReader(objBuf.Bytes()), int64(objBuf.Len()), expectedID, vaultKeys, &plainBuf)
+				meta, err := core.DecryptObject(bytes.NewReader(objBuf.Bytes()), int64(objBuf.Len()), info.ObjectID, vaultKeys, &plainBuf)
 				if err != nil {
 					return nil, err
 				}
@@ -698,21 +797,17 @@ func main() {
 			idStr := string(id)
 			switch mode {
 			case 0:
-				testPath = fmt.Sprintf("inbox/%s.inb", idStr)
+				testPath = fmt.Sprintf("%s.inb", idStr)
 			case 1:
-				testPath = fmt.Sprintf("inbox/%s.inb", strings.ToUpper(idStr))
+				testPath = fmt.Sprintf("%s.inb", strings.ToUpper(idStr))
 			case 2:
-				testPath = fmt.Sprintf("other/%s.inb", idStr)
+				testPath = fmt.Sprintf("inbox/%s.inb", idStr)
 			case 3:
-				testPath = fmt.Sprintf("inbox/%s.obj", idStr)
+				testPath = fmt.Sprintf("%s.obj", idStr)
 			}
 
-			runDiff("inbox-paths", 8, []byte(testPath), func() ([]byte, error) {
-				parts := strings.Split(testPath, "/")
-				if len(parts) != 2 || parts[0] != "inbox" {
-					return nil, fmt.Errorf("%w: path not in inbox", core.ErrPathMismatch)
-				}
-				fid, err := core.ParseInboxName(parts[1])
+			runDiff("inbox-names", 8, []byte(testPath), func() ([]byte, error) {
+				fid, err := core.ParseInboxName(testPath)
 				if err != nil {
 					return nil, err
 				}
@@ -738,8 +833,8 @@ func main() {
 					objData[len(objData)-1] ^= 0x01
 				}
 			case 3:
-				if len(inbData) > 60 {
-					inbData[58] ^= 0x01
+				if len(inbData) > 80 {
+					inbData[74] ^= 0x01
 				}
 			case 4:
 				if len(inbData) > 100 {
@@ -759,7 +854,7 @@ func main() {
 				err := core.CheckAlreadyIngested(
 					bytes.NewReader(inbData), int64(len(inbData)),
 					bytes.NewReader(objData), int64(len(objData)),
-					inboxID, vaultKeys,
+					inboxID, vaultKeys, state,
 				)
 				if err == nil {
 					return []byte{1}, nil
@@ -768,6 +863,36 @@ func main() {
 					return []byte{0}, nil
 				}
 				return nil, err
+			})
+		}
+
+		// 8. FUZZ state records (2,000 cases)
+		fmt.Println("Fuzzing State records (2,000 cases)...")
+		for i := 0; i < 2000; i++ {
+			seed := recSeeds[rng.Intn(len(recSeeds))]
+			mutated := bytes.Clone(seed.data)
+			expectedID := seed.id
+			switch rng.Intn(6) {
+			case 0: // unmutated
+			case 1:
+				mutated = mutateBytes(seed.data, rng)
+			case 2:
+				mutated[rng.Intn(22)] ^= byte(rng.Intn(255) + 1)
+			case 3:
+				mutated[22+rng.Intn(len(mutated)-22)] ^= byte(rng.Intn(255) + 1)
+			case 4:
+				rng.Read(expectedID[:])
+			case 5: // a record negative
+				n := recNegatives[rng.Intn(len(recNegatives))]
+				mutated, expectedID = bytes.Clone(n.data), n.id
+			}
+			payload := append(expectedID[:], mutated...)
+			runDiff("state-records", 10, payload, func() ([]byte, error) {
+				r, err := core.OpenRecord(mutated, expectedID, vaultKeys)
+				if err != nil {
+					return nil, err
+				}
+				return sha256Bytes([]byte(recordSummary(r))), nil
 			})
 		}
 
@@ -783,10 +908,10 @@ func main() {
 		}
 		fmt.Println("=========================================================")
 
-		if totalMismatches == 0 && totalTests >= 20000 {
+		if totalMismatches == 0 && totalTests >= 25000 {
 			fmt.Println("RESULT: ALL DIFFERENTIAL FUZZING CHECKS PASSED PERFECTLY!")
 		} else {
-			fmt.Printf("RESULT: FAILED with %d mismatches or insufficient tests (%d < 20000)\n", totalMismatches, totalTests)
+			fmt.Printf("RESULT: FAILED with %d mismatches or insufficient tests (%d < 25000)\n", totalMismatches, totalTests)
 			os.Exit(1)
 		}
 	}
@@ -882,7 +1007,7 @@ func runCLISample(cliBin, swiftToolBin, repoDir string, totalCases int, objSeeds
 						metaLen := int(binary.BigEndian.Uint32(mutated[82:86]))
 						hdrLen := 86 + metaLen
 						// Includes the first padded sizes (4096 + tag, 4352 + tag) and lengths that are not Padme sizes.
-					targetCtTotals := []int{0, 1, 15, 65552 + 1, 65552 + 15, 65552 + 16, 131104 + 16, 4096 + 16, 4352 + 16, 4097 + 16, 5000 + 16}
+						targetCtTotals := []int{0, 1, 15, 65552 + 1, 65552 + 15, 65552 + 16, 131104 + 16, 4096 + 16, 4352 + 16, 4097 + 16, 5000 + 16}
 						target := targetCtTotals[wRng.Intn(len(targetCtTotals))]
 						newTotal := hdrLen + target
 						if newTotal > len(mutated) {
@@ -974,4 +1099,49 @@ func runCLISample(cliBin, swiftToolBin, repoDir string, totalCases int, objSeeds
 		fmt.Printf("RESULT: FAILED with %d CLI mismatches\n", mismatches.Load())
 		os.Exit(1)
 	}
+}
+
+// recordSummary is the same text the Swift harness prints for a record.
+func recordSummary(r core.Record) string {
+	switch r.Type {
+	case core.RecordDevice:
+		return fmt.Sprintf("device|%s|%s|%d", r.Device, r.Label, r.Created)
+	case core.RecordRevoke:
+		return fmt.Sprintf("revoke|%s", r.Device)
+	default:
+		return fmt.Sprintf("tombstone|%s", r.Object)
+	}
+}
+
+// parseRecordPath returns the record id of "state/<id>.rec".
+func parseRecordPath(p string) (core.FileID, error) {
+	name, ok := strings.CutPrefix(p, core.StateDir+"/")
+	if !ok {
+		return core.FileID{}, fmt.Errorf("%w: not a state record path", core.ErrPathMismatch)
+	}
+	return core.ParseRecordName(name)
+}
+
+// errorClass maps a Go core error to the class names of testvectors/README.md,
+// as NdesError.vectorClass does in Swift.
+func errorClass(err error) string {
+	for _, c := range []struct {
+		err   error
+		class string
+	}{
+		{core.ErrUnknownDevice, "unknown_device"},
+		{core.ErrDeviceRevoked, "revoked_device"},
+		{core.ErrTombstoned, "tombstoned"},
+		{core.ErrPathMismatch, "path"},
+		{core.ErrUnsupported, "unsupported"},
+		{core.ErrMetadata, "metadata"},
+		{core.ErrAuth, "auth"},
+		{core.ErrRecoveryKeyTypo, "recovery_typo"},
+		{core.ErrMalformed, "malformed"},
+	} {
+		if errors.Is(err, c.err) {
+			return c.class
+		}
+	}
+	return "other: " + err.Error()
 }

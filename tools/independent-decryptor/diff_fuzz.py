@@ -9,6 +9,7 @@ import subprocess
 import shutil
 import random
 import hashlib
+import tempfile
 from typing import Tuple, List, Dict, Any
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -25,24 +26,30 @@ from dec import (
     NdesError
 )
 
-# Look for host binary (darwin or linux)
-if os.path.exists(os.path.join(REPO_DIR, "dist/ndes-darwin-arm64")):
+# The Go CLI: $NDES_GO_BIN, else a built host binary in dist/, else `ndes` on PATH.
+if os.environ.get("NDES_GO_BIN"):
+    GO_BIN = os.environ["NDES_GO_BIN"]
+elif os.path.exists(os.path.join(REPO_DIR, "dist/ndes-darwin-arm64")):
     GO_BIN = os.path.join(REPO_DIR, "dist/ndes-darwin-arm64")
 elif os.path.exists(os.path.join(REPO_DIR, "dist/ndes")):
     GO_BIN = os.path.join(REPO_DIR, "dist/ndes")
 else:
     GO_BIN = "ndes"
 
-SWIFT_BIN = os.path.join(REPO_DIR, "swift/NdesCore/.build/out/Products/Release/ndes-swift-tool")
-WORK_DIR = "/tmp/ndes-diff-fuzz-work"
+# ndes-swift-tool: $NDES_SWIFT_BIN, else a release build in the package's .build.
+SWIFT_BIN = os.environ.get("NDES_SWIFT_BIN") or os.path.join(REPO_DIR, "swift/NdesCore/.build/release/ndes-swift-tool")
+TMP_ROOT = os.path.join(tempfile.gettempdir(), "ndes-diff-fuzz")
+WORK_DIR = os.path.join(TMP_ROOT, "vault")
+# Inbox files live outside the vault (SPEC 4.1: there is no inbox/ in a v4 vault).
+INBOX_DIR = os.path.join(TMP_ROOT, "inbox")
 PASSPHRASE = "mypassphrase12"
 
 
 def setup_work_vault():
-    if os.path.exists(WORK_DIR):
-        shutil.rmtree(WORK_DIR)
-    os.makedirs(WORK_DIR, exist_ok=True)
-    
+    if os.path.exists(TMP_ROOT):
+        shutil.rmtree(TMP_ROOT)
+    os.makedirs(TMP_ROOT, exist_ok=True)
+
     # Init vault with Go CLI
     cmd = [
         GO_BIN, "init", WORK_DIR,
@@ -54,7 +61,7 @@ def setup_work_vault():
         raise RuntimeError(f"Failed to init fuzz vault: {p.stderr}")
 
     # Add a base object: tiny
-    tiny_path = os.path.join(WORK_DIR, "seed_tiny.txt")
+    tiny_path = os.path.join(TMP_ROOT, "seed_tiny.txt")
     with open(tiny_path, "wb") as f:
         f.write(b"Differential fuzzing seed content for tiny object.")
     
@@ -66,7 +73,7 @@ def setup_work_vault():
         raise RuntimeError(f"Failed to add seed tiny: {p.stderr}")
 
     # Add a multi-chunk object: 70000 bytes
-    multi_path = os.path.join(WORK_DIR, "seed_multi.bin")
+    multi_path = os.path.join(TMP_ROOT, "seed_multi.bin")
     with open(multi_path, "wb") as f:
         f.write(b"M" * 70000)
     p = subprocess.run(
@@ -85,8 +92,7 @@ def setup_work_vault():
     return objs
 
 
-OUT_DIR = "/tmp/ndes-review/fuzz-out"
-os.makedirs(OUT_DIR, exist_ok=True)
+OUT_DIR = os.path.join(TMP_ROOT, "out")
 
 
 def run_go_object_decrypt(vault_dir: str, rel_path: str) -> Tuple[bool, str]:
@@ -156,7 +162,7 @@ def run_go_ingest(vault_dir: str, inbox_dir: str) -> Tuple[bool, str]:
 
 def run_swift_ingest(vault_json_path: str, inb_abs_path: str) -> Tuple[bool, str]:
     """Runs Swift tool ingest-inbox."""
-    out_obj = os.path.join(WORK_DIR, "swift_ingested.obj")
+    out_obj = os.path.join(OUT_DIR, "swift_ingested.obj")
     if os.path.exists(out_obj):
         os.remove(out_obj)
     cmd = [
@@ -176,6 +182,7 @@ def run_differential_fuzzing():
     random.seed(42)
     
     obj_files = setup_work_vault()
+    os.makedirs(OUT_DIR, exist_ok=True)
     vault_json_path = os.path.join(WORK_DIR, "vault.json")
     vault_bytes = open(vault_json_path, "rb").read()
     vk, subkeys = unlock_vault_json(vault_bytes, PASSPHRASE)
@@ -277,7 +284,7 @@ def run_differential_fuzzing():
             status = "ACCEPT" if go_ok else "REJECT"
             # print(f"  [OK] {desc:30s} -> {status} (Go, Swift, Py all agree)")
 
-    print(f"Category A completed: {len(mutations_a)} tests run, 0 mismatches.")
+    print(f"Category A completed: {len(mutations_a)} tests run, {mismatches} mismatches so far.")
 
     # Restore valid seed object
     with open(seed_obj_path, "wb") as f:
@@ -287,26 +294,28 @@ def run_differential_fuzzing():
     # Category B: Inbox Mutations (45 tests)
     # -------------------------------------------------------------
     print("\n--- Running Category B: Inbox Mutations ---")
-    inbox_dir = os.path.join(WORK_DIR, "inbox")
+    inbox_dir = INBOX_DIR
     os.makedirs(inbox_dir, exist_ok=True)
-    
-    # Generate a seed inbox file using Swift tool
-    inbox_seed_in = os.path.join(WORK_DIR, "inb_seed.txt")
+
+    # Generate a seed inbox file using the Swift tool, sealed as the vault's
+    # own device (the one `ndes init` recorded); it is named by its file_id.
+    inbox_seed_in = os.path.join(TMP_ROOT, "inb_seed.txt")
     with open(inbox_seed_in, "wb") as f:
         f.write(b"Inbox differential fuzzing seed payload content.")
-    
-    inb_file_id = "aa112233445566778899aabbccddeeff"
-    seed_inb_path = os.path.join(inbox_dir, f"{inb_file_id}.inb")
-    
+
+    sealed_tmp = os.path.join(TMP_ROOT, "sealed.tmp")
     p = subprocess.run(
-        [SWIFT_BIN, "seal-inbox", vault_json_path, inbox_seed_in, seed_inb_path, "--name", "seed.txt", "--dir", "inbox"],
+        [SWIFT_BIN, "seal-inbox", vault_json_path, inbox_seed_in, sealed_tmp, "--name", "seed.txt", "--dir", "inbox"],
         input=f"{PASSPHRASE}\n", text=True, capture_output=True
     )
     if p.returncode != 0:
         raise RuntimeError(f"Failed to create seed inbox: {p.stderr}")
-    
+    inb_file_id = p.stdout.strip()
+    seed_inb_path = os.path.join(inbox_dir, f"{inb_file_id}.inb")
+    os.rename(sealed_tmp, seed_inb_path)
+
     seed_inb_bytes = open(seed_inb_path, "rb").read()
-    seed_inb_rel = f"inbox/{inb_file_id}.inb"
+    seed_inb_rel = f"{inb_file_id}.inb"
 
     mutations_b: List[Tuple[str, bytes]] = []
     mutations_b.append(("inb_baseline_valid", seed_inb_bytes))
@@ -353,6 +362,9 @@ def run_differential_fuzzing():
             f.write(mutated_bytes)
 
         go_ok, _ = run_go_ingest(WORK_DIR, inbox_dir)
+        # Go's ingest removes an inbox file it ingested: put it back for Swift.
+        with open(seed_inb_path, "wb") as f:
+            f.write(mutated_bytes)
         swift_ok, _ = run_swift_ingest(vault_json_path, seed_inb_path)
         
         py_ok = False
@@ -373,7 +385,7 @@ def run_differential_fuzzing():
         if os.path.exists(ingested_obj):
             os.remove(ingested_obj)
 
-    print(f"Category B completed: {len(mutations_b)} tests run, 0 mismatches.")
+    print(f"Category B completed: {len(mutations_b)} tests run, {mismatches} mismatches so far.")
 
     # -------------------------------------------------------------
     # Category C: Recovery Key Mutations (35 tests)
@@ -432,7 +444,7 @@ def run_differential_fuzzing():
             py_ok = False
 
         # Go test: recover against an empty test vault dir
-        test_rec_dir = os.path.join(WORK_DIR, f"rec_test_{total_tests}")
+        test_rec_dir = os.path.join(TMP_ROOT, f"rec_test_{total_tests}")
         os.makedirs(test_rec_dir, exist_ok=True)
         # copy vault objects
         shutil.copytree(os.path.join(WORK_DIR, "objects"), os.path.join(test_rec_dir, "objects"))
@@ -447,7 +459,7 @@ def run_differential_fuzzing():
             mismatches += 1
             print(f"  [MISMATCH] {desc}: Go={go_ok}, Py={py_ok}")
 
-    print(f"Category C completed: {len(mutations_c)} tests run, 0 mismatches.")
+    print(f"Category C completed: {len(mutations_c)} tests run, {mismatches} mismatches so far.")
 
     # -------------------------------------------------------------
     # Category D: Path Mutations (20 tests)
@@ -501,7 +513,7 @@ def run_differential_fuzzing():
             mismatches += 1
             print(f"  [MISMATCH] {desc}: Go={go_ok}, Swift={swift_ok}, Python={py_ok}")
 
-    print(f"Category D completed: {len(path_tests)} tests run, 0 mismatches.")
+    print(f"Category D completed: {len(path_tests)} tests run, {mismatches} mismatches so far.")
 
     print(f"\n=======================================================")
     print(f"DIFFERENTIAL FUZZING TOTALS:")

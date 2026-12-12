@@ -21,7 +21,7 @@ Then run the scripts with `"$TMPDIR/ndes-pyvenv/bin/python"`. The vault vectors 
 
 - **`dec.py`**: library and CLI: vault.json parsing (canonical form, bounds, `config_aad`, device binding) and unlock, key derivations (K_wrap, K_state, inbox keypair, per-device K_auth_d, ingest id), recovery keys, strict canonical metadata, chunked object and inbox decryption, state records (device, revoke, tombstone) and the device/tombstone checks ingest makes, path validation (SPEC 4.1).
 - **`test_vectors.py`**: checks every positive and negative vector in `testvectors/vectors.json`.
-- **`diff_fuzz.py`**: differential mutation fuzzer comparing the Go CLI, the Swift tool and `dec.py`. It needs the Swift tool ported to v4.
+- **`diff_fuzz.py`**: differential mutation fuzzer comparing the Go CLI, the Swift tool and `dec.py`.
 
 ---
 
@@ -85,10 +85,13 @@ python3 tools/independent-decryptor/dec.py format-recovery-key <VK_HEX>
 ## Differential Fuzzing
 
 ```bash
-python3 tools/independent-decryptor/diff_fuzz.py --cases 20
+go build -o "$TMPDIR/ndes-bin/ndes" ./cmd/ndes
+swift build -c release --package-path swift/NdesCore --scratch-path "$TMPDIR/ndescore-rel"
+NDES_GO_BIN="$TMPDIR/ndes-bin/ndes" NDES_SWIFT_BIN="$TMPDIR/ndescore-rel/release/ndes-swift-tool" \
+  "$TMPDIR/ndes-pyvenv/bin/python" tools/independent-decryptor/diff_fuzz.py
 ```
 
-Mutates objects, inbox files, recovery keys and paths and checks that Go, Swift and Python accept or reject each case alike. Until the Swift tool speaks v4 it reports mismatches.
+Makes a fresh vault under `$TMPDIR/ndes-diff-fuzz` with the Go CLI (1 GiB Argon2id per process, so it takes a few minutes), then mutates objects, an inbox file the Swift tool sealed as the vault's own device, recovery keys and paths, and checks that Go, Swift and Python accept or reject each case alike.
 
 ---
 

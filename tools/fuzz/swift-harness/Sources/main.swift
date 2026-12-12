@@ -2,7 +2,14 @@ import Foundation
 import NdesCore
 import CryptoKit
 
-let vkHex = "c660972aac797376ea9f855d87b834a1e8abf74fa2cb8940db2e92bfc5ea1ed4"
+// Arguments: the test-vector VK as hex, and the testvectors/ directory
+// (its state records make the vault state the inbox commands use).
+guard CommandLine.arguments.count == 3 else {
+    FileHandle.standardError.write(Data("usage: SwiftHarness <vk hex> <testvectors dir>\n".utf8))
+    exit(2)
+}
+let vkHex = CommandLine.arguments[1]
+let vectorsDir = URL(fileURLWithPath: CommandLine.arguments[2])
 func hexDecode(_ s: String) -> [UInt8] {
     var out = [UInt8]()
     let chars = Array(s.utf8)
@@ -22,6 +29,17 @@ func hexDecode(_ s: String) -> [UInt8] {
 
 let testVK = hexDecode(vkHex)
 let vault = try! Vault(vk: testVK)
+
+let state: VaultState = {
+    let vectors = try! JSONSerialization.jsonObject(with: Data(contentsOf: vectorsDir.appendingPathComponent("vectors.json"))) as! [String: Any]
+    let records = (vectors["state"] as! [[String: Any]]).map { r in
+        let data = try! Data(contentsOf: vectorsDir.appendingPathComponent(r["file"] as! String))
+        return RecoveryCandidate(path: r["path"] as! String) { DataInput(data) }
+    }
+    let (st, skipped) = vault.loadState(records)
+    precondition(skipped.isEmpty, "a state vector did not open")
+    return st
+}()
 
 let stdin = FileHandle.standardInput
 let stdout = FileHandle.standardOutput
@@ -88,9 +106,7 @@ while true {
         case 1: // ParseConfig
             do {
                 let cfg = try VaultConfig.parse(payload)
-                var out = sha256(cfg.serialized())
-                out.append(contentsOf: cfg.inboxPublicKey)
-                sendSuccess(out)
+                sendSuccess(sha256(cfg.serialized()))
             } catch {
                 sendError(error)
             }
@@ -121,40 +137,18 @@ while true {
                 sendError(error)
             }
 
-        case 4: // DecryptInbox
+        case 4: // IngestInbox, then decrypt the object it made
             guard payload.count >= 16 else {
                 sendError(NdesError.malformed("payload too short"))
                 return
             }
             do {
                 let expectedID = try fileIDFromBytes([UInt8](payload[0..<16]))
-                let inbData = payload[16...]
-                let input = DataInput(inbData)
-                let reader = try vault.openInbox(input, expected: expectedID)
                 let out = DataOutput()
-                try reader.decryptAll(to: out)
-                var res = sha256(out.data)
-                res.append(metaSummary(reader.metadata))
-                sendSuccess(res)
-            } catch {
-                sendError(error)
-            }
-
-        case 5: // IngestInbox
-            guard payload.count >= 16 else {
-                sendError(NdesError.malformed("payload too short"))
-                return
-            }
-            do {
-                let expectedID = try fileIDFromBytes([UInt8](payload[0..<16]))
-                let inbData = payload[16...]
-                let input = DataInput(inbData)
-                let out = DataOutput()
-                let meta = try vault.ingest(inbox: input, expected: expectedID, to: out)
-                let objInput = DataInput(out.data)
+                let r = try vault.ingest(inbox: DataInput(payload[16...]), expected: expectedID, state: state, to: out)
                 let objOut = DataOutput()
-                let meta2 = try vault.decryptObject(objInput, expected: expectedID, to: objOut)
-                guard meta == meta2 else {
+                let meta = try vault.decryptObject(DataInput(out.data), expected: r.objectID, to: objOut)
+                guard meta == r.metadata else {
                     sendError(NdesError.metadata("ingested metadata mismatch"))
                     return
                 }
@@ -190,7 +184,7 @@ while true {
                 sendError(error)
             }
 
-        case 8: // ParseInboxPath
+        case 8: // ParseInboxName (a bare <id>.inb)
             guard let str = String(data: payload, encoding: .utf8) else {
                 sendError(NdesError.path("invalid utf8"))
                 return
@@ -220,10 +214,30 @@ while true {
                 let result = try vault.compareIngested(
                     inbox: DataInput(inbData),
                     existingObject: DataInput(objData),
-                    expected: expectedID
+                    expected: expectedID,
+                    state: state
                 )
                 let code: UInt8 = (result == .alreadyIngested) ? 1 : 0
                 sendSuccess(Data([code]))
+            } catch {
+                sendError(error)
+            }
+
+        case 10: // OpenRecord: expected record id (16) | record file
+            guard payload.count >= 16 else {
+                sendError(NdesError.malformed("payload too short"))
+                return
+            }
+            do {
+                let h = [UInt8](payload[0..<16]).map { String(format: "%02x", $0) }.joined()
+                let id = try FileID(recordPath: "state/\(h).rec")
+                let summary: String
+                switch try vault.openRecord(payload[16...], expected: id) {
+                case .device(let d, let label, let created): summary = "device|\(d.hex)|\(label)|\(created)"
+                case .revoke(let d): summary = "revoke|\(d.hex)"
+                case .tombstone(let o): summary = "tombstone|\(o.hex)"
+                }
+                sendSuccess(sha256(Data(summary.utf8)))
             } catch {
                 sendError(error)
             }
