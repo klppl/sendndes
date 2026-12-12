@@ -1,4 +1,5 @@
 import AVFoundation
+import ImageIO
 import PDFKit
 import XCTest
 @testable import AppCore
@@ -203,6 +204,22 @@ final class CaptureTests: XCTestCase {
         guard case .pdf = ViewerPreview.decode(try XCTUnwrap(doc.dataRepresentation()), kind: .pdf) else {
             return XCTFail("Rejected a PDF within the page budget")
         }
+    }
+
+    /// Phone photos (12 MP 4032x3024 and larger) are shown; an image over the pixel cap is not.
+    func testImagePreviewPixelCap() throws {
+        func jpeg(_ w: Int, _ h: Int) throws -> Data {
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            let out = NSMutableData()
+            let dst = try XCTUnwrap(CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil))
+            CGImageDestinationAddImage(dst, try XCTUnwrap(ctx.makeImage()), nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dst))
+            return out as Data
+        }
+        guard case .image = ViewerPreview.decode(try jpeg(4032, 3024), kind: .image) else { return XCTFail("12 MP photo refused") }
+        guard case .image = ViewerPreview.decode(try jpeg(5712, 4284), kind: .image) else { return XCTFail("24 MP photo refused") }
+        guard case .unsupported = ViewerPreview.decode(try jpeg(20_000, 5_001), kind: .image) else { return XCTFail("over the pixel cap") }
     }
 
     func testPDFOutsideLinksStripped() throws {

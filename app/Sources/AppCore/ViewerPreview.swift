@@ -6,6 +6,10 @@ import PDFKit
 public enum ViewerPreview: @unchecked Sendable {
     case image(CGImage), pdf(PDFDocument), text(String), unsupported
 
+    /// Largest image shown, in pixels: above any phone photo (48 MP) or panorama (~63 MP). It is
+    /// decoded down to 4096 px on its long side, so this only stops decompression bombs.
+    public static let maxImagePixels = 100_000_000
+
     public static func decode(_ data: Data, kind: ViewerKind) -> ViewerPreview {
         guard !Task.isCancelled else { return .unsupported }
         switch kind {
@@ -14,7 +18,7 @@ public enum ViewerPreview: @unchecked Sendable {
                   let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let width = properties[kCGImagePropertyPixelWidth] as? Int,
                   let height = properties[kCGImagePropertyPixelHeight] as? Int,
-                  width > 0, height > 0, width <= 12_000_000 / height,
+                  width > 0, height > 0, width <= maxImagePixels / height,
                   let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
