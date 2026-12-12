@@ -36,7 +36,7 @@ func (f *fakeTerminal) ReadPassword(prompt string) (string, error) {
 func interactiveInit(t *testing.T, dir string, retype func(string) string) (int, string) {
 	t.Helper()
 	var out, errb bytes.Buffer
-	term := &fakeTerminal{answers: []string{"interactive passphrase", "interactive passphrase"}}
+	term := &fakeTerminal{answers: []string{"trimming-robin-tamale-goofiness", "trimming-robin-tamale-goofiness"}}
 	// The retype answer depends on the key printed, so feed it lazily.
 	a := &app{stdin: strings.NewReader(""), stdout: &out, stderr: &errb}
 	a.term = &lazyRetype{fakeTerminal: term, out: &out, retype: retype}
@@ -57,6 +57,41 @@ func (l *lazyRetype) ReadPassword(prompt string) (string, error) {
 	return l.fakeTerminal.ReadPassword(prompt)
 }
 
+// Change only the last checksum character, keeping the key Base32-shaped.
+func mistypeRecoveryKey(key string) string {
+	last := len(key) - 1
+	replacement := "A"
+	if key[last] == 'A' {
+		replacement = "B"
+	}
+	return key[:last] + replacement
+}
+
+func TestMistypeRecoveryKey(t *testing.T) {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+	var seen [256]bool
+	for i := 0; i < 2000; i++ {
+		var vk [core.KeySize]byte
+		vk[0], vk[1] = byte(i>>8), byte(i)
+		key := core.EncodeRecoveryKey(vk)
+		last := len(key) - 1
+		seen[key[last]] = true
+		mistyped := mistypeRecoveryKey(key)
+		if len(mistyped) != len(key) || mistyped[:last] != key[:last] ||
+			mistyped[last] == key[last] || !strings.ContainsRune(alphabet, rune(mistyped[last])) {
+			t.Fatalf("case %d: mutation must change only the final character to a different Base32 character", i)
+		}
+		if _, err := core.DecodeRecoveryKey(mistyped); !errors.Is(err, core.ErrRecoveryKeyTypo) {
+			t.Fatalf("case %d: expected a checksum error, got %v", i, err)
+		}
+	}
+	for i := range len(alphabet) {
+		if !seen[alphabet[i]] {
+			t.Errorf("missing final character %c", alphabet[i])
+		}
+	}
+}
+
 // Review M1: interactively, the recovery key must be retyped before
 // vault.json is written.
 func TestReviewM1InteractiveRetype(t *testing.T) {
@@ -72,7 +107,7 @@ func TestReviewM1InteractiveRetype(t *testing.T) {
 	notExist(t, filepath.Join(dir, "vault.json"))
 
 	dir = filepath.Join(tmp, "typo")
-	code, stderr = interactiveInit(t, dir, func(k string) string { return k[:len(k)-1] + "A" })
+	code, stderr = interactiveInit(t, dir, mistypeRecoveryKey)
 	if code == 0 {
 		t.Fatalf("a mistyped key was accepted: %s", stderr)
 	}

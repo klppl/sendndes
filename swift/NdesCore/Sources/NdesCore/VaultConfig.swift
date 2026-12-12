@@ -4,41 +4,67 @@ import Foundation
 public struct VaultConfig: Equatable, Sendable {
     public static let maxFileSize = 4096
 
+    /// The `v` that new files get. Version 1 (fixed KDF cost) is still read.
+    public static let currentVersion = 2
+
+    public let version: Int  // 1, 2 or 3 (device-bound, SPEC 4.7)
+    public let kdf: KDFParams
     let salt: [UInt8]       // 16
+    /// `bind.kid` of a version 3 (device-bound) file; nil otherwise. It names
+    /// the device secret without revealing it.
+    public let bindKID: [UInt8]?  // 16
     let wrappedVK: [UInt8]  // nonce 12 | ct 32 | tag 16
     public let inboxPublicKey: [UInt8]  // 32
 
-    init(salt: [UInt8], wrappedVK: [UInt8], inboxPublicKey: [UInt8]) {
+    init(version: Int, kdf: KDFParams, salt: [UInt8], bindKID: [UInt8]? = nil, wrappedVK: [UInt8], inboxPublicKey: [UInt8]) {
         precondition(salt.count == 16 && wrappedVK.count == 60 && inboxPublicKey.count == 32)
+        precondition((version == 1 && kdf == .v1) || ((version == 2 || version == 3) && kdf.isValid))
+        precondition((version == 3) == (bindKID?.count == 16))
+        self.version = version
+        self.kdf = kdf
         self.salt = salt
+        self.bindKID = bindKID
         self.wrappedVK = wrappedVK
         self.inboxPublicKey = inboxPublicKey
+    }
+
+    /// Whether this file is bound to a device (version 3, SPEC 4.7).
+    public var isBound: Bool { bindKID != nil }
+
+    /// SPEC 4.6: whether a passphrase unlock should rewrite this file, and at
+    /// which cost (a v1 file always; a v2 or v3 file below `target`).
+    public func upgradeTarget(_ target: KDFParams = .default) -> KDFParams? {
+        let want = kdf.raised(to: target)
+        return version == 1 || want != kdf ? want : nil
     }
 
     /// The exact writer format: LF line endings, two-space indent, `kdf` on
     /// one line, one trailing LF.
     public func serialized() -> Data {
         var s = "{\n"
-        s += "  \"v\": 1,\n"
+        s += "  \"v\": \(version),\n"
         s += "  \"kdf\": { \"alg\": \"\(KDFParams.alg)\", \"salt\": \"\(Base64.encode(salt))\", "
-        s += "\"t\": \(KDFParams.t), \"m_kib\": \(KDFParams.mKiB), \"p\": \(KDFParams.p) },\n"
+        s += "\"t\": \(kdf.t), \"m_kib\": \(kdf.mKiB), \"p\": \(KDFParams.p) },\n"
+        if let bindKID { s += "  \"bind\": { \"kid\": \"\(Base64.encode(bindKID))\" },\n" }
         s += "  \"wrapped_vk\": \"\(Base64.encode(wrappedVK))\",\n"
         s += "  \"inbox_pub\": \"\(Base64.encode(inboxPublicKey))\"\n"
         s += "}\n"
         return Data(s.utf8)
     }
 
-    /// The 83-byte AAD of `wrapped_vk`.
+    /// The AAD of `wrapped_vk`: 83 bytes, plus `bind.kid` in version 3 (99);
+    /// the label depends on the version.
     var configAAD: [UInt8] {
-        var a = Label.configAAD
+        var a = Label.configAAD(version: version)
         let alg = Array(KDFParams.alg.utf8)
         a.append(UInt8(alg.count))
         a.append(contentsOf: alg)
         a.append(contentsOf: salt)
-        a.appendU32BE(KDFParams.t)
-        a.appendU32BE(KDFParams.mKiB)
+        a.appendU32BE(kdf.t)
+        a.appendU32BE(kdf.mKiB)
         a.appendU32BE(KDFParams.p)
         a.append(contentsOf: inboxPublicKey)
+        if let bindKID { a.append(contentsOf: bindKID) }
         return a
     }
 
@@ -53,10 +79,16 @@ public struct VaultConfig: Equatable, Sendable {
         let root = try p.parseDocument()
 
         guard case .object(let top) = root else { throw NdesError.malformed("vault.json: not an object") }
-        try requireKeys(top, ["v", "kdf", "wrapped_vk", "inbox_pub"], what: "vault.json")
-
-        guard case .int(let v) = top[0].1 else { throw NdesError.malformed("vault.json: v is not an integer") }
-        guard v == 1 else { throw NdesError.unsupported("vault.json version \(v)") }
+        guard let first = top.first, first.0 == Array("v".utf8) else {
+            throw NdesError.malformed("vault.json: wrong, missing, duplicate or unknown keys")
+        }
+        guard case .int(let v) = first.1 else { throw NdesError.malformed("vault.json: v is not an integer") }
+        guard (1...3).contains(v) else { throw NdesError.unsupported("vault.json version \(v)") }
+        // Version 3 has bind, and only version 3 (SPEC 4.7).
+        let bound = v == 3
+        try requireKeys(top, bound ? ["v", "kdf", "bind", "wrapped_vk", "inbox_pub"] : ["v", "kdf", "wrapped_vk", "inbox_pub"],
+                        what: "vault.json")
+        let rest = bound ? 3 : 2  // index of wrapped_vk
 
         guard case .object(let kdf) = top[1].1 else { throw NdesError.malformed("vault.json: kdf is not an object") }
         try requireKeys(kdf, ["alg", "salt", "t", "m_kib", "p"], what: "kdf")
@@ -66,12 +98,23 @@ public struct VaultConfig: Equatable, Sendable {
             throw NdesError.malformed("kdf parameters are not integers")
         }
         guard alg == Array(KDFParams.alg.utf8) else { throw NdesError.unsupported("KDF algorithm") }
-        guard t == Int64(KDFParams.t), m == Int64(KDFParams.mKiB), par == Int64(KDFParams.p) else {
-            throw NdesError.unsupported("KDF parameters")
+        guard par == Int64(KDFParams.p) else { throw NdesError.unsupported("KDF parameters") }
+        // Bounds are checked on the Int64 values, so nothing wraps into range,
+        // and before any KDF can run (a crafted file cannot exhaust memory).
+        if v == 1 {
+            guard t == Int64(KDFParams.v1.t), m == Int64(KDFParams.v1.mKiB) else {
+                throw NdesError.unsupported("KDF parameters")
+            }
+        } else {
+            guard t >= Int64(KDFParams.minT), t <= Int64(KDFParams.maxT),
+                  m >= Int64(KDFParams.minMKiB), m <= Int64(KDFParams.maxMKiB) else {
+                throw NdesError.unsupported("KDF parameters out of bounds")
+            }
         }
+        let kdfParams = KDFParams(t: UInt32(t), mKiB: UInt32(m))
 
-        guard case .string(let wvkB64) = top[2].1 else { throw NdesError.malformed("wrapped_vk is not a string") }
-        guard case .string(let pubB64) = top[3].1 else { throw NdesError.malformed("inbox_pub is not a string") }
+        guard case .string(let wvkB64) = top[rest].1 else { throw NdesError.malformed("wrapped_vk is not a string") }
+        guard case .string(let pubB64) = top[rest + 1].1 else { throw NdesError.malformed("inbox_pub is not a string") }
 
         func b64(_ s: [UInt8], _ len: Int, _ what: String) throws -> [UInt8] {
             guard let d = Base64.decodeCanonical(s), d.count == len else {
@@ -82,8 +125,15 @@ public struct VaultConfig: Equatable, Sendable {
         let salt = try b64(saltB64, 16, "kdf.salt")
         let wvk = try b64(wvkB64, 60, "wrapped_vk")
         let pub = try b64(pubB64, 32, "inbox_pub")
+        var kid: [UInt8]?
+        if bound {
+            guard case .object(let bind) = top[2].1 else { throw NdesError.malformed("vault.json: bind is not an object") }
+            try requireKeys(bind, ["kid"], what: "bind")
+            guard case .string(let kidB64) = bind[0].1 else { throw NdesError.malformed("bind.kid is not a string") }
+            kid = try b64(kidB64, 16, "bind.kid")
+        }
 
-        let cfg = VaultConfig(salt: salt, wrappedVK: wvk, inboxPublicKey: pub)
+        let cfg = VaultConfig(version: Int(v), kdf: kdfParams, salt: salt, bindKID: kid, wrappedVK: wvk, inboxPublicKey: pub)
         guard constantTimeEqual([UInt8](cfg.serialized()), raw) else {
             throw NdesError.malformed("vault.json is not in the canonical writer format")
         }

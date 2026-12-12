@@ -21,7 +21,7 @@ struct SettingsView: View {
 
 private struct GeneralTab: View {
     @Bindable var model: AppModel
-    @AppStorage(Prefs.skipOpenWarning) private var skipOpenWarning = false
+    @AppStorage(Prefs.skipExternalOpenWarning) private var skipOpenWarning = false
 
     private static let lockChoices = [1, 5, 10, 15, 30, 60, 120]
 
@@ -50,7 +50,7 @@ private struct GeneralTab: View {
             }
             Section {
                 Toggle("Bring in new files from the inbox while the vault is unlocked", isOn: $model.autoPull)
-                Toggle("Ask before opening a decrypted copy", isOn: Binding(get: { !skipOpenWarning }, set: { skipOpenWarning = !$0 }))
+                Toggle("Warn before Open in Default App (writes a temporary decrypted copy)", isOn: Binding(get: { !skipOpenWarning }, set: { skipOpenWarning = !$0 }))
             }
         }
         .formStyle(.grouped)
@@ -131,6 +131,22 @@ private struct SecurityTab: View {
                 }
             }
             Section {
+                LabeledContent("Vault protection") {
+                    HStack {
+                        Text(model.lockState != .unlocked ? "Unlock to see"
+                             : model.kdfUpgradeAvailable ? "Standard (64 MiB)" : "Strong (1 GiB)")
+                        if model.lockState == .unlocked, model.kdfUpgradeAvailable {
+                            Button("Upgrade…") { model.offerKDFUpgrade() }
+                                .disabled(model.kdfUpgrade != .hidden)
+                        }
+                    }
+                }
+            } footer: {
+                Text("How much work it takes to try one passphrase against a copy of vault.json (Argon2id memory). Strong is about 20 times slower to guess and takes about 3 seconds to unlock.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            BindSection(model: model)
+            Section {
                 ChangePassphrase(model: model)
             } header: {
                 Text("Passphrase")
@@ -148,6 +164,9 @@ private struct SecurityTab: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: Binding(get: { model.kdfUpgrade != .hidden && model.kdfUpgradeFromSettings }, set: { _ in })) {
+            KDFUpgradeView(model: model)
+        }
     }
 }
 
@@ -162,7 +181,7 @@ struct RecoveryReveal: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let key {
+            if let key, model.lockState == .unlocked {
                 Text(verbatim: key).font(.system(.body, design: .monospaced).bold()).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
@@ -196,7 +215,7 @@ struct RecoveryReveal: View {
         Task {
             let k = await model.revealRecoveryKey(passphrase: p)
             working = false
-            guard let k else { return }
+            guard let k, model.lockState == .unlocked else { return }
             key = k
             hideTask = Task {
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
@@ -211,33 +230,42 @@ struct RecoveryReveal: View {
 struct ChangePassphrase: View {
     @Bindable var model: AppModel
     @State private var current = ""
-    @State private var new = ""
-    @State private var again = ""
+    @State private var draft = NewPassphraseDraft()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if model.lockState != .unlocked {
                 Text("Unlock the vault to change its passphrase.").foregroundStyle(.secondary)
+            } else if model.sessionFromRecoveryKey {
+                Text("You opened the vault with the recovery key.").foregroundStyle(.secondary)
+                Button("Set a new passphrase…") { model.offerNewPassphrase() }
             } else {
                 SecureField("Current passphrase", text: $current)
-                SecureField("New passphrase (at least \(AppModel.minPassphraseCharacters) characters)", text: $new)
-                SecureField("New passphrase again", text: $again).onSubmit { change() }
+                NewPassphraseFields(draft: $draft, submit: change)
+                    .disabled(model.changingPassphrase)
                 HStack {
                     Button(model.changingPassphrase ? "Changing…" : "Change passphrase") { change() }
-                        .disabled(current.isEmpty || new.isEmpty || again.isEmpty || model.changingPassphrase)
+                        .disabled(current.isEmpty || !draft.ready || model.changingPassphrase)
                     if model.touchIDEnabled { Text("The saved Touch ID passphrase is replaced too.").font(.caption).foregroundStyle(.secondary) }
                 }
             }
             if let m = model.passphraseMessage { Text(verbatim: m).font(.callout) }
         }
-        .onChange(of: model.lockState) { _, _ in current = ""; new = ""; again = "" }
-        .onDisappear { current = ""; new = ""; again = "" }
+        .onChange(of: model.lockState) { _, state in
+            if state != .unlocked { current = ""; draft = NewPassphraseDraft() }
+        }
+        .onDisappear { current = ""; draft = NewPassphraseDraft() }
     }
 
     private func change() {
-        let (c, n, a) = (current, new, again)
+        guard !current.isEmpty, draft.ready, !model.changingPassphrase else { return }
+        let (c, n, a) = (current, draft.passphrase, draft.repeated)
         Task {
-            if await model.changePassphrase(current: c, new: n, repeated: a) { current = ""; new = ""; again = "" }
+            if await model.changePassphrase(current: c, new: n, repeated: a) {
+                current = ""
+                draft = NewPassphraseDraft()
+                draft.generate()
+            }
         }
     }
 }

@@ -12,12 +12,14 @@ Generation is deterministic: every key, id and nonce is `SHA-256("valv-testvecto
 
 - `vectors.json`: describes every vector. All byte fields are lowercase hex. Metadata strings are given as UTF-8 hex (`*_hex`), and `mtime`, `rev` and `size` as decimal strings so no JSON parser rounds them through a float. `readable` fields are for humans only.
 - `vault/vault.json`: the vault config, as stored (base64 as the format requires). `vectors.json` → `vault` has the hex breakdown: passphrase, salt, KEK, VK, wrap nonce, `config_aad`, `wrapped_vk`, K_wrap, the inbox private key before and after clamping, `inbox_pub`, K_auth, the recovery key and its 3-byte checksum. `passphrase_normalization` gives one passphrase in NFD and NFC; both must derive the listed KEK with the vault salt.
+- `vault/vault_v2.json`: the same VK as a version 2 vault.json (SPEC 4.2) with `t` = 4, `m_kib` = 98304, its own salt and wrap nonce, and the `ndes-config-v2` label in `config_aad`. `vectors.json` → `vault_v2` has the hex breakdown (salt, KEK, wrap nonce, `config_aad`, `wrapped_vk`). Readers must parse it with those parameters, derive the listed KEK, unwrap the same VK, and re-encrypt it to identical bytes.
+- `vault/vault_v3_bound.json`: the same VK as a version 3 vault.json bound to a device secret (SPEC 4.7), at the v2 vector's cost. `vectors.json` → `vault_v3_bound` lists the device secret, `kid`, salt, the Argon2id output, the KEK (HKDF of the Argon2id output with the device secret as salt), wrap nonce, `config_aad` (99 bytes, label `ndes-config-v3`, kid last) and `wrapped_vk`. Readers must refuse it without the device secret (`device_bound`), open it with it, and re-encrypt it to identical bytes.
 - `objects/*.obj` with `objects/*.plain`: object files and their plaintext. `path` is where each file lives in a vault; readers derive the expected file_id from it (SPEC 4.1). `vectors.json` → `objects` lists file_id, FK, K_content, K_meta, wrap nonce and AAD, `wrapped_fk`, metadata (fields, padded plaintext, nonce, AAD, blob), the full header, `ct_total`, and each chunk's offset, lengths, nonce and tag. `plaintext_len` is the real size (also the metadata `size`) and `padded_len` the stored plaintext length after padding (SPEC 5.3); chunk `plaintext_len` values count padded bytes. Files up to 4096 bytes are also inlined as hex.
 - `objects/nfd_name.obj`: an object whose name and dir are stored in NFD by another writer. Readers must accept it; `warn_non_nfc` marks it so tools can warn.
 - `inbox/inbox.inb`, `inbox/inbox.plain`, `inbox/inbox_ingested.obj`: an inbox file, its plaintext, and the object produced by ingesting it with `ingest.wrap_nonce`. Also lists eph_priv (raw; X25519 clamps it), eph_pub, the DH result, K_auth, the HKDF input key material (`DH | K_auth`) and salt.
 - `vectors.json` → `recovery_keys`: recovery key inputs that must decode to `vk`, or fail with the given class (typos, the old 52-character format, a non-ASCII look-alike letter).
 - `vectors.json` → `metadata`: writer encodings. For each input, the canonical JSON (unpadded) and padded length, or `"error": "metadata"` if a writer must reject the input.
-- `negative/*`: files that must be rejected. `vectors.json` → `negative` gives the kind (`vault`, `object`, `inbox`), the passphrase for vault cases, the vault `path` for object and inbox cases (the expected file_id comes from it), and the expected error class. Object and inbox cases use the keys from `vault/vault.json`. For metadata cases `meta_plaintext` is the raw padded plaintext inside the (correctly encrypted) object.
+- `negative/*`: files that must be rejected. `vectors.json` → `negative` gives the kind (`vault`, `object`, `inbox`), the passphrase for vault cases (and `device_secret` for the bound ones, when the case gives one), the vault `path` for object and inbox cases (the expected file_id comes from it), and the expected error class. Object and inbox cases use the keys from `vault/vault.json`. For metadata cases `meta_plaintext` is the raw padded plaintext inside the (correctly encrypted) object.
 
 All object and inbox vectors are decrypted with the keys from `vault/vault.json` and its passphrase.
 
@@ -26,12 +28,13 @@ All object and inbox vectors are decrypted with the keys from `vault/vault.json`
 | Class | Meaning |
 |---|---|
 | `malformed` | Bad structure: magic, kind, `meta_len`, failed structural check (SPEC 5.3: includes a stored length that is not a padded size, metadata `size` that does not match it, and non-zero padding), non-canonical vault.json, all-zero X25519 result. |
-| `unsupported` | An object or inbox version other than 2, or a vault.json version or KDF parameters ndes does not accept; checked before the KDF runs. |
+| `unsupported` | An object or inbox version other than 2, or a vault.json version other than 1, 2 and 3, or KDF parameters outside what that version accepts (v1: exactly t=3, m_kib=65536; v2 and v3: t 3..10, m_kib 65536..4194304; p=1); checked before the KDF runs. |
 | `auth` | An AEAD tag did not verify. |
 | `metadata` | Metadata decrypted but is not canonical or breaks a field rule (SPEC 5.2). |
 | `wrong_passphrase` | `wrapped_vk` did not open: wrong passphrase or altered vault.json. |
 | `inbox_key_mismatch` | `wrapped_vk` opened but `inbox_pub` is not the one derived from VK. |
 | `recovery_typo` | A recovery key's checksum does not match. |
+| `device_bound` | A version 3 (device-bound) vault.json and no device secret, or one whose kid is not `bind.kid`; checked before the KDF runs. |
 | `path` | The path is not a valid name (uppercase hex, wrong prefix directory) or does not match the header file_id. |
 
 An implementation must reject each negative vector; matching the class is the goal.

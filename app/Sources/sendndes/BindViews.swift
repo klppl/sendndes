@@ -1,0 +1,203 @@
+import AppCore
+import SwiftUI
+
+/// Settings > Security: "Bind vault to this Mac" (SPEC 4.7). Off by default; each direction asks for proof.
+struct BindSection: View {
+    @Bindable var model: AppModel
+    @State private var sheet: Sheet?
+
+    enum Sheet: Identifiable { case bind, unbind; var id: Self { self } }
+
+    static let explanation = "A copy of your vault folder (iCloud, backup, a stolen disk) can't be unlocked with the passphrase alone. On another Mac, after reinstalling macOS, or if this Mac's Keychain is reset, you need your recovery key."
+
+    var body: some View {
+        Section {
+            Toggle("Bind vault to this Mac", isOn: Binding(
+                get: { model.vaultBound == true },
+                set: { on in sheet = on ? .bind : .unbind }))
+                .disabled(model.lockState != .unlocked || model.sessionFromRecoveryKey || model.bindBusy
+                          || (model.vaultBound == true && !model.deviceKeyHere))
+            if model.vaultBound == true, model.deviceKeyHere, let loc = model.deviceKeyLocation {
+                LabeledContent("Device key stored in") { Text(verbatim: loc.label).multilineTextAlignment(.trailing) }
+            }
+            if model.vaultBound == true && !model.deviceKeyHere {
+                Text(verbatim: "This vault is bound to another Mac. Open it with the recovery key and set a new passphrase to remove the binding.")
+                    .font(.callout)
+            } else if model.lockState != .unlocked {
+                Text("Unlock the vault to change this.").font(.callout).foregroundStyle(.secondary)
+            } else if model.sessionFromRecoveryKey {
+                Text("Set a new passphrase first.").font(.callout).foregroundStyle(.secondary)
+            }
+            if let m = model.bindMessage { Text(verbatim: m).font(.callout) }
+        } footer: {
+            Text(Self.explanation).font(.caption).foregroundStyle(.secondary)
+        }
+        .sheet(item: $sheet) { which in
+            switch which {
+            case .bind: BindSheet(model: model) { sheet = nil }
+            case .unbind: UnbindSheet(model: model) { sheet = nil }
+            }
+        }
+    }
+}
+
+/// Turning it on: the passphrase and the recovery key, so the vault never depends on this Mac unless the
+/// user can still open it without it.
+struct BindSheet: View {
+    @Bindable var model: AppModel
+    let close: () -> Void
+    @State private var pass = ""
+    @State private var key = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            SheetHeader(mood: model.bindBusy ? .working : .happy, title: "Bind vault to this Mac")
+            Text(BindSection.explanation)
+                .label(.body).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
+            Text("Type your passphrase and your recovery key. The recovery key is the only way into this vault from anywhere else, so check that you have it before the vault depends on this Mac.")
+                .label(.callout).foregroundStyle(Theme.inkSoft).fixedSize(horizontal: false, vertical: true)
+            SecureField("Passphrase", text: $pass)
+            TextField("Recovery key (XXXX-XXXX-…)", text: $key)
+                .font(.system(.body, design: .monospaced)).autocorrectionDisabled()
+            if let m = model.bindMessage { Text(verbatim: m).font(.callout) }
+            HStack {
+                if model.bindBusy { ProgressView().controlSize(.small); Text("Binding… don't lock the vault.").font(.callout) }
+                Spacer()
+                Button("Cancel") { finish() }.keyboardShortcut(.cancelAction).disabled(model.bindBusy)
+                Button("Bind") { bind() }.keyboardShortcut(.defaultAction)
+                    .disabled(pass.isEmpty || key.isEmpty || model.bindBusy)
+            }
+        }
+        .padding(24).frame(width: 520)
+        .background(Theme.paper)
+        .interactiveDismissDisabled()
+        .onAppear { model.bindMessage = nil }
+        .onChange(of: model.lockState) { _, s in if s != .unlocked { finish() } }
+    }
+
+    private func bind() {
+        let (p, k) = (pass, key)
+        Task {
+            if await model.bindToThisMac(passphrase: p, recoveryKey: k) { finish() }
+        }
+    }
+
+    private func finish() { pass = ""; key = ""; close() }
+}
+
+/// Turning it off: the passphrase (the device key comes from the Keychain).
+struct UnbindSheet: View {
+    @Bindable var model: AppModel
+    let close: () -> Void
+    @State private var pass = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            SheetHeader(mood: model.bindBusy ? .working : .happy, title: "Unbind vault from this Mac")
+            Text("Afterwards the passphrase alone opens the vault again, on any Mac and from any copy of the vault folder made from now on. Copies made while it was bound still need this Mac or the recovery key.")
+                .label(.body).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
+            SecureField("Passphrase", text: $pass).onSubmit { if !pass.isEmpty { unbind() } }
+            if let m = model.bindMessage { Text(verbatim: m).font(.callout) }
+            HStack {
+                if model.bindBusy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Cancel") { finish() }.keyboardShortcut(.cancelAction).disabled(model.bindBusy)
+                Button("Unbind") { unbind() }.keyboardShortcut(.defaultAction).disabled(pass.isEmpty || model.bindBusy)
+            }
+        }
+        .padding(24).frame(width: 480)
+        .background(Theme.paper)
+        .interactiveDismissDisabled()
+        .onAppear { model.bindMessage = nil }
+        .onChange(of: model.lockState) { _, s in if s != .unlocked { finish() } }
+    }
+
+    private func unbind() {
+        let p = pass
+        Task { if await model.unbindFromThisMac(passphrase: p) { finish() } }
+    }
+
+    private func finish() { pass = ""; close() }
+}
+
+/// The lock screen's way in without the passphrase (or without the Mac a vault is bound to).
+struct RecoveryUnlockSheet: View {
+    @Bindable var model: AppModel
+    let close: () -> Void
+    @State private var key = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            SheetHeader(mood: .happy, title: "Unlock with the recovery key")
+            Text("The recovery key opens the vault on any Mac, without the passphrase. Afterwards you can set a new passphrase.")
+                .label(.body).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
+            TextField("XXXX-XXXX-…", text: $key)
+                .font(.system(.body, design: .monospaced)).autocorrectionDisabled()
+                .onSubmit { unlock() }
+            HStack {
+                Spacer()
+                Button("Cancel") { finish() }.keyboardShortcut(.cancelAction)
+                Button("Unlock") { unlock() }.keyboardShortcut(.defaultAction).disabled(key.isEmpty)
+            }
+        }
+        .padding(24).frame(width: 520)
+        .background(Theme.paper)
+    }
+
+    private func unlock() {
+        guard !key.isEmpty else { return }
+        let k = key
+        finish()
+        Task { await model.unlock(recoveryKey: k) }
+    }
+
+    private func finish() { key = ""; close() }
+}
+
+/// After a recovery-key unlock: set a new passphrase (this removes a binding to another Mac), and optionally
+/// bind the vault to this Mac again.
+struct NewPassphraseSheet: View {
+    @Bindable var model: AppModel
+    @State private var draft = NewPassphraseDraft()
+    @State private var bindAgain = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            SheetHeader(mood: model.changingPassphrase ? .working : .happy, title: "Set a new passphrase")
+            Text("You opened the vault with the recovery key. Choose a passphrase for everyday unlocking. Your files and your recovery key stay the same.")
+                .label(.body).foregroundStyle(Theme.ink).fixedSize(horizontal: false, vertical: true)
+            if model.vaultBound == true {
+                Text("The vault is bound to a Mac. The new passphrase removes that binding, so it opens the vault on its own again.")
+                    .label(.callout).foregroundStyle(Theme.inkSoft).fixedSize(horizontal: false, vertical: true)
+            }
+            NewPassphraseFields(draft: $draft, submit: save).disabled(model.changingPassphrase)
+            if model.bindAvailable {
+                Toggle("Bind the vault to this Mac afterwards", isOn: $bindAgain).toggleStyle(.checkbox)
+                if bindAgain {
+                    Text(BindSection.explanation).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let m = model.newPassphraseMessage { Text(verbatim: m).font(.callout) }
+            if let m = model.bindMessage { Text(verbatim: m).font(.callout) }
+            HStack {
+                Spacer()
+                Button("Later") { model.dismissNewPassphrase() }.keyboardShortcut(.cancelAction).disabled(model.changingPassphrase)
+                Button(model.changingPassphrase ? "Saving…" : "Set passphrase") { save() }.keyboardShortcut(.defaultAction)
+                    .disabled(!draft.ready || model.changingPassphrase)
+            }
+        }
+        .padding(24).frame(width: 540)
+        .background(Theme.paper)
+        .interactiveDismissDisabled()
+        .onAppear { if draft.passphrase.isEmpty { draft.generate() } }
+    }
+
+    private func save() {
+        guard draft.ready else { return }
+        let (n, r, b) = (draft.passphrase, draft.repeated, bindAgain)
+        Task {
+            if await model.setPassphraseAfterRecovery(new: n, repeated: r, bindAgain: b) { draft = NewPassphraseDraft() }
+        }
+    }
+}

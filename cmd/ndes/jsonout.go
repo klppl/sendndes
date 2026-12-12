@@ -18,7 +18,7 @@ import (
 type jsonLines struct{ w io.Writer }
 
 // rec writes one record. kv is alternating key, value pairs after "type".
-func (j jsonLines) rec(typ string, kv ...any) {
+func (j jsonLines) rec(typ string, kv ...any) error {
 	var b bytes.Buffer
 	b.WriteString(`{"type":`)
 	writeJSON(&b, typ)
@@ -29,7 +29,8 @@ func (j jsonLines) rec(typ string, kv ...any) {
 		writeJSON(&b, kv[i+1])
 	}
 	b.WriteString("}\n")
-	_, _ = j.w.Write(b.Bytes()) // one Write per line
+	_, err := j.w.Write(b.Bytes()) // one Write per line
+	return err
 }
 
 func writeJSON(b *bytes.Buffer, v any) {
@@ -73,6 +74,9 @@ func jsonErrCode(err error) string {
 	switch {
 	case errors.Is(err, core.ErrWrongPassphrase):
 		return "wrong-passphrase"
+	case errors.Is(err, core.ErrDeviceBound):
+		// Before ErrUnsupported: the app says "bound to another Mac" (SPEC 4.7).
+		return "device-bound"
 	case errors.Is(err, errNotAVault), errors.Is(err, os.ErrNotExist):
 		return "not-a-vault"
 	case errors.Is(err, errSourceChanged):
@@ -80,7 +84,9 @@ func jsonErrCode(err error) string {
 	case errors.Is(err, core.ErrMetadata):
 		return "bad-name"
 	case errors.Is(err, core.ErrMalformed), errors.Is(err, core.ErrUnsupported),
-		errors.Is(err, core.ErrInboxKeyMismatch):
+		errors.Is(err, core.ErrInboxKeyMismatch),
+		// --vault-key-stdin: vault.json no longer matches the session's key.
+		errors.Is(err, core.ErrWrongRecoveryKey), errors.Is(err, core.ErrVaultAltered):
 		return "vault-unreadable"
 	case errors.As(err, &hs):
 		switch hs.status {

@@ -4,8 +4,6 @@ import Foundation
 /// Passphrase encoding (SPEC 3): valid UTF-8, then NFC, then its UTF-8 bytes.
 /// No trimming, no case folding.
 enum Passphrase {
-    static let minimumCodePoints = 12
-
     static func normalizedUTF8(_ s: String) -> [UInt8] {
         // A Swift String is always valid Unicode, so only NFC is needed here.
         Array(s.precomposedStringWithCanonicalMapping.utf8)
@@ -16,11 +14,6 @@ enum Passphrase {
         defer { wipe(&raw) }
         guard isValidUTF8(raw) else { throw NdesError.malformed("passphrase is not valid UTF-8") }
         return normalizedUTF8(String(decoding: raw, as: UTF8.self))
-    }
-
-    /// Code points counted after NFC.
-    static func isLongEnough(normalized: [UInt8]) -> Bool {
-        String(decoding: normalized, as: UTF8.self).unicodeScalars.count >= minimumCodePoints
     }
 }
 
@@ -77,23 +70,53 @@ public final class Vault: Sendable {
     /// are immutable and cannot be wiped in place, callers that want to wipe
     /// passphrase bytes in memory after unlock should prefer
     /// `unlock(vaultJSON:passphraseUTF8:)` and wipe their own buffer.
-    public static func unlock<D: DataProtocol>(vaultJSON: D, passphrase: String) throws -> Vault {
+    ///
+    /// A device-bound vault (SPEC 4.7) also needs `deviceSecret`, the 32 bytes
+    /// its `bind.kid` names; without it, or with another one, this throws
+    /// `.deviceBound` before the KDF runs. An unbound vault ignores it.
+    public static func unlock<D: DataProtocol>(vaultJSON: D, passphrase: String, deviceSecret: [UInt8]? = nil) throws -> Vault {
         let config = try VaultConfig.parse(vaultJSON)  // before the KDF runs
         var pw = Passphrase.normalizedUTF8(passphrase)
         defer { wipe(&pw) }
-        return try unlock(config: config, normalizedPassphrase: pw)
+        return try unlock(config: config, normalizedPassphrase: pw, deviceSecret: deviceSecret)
     }
 
     /// For passphrases read as bytes (stdin): rejects invalid UTF-8, then NFC.
-    public static func unlock<D: DataProtocol, P: DataProtocol>(vaultJSON: D, passphraseUTF8: P) throws -> Vault {
+    public static func unlock<D: DataProtocol, P: DataProtocol>(vaultJSON: D, passphraseUTF8: P, deviceSecret: [UInt8]? = nil) throws -> Vault {
         let config = try VaultConfig.parse(vaultJSON)
         var pw = try Passphrase.normalizedUTF8(bytes: passphraseUTF8)
         defer { wipe(&pw) }
-        return try unlock(config: config, normalizedPassphrase: pw)
+        return try unlock(config: config, normalizedPassphrase: pw, deviceSecret: deviceSecret)
     }
 
-    static func unlock(config: VaultConfig, normalizedPassphrase pw: [UInt8]) throws -> Vault {
-        let kek = try Argon2id.deriveKEK(passphraseUTF8: pw, salt: config.salt)
+    /// `bind.kid` for a device secret (SPEC 4.7): the first 16 bytes of
+    /// HKDF-SHA256(ikm = secret, salt = empty, info = "ndes/v1/bind-kid").
+    public static func bindKID(deviceSecret: [UInt8]) -> [UInt8] {
+        precondition(deviceSecret.count == 32, "a device secret is 32 bytes")
+        var full = keyBytes(hkdf32(SymmetricKey(data: deviceSecret), info: Label.bindKID))
+        defer { wipe(&full) }
+        return Array(full.prefix(16))
+    }
+
+    /// SPEC 4.7: a bound config needs the secret its kid names.
+    static func checkDevice(_ config: VaultConfig, _ secret: [UInt8]?) throws {
+        guard let kid = config.bindKID else { return }
+        guard let secret, secret.count == 32, constantTimeEqual(bindKID(deviceSecret: secret), kid) else {
+            throw NdesError.deviceBound
+        }
+    }
+
+    /// The KEK of a config: Argon2id, and for a bound one HKDF of it with
+    /// the device secret as salt (SPEC 4.7).
+    static func kek(_ config: VaultConfig, normalizedPassphrase pw: [UInt8], deviceSecret: [UInt8]?) throws -> SymmetricKey {
+        let argon = try Argon2id.deriveKEK(passphraseUTF8: pw, salt: config.salt, params: config.kdf)
+        guard config.isBound, let deviceSecret else { return argon }
+        return hkdf32(argon, salt: deviceSecret, info: Label.kekDeviceBound)
+    }
+
+    static func unlock(config: VaultConfig, normalizedPassphrase pw: [UInt8], deviceSecret: [UInt8]? = nil) throws -> Vault {
+        try checkDevice(config, deviceSecret)
+        let kek = try kek(config, normalizedPassphrase: pw, deviceSecret: deviceSecret)
         let nonce = config.wrappedVK.copy(from: 0, count: 12)
         let sealed = config.wrappedVK.copy(from: 12, count: 48)
         var vkData: Data
@@ -118,34 +141,48 @@ public final class Vault: Sendable {
         public let recoveryKey: String
     }
 
-    /// Generates VK, salt and nonce and builds vault.json in memory (SPEC 4.3 init step 1).
-    public static func create(passphrase: String, allowWeakPassphrase: Bool = false) throws -> Created {
+    /// Generates VK, salt and nonce and builds vault.json in memory (SPEC 4.3 init step 1),
+    /// version 2 with KDF cost `kdf`.
+    public static func create(passphrase: String, allowWeakPassphrase: Bool = false, kdf: KDFParams = .default) throws -> Created {
+        if !allowWeakPassphrase, let refusal = PassphrasePolicy.assess(passphrase).refusal {
+            throw NdesError.weakPassphrase(refusal)
+        }
         var pw = Passphrase.normalizedUTF8(passphrase)
         defer { wipe(&pw) }
-        guard allowWeakPassphrase || Passphrase.isLongEnough(normalized: pw) else { throw NdesError.weakPassphrase }
         var vkRaw = Random.bytes(32, for: .vk)
         let vault = try Vault(vkKey: takeKey(&vkRaw))
-        let json = try vault.wrap(normalizedPassphrase: pw)
+        let json = try vault.wrap(normalizedPassphrase: pw, kdf: kdf)
         return Created(vault: vault, vaultJSON: json, recoveryKey: vault.recoveryKey)
     }
 
-    /// A new vault.json for this VK under a new passphrase, with a fresh
-    /// random salt and wrap nonce (SPEC 4.4, 4.5 step 3).
-    public func makeVaultJSON(passphrase: String, allowWeakPassphrase: Bool = false) throws -> Data {
+    /// A new vault.json (version 2, KDF cost `kdf`) for this VK under a
+    /// passphrase, with a fresh random salt and wrap nonce (SPEC 4.4, 4.5
+    /// step 3, 4.6).
+    ///
+    /// With `deviceSecret` (32 bytes) the file is version 3, bound to it (SPEC 4.7).
+    public func makeVaultJSON(passphrase: String, allowWeakPassphrase: Bool = false, kdf: KDFParams = .default,
+                              deviceSecret: [UInt8]? = nil) throws -> Data {
+        if !allowWeakPassphrase, let refusal = PassphrasePolicy.assess(passphrase).refusal {
+            throw NdesError.weakPassphrase(refusal)
+        }
         var pw = Passphrase.normalizedUTF8(passphrase)
         defer { wipe(&pw) }
-        guard allowWeakPassphrase || Passphrase.isLongEnough(normalized: pw) else { throw NdesError.weakPassphrase }
-        return try wrap(normalizedPassphrase: pw)
+        return try wrap(normalizedPassphrase: pw, kdf: kdf, deviceSecret: deviceSecret)
     }
 
-    private func wrap(normalizedPassphrase pw: [UInt8]) throws -> Data {
+    private func wrap(normalizedPassphrase pw: [UInt8], kdf: KDFParams, deviceSecret: [UInt8]? = nil) throws -> Data {
+        guard kdf.isValid else { throw NdesError.unsupported("KDF parameters out of bounds") }
+        if let deviceSecret, deviceSecret.count != 32 { throw NdesError.malformed("a device secret is 32 bytes") }
+        let v = deviceSecret == nil ? VaultConfig.currentVersion : 3
+        let kid = deviceSecret.map { Vault.bindKID(deviceSecret: $0) }
         let salt = Random.bytes(KDFParams.saltBytes, for: .kdfSalt)
         let nonce = Random.bytes(12, for: .vkWrapNonce)
         // config_aad needs inbox_pub and the salt; the ciphertext is filled in below.
-        let draft = VaultConfig(salt: salt, wrappedVK: [UInt8](repeating: 0, count: 60), inboxPublicKey: inboxPublicKey)
-        let kek = try Argon2id.deriveKEK(passphraseUTF8: pw, salt: salt)
+        let draft = VaultConfig(version: v, kdf: kdf, salt: salt, bindKID: kid, wrappedVK: [UInt8](repeating: 0, count: 60),
+                                inboxPublicKey: inboxPublicKey)
+        let kek = try Vault.kek(draft, normalizedPassphrase: pw, deviceSecret: deviceSecret)
         let sealed = vk.withUnsafeBytes { AEAD.seal($0, key: kek, nonce: nonce, aad: draft.configAAD) }
-        let config = VaultConfig(salt: salt, wrappedVK: nonce + sealed, inboxPublicKey: inboxPublicKey)
+        let config = VaultConfig(version: v, kdf: kdf, salt: salt, bindKID: kid, wrappedVK: nonce + sealed, inboxPublicKey: inboxPublicKey)
         return config.serialized()
     }
 }

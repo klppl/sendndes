@@ -1,0 +1,248 @@
+{
+  "effSHA256": "18586c092f641ecd1a471dd6ab35618ab69f0aa7483486424f7caf0996d06259",
+  "commonSHA256": "c63d5e4ccc31344d662583cc39ca4bd5bd20517ff1d24501f0c4e0c22d9b722a",
+  "swedishSHA256": "84ad5657b13a614b4c0a2c854baf5bcada09bb4b7d397aa1414ae38d298c9f93",
+  "unicodeSHA256": "5ad58101cf55c3f2a5e1b341478492e1142e11c1021542b63304e2fa72f0e91a",
+  "cases": [
+    {
+      "name": "short",
+      "passphrase": "tiny",
+      "bits": 0,
+      "refusal": "Use at least 12 characters."
+    },
+    {
+      "name": "nfc code point floor",
+      "passphrase": "äbbbbbbbbbb",
+      "bits": 0,
+      "refusal": "Use at least 12 characters."
+    },
+    {
+      "name": "common password",
+      "passphrase": "P@ssw0rd12345",
+      "bits": 12,
+      "refusal": "That passphrase uses a common password or app name."
+    },
+    {
+      "name": "branded year",
+      "passphrase": "Sendnudes2026",
+      "bits": 14,
+      "refusal": "Adding a year or date to a common word is easy to guess."
+    },
+    {
+      "name": "leet app name and year",
+      "passphrase": "s3ndnd3s-2026!",
+      "bits": 16,
+      "refusal": "Adding a year or date to a common word is easy to guess."
+    },
+    {
+      "name": "brand fragment",
+      "passphrase": "vault-vault-ndes",
+      "bits": 18,
+      "refusal": "That passphrase uses a common password or app name."
+    },
+    {
+      "name": "common phrase",
+      "passphrase": "correct-horse-battery-staple",
+      "bits": 6,
+      "refusal": "That passphrase is too common."
+    },
+    {
+      "name": "date with punctuation",
+      "passphrase": "Password-12/31/2026",
+      "bits": 21,
+      "refusal": "Adding a year or date to a common word is easy to guess."
+    },
+    {
+      "name": "date patterns",
+      "passphrase": "2001-02-03 04.05.1987",
+      "bits": 30,
+      "refusal": "Avoid using years or dates."
+    },
+    {
+      "name": "character repeats",
+      "passphrase": "zzzzzzzzzzzzzzzzzzzz",
+      "bits": 8,
+      "refusal": "Avoid repeating words or characters."
+    },
+    {
+      "name": "substring repeats",
+      "passphrase": "ZxP9ZxP9ZxP9ZxP9ZxP9",
+      "bits": 20,
+      "refusal": "Avoid repeating words or characters."
+    },
+    {
+      "name": "keyboard rows",
+      "passphrase": "qwertyuiopasdfghjkl",
+      "bits": 13,
+      "refusal": "That passphrase uses a common password or app name."
+    },
+    {
+      "name": "keyboard diagonals",
+      "passphrase": "1qaz2wsx3edc4rfv",
+      "bits": 18,
+      "refusal": "That passphrase uses a common password or app name."
+    },
+    {
+      "name": "alphabet and numbers",
+      "passphrase": "ABCDEFGHIJKLMN9876543",
+      "bits": 14,
+      "refusal": "Avoid alphabet, number or keyboard sequences."
+    },
+    {
+      "name": "three dice words",
+      "passphrase": "vagabond-unshackle-emporium",
+      "bits": 39,
+      "refusal": "Use more randomly chosen words."
+    },
+    {
+      "name": "four dice words",
+      "passphrase": "vagabond-unshackle-emporium-acrobat",
+      "bits": 52,
+      "refusal": null
+    },
+    {
+      "name": "four dice words with spaces",
+      "passphrase": "SNOWPLOW canary ivory pancreas",
+      "bits": 52,
+      "refusal": null
+    },
+    {
+      "name": "four dice words with underscores",
+      "passphrase": "trimming_robin_tamale_goofiness",
+      "bits": 52,
+      "refusal": null
+    },
+    {
+      "name": "insufficient distinct dice words",
+      "passphrase": "vagabond-unshackle-vagabond-acrobat",
+      "bits": 39,
+      "refusal": "Avoid repeating words or characters."
+    },
+    {
+      "name": "repeated word in six draws",
+      "passphrase": "vagabond-unshackle-emporium-acrobat-unshackle-vagabond",
+      "bits": 52,
+      "refusal": null
+    },
+    {
+      "name": "six dice words",
+      "passphrase": "vagabond-unshackle-emporium-acrobat-canary-tamale",
+      "bits": 78,
+      "refusal": null
+    },
+    {
+      "name": "generic threshold passes",
+      "passphrase": "F#r20QhH^C7?upVZ9!K_ewZ9%7bY",
+      "bits": 108,
+      "refusal": null
+    },
+    {
+      "name": "generic threshold refuses",
+      "passphrase": "X4f!bP8?m9rV",
+      "bits": 48,
+      "refusal": "Use a longer, less predictable passphrase."
+    },
+    {
+      "name": "unicode nfc",
+      "passphrase": "åßðÆ çóøýþñ ÉΩЯ勇🎈🌙🐋💎🐳🌿",
+      "bits": 70,
+      "refusal": null
+    },
+    {
+      "name": "unicode nfd",
+      "passphrase": "åßðÆ çóøýþñ ÉΩЯ勇🎈🌙🐋💎🐳🌿",
+      "bits": 70,
+      "refusal": null
+    },
+    {
+      "name": "line breaks",
+      "passphrase": "vagabond\r\nunshackle-emporium-acrobat",
+      "bits": 0,
+      "refusal": "Use valid Unicode without line breaks."
+    },
+    {
+      "name": "long repeat",
+      "passphrase": "ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9ZxP9",
+      "bits": 20,
+      "refusal": "Avoid repeating words or characters."
+    },
+    {
+      "name": "common word with rising suffixes",
+      "passphrase": "password1password2password3password4password5",
+      "refusal": "That passphrase uses a common password or app name.",
+      "bits": 45
+    },
+    {
+      "name": "app name with rising years",
+      "passphrase": "vault2026vault2027vault2028vault2029",
+      "refusal": "Adding a year or date to a common word is easy to guess.",
+      "bits": 56
+    },
+    {
+      "name": "predictable prose",
+      "passphrase": "myverysecureandstrongpassword",
+      "refusal": "That passphrase uses a common password or app name.",
+      "bits": 52
+    },
+    {
+      "name": "common pangram",
+      "passphrase": "TheQuickBrownFoxJumpsOverTheLazyDog",
+      "refusal": "That passphrase is too common.",
+      "bits": 6
+    },
+    {
+      "name": "unaccented Swedish prose",
+      "passphrase": "hemligtlosenord",
+      "bits": 16,
+      "refusal": "Use more randomly chosen words."
+    },
+    {
+      "name": "accented Swedish prose",
+      "passphrase": "hemligtlösenord",
+      "bits": 16,
+      "refusal": "Use more randomly chosen words."
+    },
+    {
+      "name": "uppercase Swedish prose",
+      "passphrase": "HEMLIGTLÖSENORD",
+      "bits": 16,
+      "refusal": "Use more randomly chosen words."
+    },
+    {
+      "name": "Swedish words uppercase",
+      "passphrase": "KATT HUND SOMMAR VINTER SVERIGE STOCKHOLM",
+      "bits": 48,
+      "refusal": "Use more randomly chosen words."
+    },
+    {
+      "name": "Swedish prose with decomposed accents",
+      "passphrase": "HEMLIGTLÖSENORD",
+      "bits": 16,
+      "refusal": "Use more randomly chosen words."
+    },
+    {
+      "name": "unknown alphabetic prose",
+      "passphrase": "tcnmeyjkpxgwdvr",
+      "bits": 45,
+      "refusal": "Use a longer, less predictable passphrase."
+    },
+    {
+      "name": "Apple Passwords style groups",
+      "passphrase": "xK9mPq-rT4vWz-bN7jLc",
+      "bits": 72,
+      "refusal": null
+    },
+    {
+      "name": "mixed character classes with punctuation",
+      "passphrase": "K9#mP2!qR7@vW4$bN8%z",
+      "bits": 72,
+      "refusal": null
+    },
+    {
+      "name": "mixed character classes with underscore",
+      "passphrase": "F#r20QhH^C7?upVZ9!K_ew",
+      "bits": 82,
+      "refusal": null
+    }
+  ]
+}

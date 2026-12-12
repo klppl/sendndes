@@ -51,21 +51,6 @@ struct FolderPicker: View {
     }
 }
 
-/// One live requirement in a form: grey while unmet, a green tick once met.
-struct CheckRow: View {
-    let text: String
-    let met: Bool
-    var body: some View {
-        Label {
-            Text(text).label(.callout, weight: .medium).foregroundStyle(met ? Theme.ink : Theme.inkSoft)
-        } icon: {
-            Image(systemName: met ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(met ? Theme.mintText : Theme.inkSoft)
-        }
-        .accessibilityValue(met ? "done" : "not yet")
-    }
-}
-
 // MARK: Welcome (no vault yet)
 
 struct WelcomeView: View {
@@ -136,6 +121,7 @@ struct LockScreen: View {
     @State private var passphrase = ""
     @State private var shakes: CGFloat = 0
     @State private var confirmForget = false
+    @State private var showRecovery = false
     @FocusState private var fieldFocused: Bool
 
     private var unlocking: Bool { model.lockState == .unlocking }
@@ -158,6 +144,8 @@ struct LockScreen: View {
                         .buttonStyle(.chunkyQuietSmall).disabled(unlocking)
                 }
                 if let m = model.vaultMessage { Banner(kind: .error, text: m).frame(maxWidth: 400) }
+                Button("Use Recovery Key…") { showRecovery = true }
+                    .buttonStyle(.link).disabled(unlocking)
             }
             .modifier(Shake(shakes: shakes))
             .padding(28)
@@ -180,6 +168,7 @@ struct LockScreen: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             if !TouchIDPrompt.inFlight { TouchIDPrompt.armed = true }
         }
+        .sheet(isPresented: $showRecovery) { RecoveryUnlockSheet(model: model) { showRecovery = false } }
         .onChange(of: model.vaultMessage) { _, new in
             if new != nil && model.lockState == .locked { withAnimation(.linear(duration: 0.45)) { shakes += 3 } }
         }
@@ -326,14 +315,9 @@ struct CreateVaultView: View {
     @State private var folderIsVault = false
     /// The folder chosen had files in it, so the vault goes in a new folder inside it (`ndes init` makes it).
     @State private var madeSubfolder = false
-    @State private var pass = ""
-    @State private var again = ""
+    @State private var draft = NewPassphraseDraft()
 
-    private var longEnough: Bool {
-        pass.precomposedStringWithCanonicalMapping.unicodeScalars.count >= AppModel.minPassphraseCharacters
-    }
-    private var matching: Bool { !pass.isEmpty && pass == again }
-    private var ready: Bool { !folder.isEmpty && !folderIsVault && longEnough && matching }
+    private var ready: Bool { !folder.isEmpty && !folderIsVault && draft.ready }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -346,17 +330,8 @@ struct CreateVaultView: View {
                 Banner(kind: .info, text: "That folder already has files in it, so the vault goes in a new folder inside it: \((folder as NSString).lastPathComponent).")
             }
             FieldLabel(title: "Passphrase") {
-                VStack(spacing: 8) {
-                    SecureField("Passphrase", text: $pass)
-                        .textFieldStyle(StickerFieldStyle(icon: "key.fill")).labelsHidden()
-                    SecureField("Repeat passphrase", text: $again)
-                        .textFieldStyle(StickerFieldStyle(icon: "key.fill")).labelsHidden()
-                        .onSubmit { if ready { create() } }
-                }
-            }
-            VStack(alignment: .leading, spacing: 5) {
-                CheckRow(text: "At least \(AppModel.minPassphraseCharacters) characters (a few random words work well)", met: longEnough)
-                CheckRow(text: "Both entries match", met: matching)
+                NewPassphraseFields(draft: $draft, submit: create)
+                    .disabled(model.creating)
             }
             Note(text: "Nobody can reset this passphrase, including us. Next you get a recovery key: the only way back in if you forget it.")
             if let m = model.createMessage { Banner(kind: .error, text: m) }
@@ -371,7 +346,7 @@ struct CreateVaultView: View {
         .background(Theme.paper)
         .animation(.snappy(duration: 0.18), value: folderIsVault || madeSubfolder)
         .onAppear { model.createMessage = nil }
-        .onChange(of: model.recoveryKey) { _, new in if new != nil { pass = ""; again = ""; close() } }
+        .onChange(of: model.recoveryKey) { _, new in if new != nil { draft = NewPassphraseDraft(); close() } }
     }
 
     private func choose() {
@@ -401,7 +376,8 @@ struct CreateVaultView: View {
     }
 
     private func create() {
-        let (a, b, f) = (pass, again, folder)
+        guard ready, !model.creating else { return }
+        let (a, b, f) = (draft.passphrase, draft.repeated, folder)
         Task { await model.createVault(at: f, passphrase: a, repeated: b) }
     }
 }

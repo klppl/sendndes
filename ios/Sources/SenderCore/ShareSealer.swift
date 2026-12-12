@@ -88,15 +88,53 @@ public struct ShareSealer: Sendable {
         return try sealOpened(fd: fd, candidate: cand, url: url, suggestedName: suggestedName, mime: mime)
     }
 
+    public struct ShareResult: Sendable {
+        public let item: SealedItem
+        public let metadata: MetadataScrubber.Status
+    }
+
+    /// Prepares a share before sealing. The caller owns the scratch directory and removes it
+    /// as soon as sealing completes. The outbox and background uploader only see ciphertext.
+    public func sealShare(fileAt url: URL, suggestedName: String?, mime: String? = nil,
+                          type: UTType? = nil, keepOriginalMetadata: Bool, scratch: URL) async throws -> ShareResult {
+        if keepOriginalMetadata {
+            return ShareResult(item: try seal(fileAt: url, suggestedName: suggestedName, mime: mime), metadata: .kept)
+        }
+        let (fd, original) = try Self.inspect(url)
+        defer { close(fd) }
+        let nameExtension = suggestedName.map { ($0 as NSString).pathExtension } ?? ""
+        let fileType = type ?? UTType(filenameExtension: url.pathExtension) ?? UTType(filenameExtension: nameExtension)
+        let scrubbed = try await MetadataScrubber.scrub(url, type: fileType, into: scratch)
+        try Task.checkCancellation()
+        var after = stat()
+        guard lstat(url.path, &after) == 0,
+              UInt64(after.st_dev) == original.device, UInt64(after.st_ino) == original.inode,
+              Int64(after.st_size) == original.size, Self.nanos(after.st_mtimespec) == original.mtimeNanos
+        else { throw SealError.fileChanged }
+        guard let scrubbed else {
+            let originalFD = dup(fd)
+            guard originalFD >= 0 else { throw SealError.cannotRead }
+            let item = try sealOpened(fd: originalFD, candidate: original, url: url, suggestedName: suggestedName, mime: mime)
+            return ShareResult(item: item, metadata: .unsupported)
+        }
+        let (outputFD, output) = try Self.inspect(scrubbed.url)
+        // A camera file's filesystem timestamp can also expose its capture time.
+        let sentAt = Int64(now().timeIntervalSince1970 * 1_000_000_000)
+        let item = try sealOpened(fd: outputFD, candidate: output, url: url, suggestedName: suggestedName,
+                                  mime: mime, metadataMtime: sentAt)
+        return ShareResult(item: item, metadata: scrubbed.photoEffectsRemoved ? .removedWithPhotoEffects : .removed)
+    }
+
     /// The second half of `seal`, after the file is open and checked. Split out so tests can change the file in between.
-    package func sealOpened(fd: Int32, candidate cand: Candidate, url: URL, suggestedName: String?, mime: String?) throws -> SealedItem {
+    package func sealOpened(fd: Int32, candidate cand: Candidate, url: URL, suggestedName: String?, mime: String?,
+                            metadataMtime: Int64? = nil) throws -> SealedItem {
         guard let dir = FileNames.validateFolder(folder) else { close(fd); throw SealError.badFolder }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
 
         let ext = url.pathExtension.isEmpty ? (suggestedName.map { ($0 as NSString).pathExtension } ?? "") : url.pathExtension
         let name = FileNames.sanitize(suggestedName, fallback: FileNames.fallbackName(now: now(), ext: ext))
         let type = mime ?? (ext.isEmpty ? nil : UTType(filenameExtension: ext)?.preferredMIMEType) ?? ""
-        let mtime = cand.mtimeNanos ?? Int64(now().timeIntervalSince1970 * 1_000_000_000)
+        let mtime = metadataMtime ?? cand.mtimeNanos ?? Int64(now().timeIntervalSince1970 * 1_000_000_000)
 
         let meta: Metadata
         do { meta = try Metadata(name: name, dir: dir, mtime: mtime, mime: type, rev: 1, size: cand.size) }

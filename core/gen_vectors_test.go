@@ -109,22 +109,21 @@ func (g *generator) genVault() []byte {
 		g.t.Fatal(err)
 	}
 	g.keys = keys
-	c := newConfig([]byte(testPassphrase), vk, salt, nonce, &keys.InboxPub)
+	c, kek := newConfig(1, v1KDF, []byte(testPassphrase), vk, salt, nonce, &keys.InboxPub)
 	data := c.Marshal()
-	kek := deriveKEK([]byte(testPassphrase), &c.Salt)
 	unclamped := hkdf32(vk[:], nil, infoInboxX25519)
 	g.out.Vault = vaultVector{
 		File:               "vault/vault.json",
 		Passphrase:         testPassphrase,
 		PassphraseHex:      []byte(testPassphrase),
 		Salt:               salt,
-		T:                  kdfT,
-		MKiB:               kdfMKiB,
+		T:                  kdfV1T,
+		MKiB:               kdfV1MKiB,
 		P:                  kdfP,
 		KEK:                kek[:],
 		VK:                 vk[:],
 		WrapNonce:          nonce,
-		ConfigAAD:          configAAD(&c.Salt, &c.InboxPub),
+		ConfigAAD:          c.configAAD(),
 		WrappedVK:          c.WrappedVK[:],
 		KWrap:              keys.Wrap[:],
 		KAuth:              keys.InboxAuth[:],
@@ -142,7 +141,7 @@ func (g *generator) genVault() []byte {
 	}
 	p1, _ := normalizePassphrase(nfd)
 	p2, _ := normalizePassphrase(nfc)
-	k1, k2 := deriveKEK(p1, &c.Salt), deriveKEK(p2, &c.Salt)
+	k1, k2 := deriveKEK(p1, &c.Salt, v1KDF), deriveKEK(p2, &c.Salt, v1KDF)
 	if k1 != k2 {
 		g.t.Fatal("NFD and NFC passphrases give different KEKs")
 	}
@@ -150,7 +149,74 @@ func (g *generator) genVault() []byte {
 	pn.NFD, pn.NFC, pn.KEK = []byte(nfd), []byte(nfc), k1[:]
 	g.write("vault/vault.json", data)
 	g.genRecoveryKeys(*vk)
+	g.genVaultV2(vk)
+	g.genVaultV3(vk)
 	return data
+}
+
+// v3VectorSecret is the device secret of the bound vector.
+func v3VectorSecret() *DeviceSecret {
+	var d DeviceSecret
+	copy(d[:], fixed("vault_v3/device_secret", DeviceSecretSize))
+	return &d
+}
+
+// genVaultV3 writes a version 3 (device-bound) vault.json for the same VK
+// at the v2 vector's cost (SPEC 4.7).
+func (g *generator) genVaultV3(vk *[KeySize]byte) {
+	salt := fixed("vault_v3/salt", SaltSize)
+	nonce := fixed("vault_v3/wrap_nonce", NonceSize)
+	secret := v3VectorSecret()
+	c, kek := newConfigBound(3, v2VectorKDF, []byte(testPassphrase), vk, salt, nonce, &g.keys.InboxPub, secret)
+	argon := deriveKEK([]byte(testPassphrase), &c.Salt, v2VectorKDF)
+	data := c.Marshal()
+	g.out.VaultV3 = vaultV3Vector{
+		File:         "vault/vault_v3_bound.json",
+		Passphrase:   testPassphrase,
+		DeviceSecret: secret[:],
+		KID:          c.KID[:],
+		Salt:         salt,
+		T:            int(v2VectorKDF.T),
+		MKiB:         int(v2VectorKDF.MKiB),
+		P:            kdfP,
+		ArgonOut:     argon[:],
+		KEK:          kek[:],
+		VK:           vk[:],
+		WrapNonce:    nonce,
+		ConfigAAD:    c.configAAD(),
+		WrappedVK:    c.WrappedVK[:],
+		InboxPub:     c.InboxPub[:],
+		VaultJSONHex: data,
+	}
+	g.write("vault/vault_v3_bound.json", data)
+}
+
+// v2VectorKDF is the cost of the v2 vector: legal, cheap, and different from
+// the v1 values in both t and m_kib so a reader that ignores them fails.
+var v2VectorKDF = KDFParams{T: 4, MKiB: 98304}
+
+// genVaultV2 writes a version 2 vault.json for the same VK (SPEC 4.2).
+func (g *generator) genVaultV2(vk *[KeySize]byte) {
+	salt := fixed("vault_v2/salt", SaltSize)
+	nonce := fixed("vault_v2/wrap_nonce", NonceSize)
+	c, kek := newConfig(2, v2VectorKDF, []byte(testPassphrase), vk, salt, nonce, &g.keys.InboxPub)
+	data := c.Marshal()
+	g.out.VaultV2 = vaultV2Vector{
+		File:         "vault/vault_v2.json",
+		Passphrase:   testPassphrase,
+		Salt:         salt,
+		T:            int(v2VectorKDF.T),
+		MKiB:         int(v2VectorKDF.MKiB),
+		P:            kdfP,
+		KEK:          kek[:],
+		VK:           vk[:],
+		WrapNonce:    nonce,
+		ConfigAAD:    c.configAAD(),
+		WrappedVK:    c.WrappedVK[:],
+		InboxPub:     c.InboxPub[:],
+		VaultJSONHex: data,
+	}
+	g.write("vault/vault_v2.json", data)
 }
 
 // fillEncrypted fills the fields shared by object and inbox vectors.
@@ -410,6 +476,96 @@ func (g *generator) objectBytes(i int) []byte {
 	return data
 }
 
+// genNegativeV2 writes the version 2 vault.json cases (SPEC 4.2).
+func (g *generator) genNegativeV2() {
+	v2 := g.out.VaultV2.VaultJSONHex
+	vault := func(name, desc, expect string, data []byte) {
+		g.negative(name, "vault", desc, expect, data).Passphrase = testPassphrase
+	}
+	replace := func(in []byte, old, new string) []byte {
+		if !bytes.Contains(in, []byte(old)) {
+			g.t.Fatalf("vault.json has no %q", old)
+		}
+		return bytes.Replace(in, []byte(old), []byte(new), 1)
+	}
+	t, m := `"t": 4`, `"m_kib": 98304`
+	pre := " rejected before the KDF runs"
+	vault("vault_v2_t_below", "v2, t = 2 (floor 3):"+pre, "unsupported", replace(v2, t, `"t": 2`))
+	vault("vault_v2_t_above", "v2, t = 11 (ceiling 10):"+pre, "unsupported", replace(v2, t, `"t": 11`))
+	vault("vault_v2_t_wraps", "v2, t = 2^32 + 4 (4 if truncated to 32 bits):"+pre, "unsupported", replace(v2, t, `"t": 4294967300`))
+	vault("vault_v2_t_negative", "v2, t = -4:"+pre, "unsupported", replace(v2, t, `"t": -4`))
+	vault("vault_v2_m_kib_below", "v2, m_kib = 65535 (floor 65536):"+pre, "unsupported", replace(v2, m, `"m_kib": 65535`))
+	vault("vault_v2_m_kib_above", "v2, m_kib = 4194305 (ceiling 4194304, 4 GiB):"+pre, "unsupported", replace(v2, m, `"m_kib": 4194305`))
+	vault("vault_v2_m_kib_wraps", "v2, m_kib = 2^32 + 98304 (98304 if truncated to 32 bits):"+pre, "unsupported",
+		replace(v2, m, `"m_kib": 4295065600`))
+	vault("vault_v2_p", "v2, p = 2:"+pre, "unsupported", replace(v2, `"p": 1`, `"p": 2`))
+	vault("vault_v2_alg", "v2, alg = argon2i:"+pre, "unsupported", replace(v2, `"argon2id"`, `"argon2i"`))
+	vault("vault_v2_tampered_t", "v2, t raised to 5 within the bounds: the KDF runs, unwrap fails (t is in config_aad and the KEK)",
+		"wrong_passphrase", replace(v2, t, `"t": 5`))
+	vault("vault_v2_tampered_m_kib", "v2, m_kib lowered to 65536 within the bounds: unwrap fails", "wrong_passphrase",
+		replace(v2, m, `"m_kib": 65536`))
+	vault("vault_v2_relabelled_v1", "The v2 vault.json with v = 1: v1 rejects its KDF parameters before the KDF runs", "unsupported",
+		replace(v2, `"v": 2`, `"v": 1`))
+	vault("vault_v2_noncanonical", "v2 with t written as 04: not the canonical writer format", "malformed", replace(v2, t, `"t": 04`))
+
+	// A v2 vault at exactly the v1 cost, relabelled v = 1: v1 accepts the
+	// parameters, so only the label in config_aad stops the downgrade.
+	floor, _ := newConfig(2, v1KDF, []byte(testPassphrase), &g.keys.VK, fixed("negative/v2_floor_salt", SaltSize),
+		fixed("negative/v2_floor_nonce", NonceSize), &g.keys.InboxPub)
+	vault("vault_v2_floor_relabelled_v1", "A v2 vault.json at t = 3, m_kib = 65536 relabelled v = 1: parses as v1, but wrapped_vk was sealed with the v2 config_aad label",
+		"wrong_passphrase", replace(floor.Marshal(), `"v": 2`, `"v": 1`))
+}
+
+// genNegativeV3 writes the version 3 (device-bound) vault.json cases (SPEC 4.7).
+func (g *generator) genNegativeV3() {
+	v3 := g.out.VaultV3.VaultJSONHex
+	v2 := g.out.VaultV2.VaultJSONHex
+	secret := v3VectorSecret()
+	var other DeviceSecret
+	copy(other[:], fixed("negative/v3_other_device_secret", DeviceSecretSize))
+	vault := func(name, desc, expect string, data []byte, s *DeviceSecret) {
+		nv := g.negative(name, "vault", desc, expect, data)
+		nv.Passphrase = testPassphrase
+		if s != nil {
+			nv.DeviceSecret = bytes.Clone(s[:])
+		}
+	}
+	replace := func(in []byte, old, new string) []byte {
+		if !bytes.Contains(in, []byte(old)) {
+			g.t.Fatalf("vault.json has no %q", old)
+		}
+		return bytes.Replace(in, []byte(old), []byte(new), 1)
+	}
+	kid := secret.KID()
+	otherKID := other.KID()
+	bindLine := "  \"bind\": { \"kid\": \"" + b64.EncodeToString(kid[:]) + "\" },\n"
+	withSecret := " (with the right device secret)"
+
+	vault("vault_v3_no_device_secret", "Correct bound vault.json, correct passphrase, no device secret: refused before the KDF runs",
+		"device_bound", v3, nil)
+	vault("vault_v3_wrong_device_secret", "Correct bound vault.json, correct passphrase, another device secret (its kid differs): refused before the KDF runs",
+		"device_bound", v3, &other)
+	vault("vault_v3_wrong_passphrase", "Correct bound vault.json and device secret, wrong passphrase", "wrong_passphrase", v3, secret)
+	g.out.Negative[len(g.out.Negative)-1].Passphrase = "wrong passphrase"
+	vault("vault_v3_bind_stripped", "The bound vault.json with bind removed and v = 2: parses as v2, but wrapped_vk was sealed under the device-bound KEK and the v3 config_aad"+withSecret,
+		"wrong_passphrase", replace(replace(v3, bindLine, ""), `"v": 3`, `"v": 2`), secret)
+	vault("vault_v3_bind_stripped_no_secret", "The same stripped file without any device secret: still not an unbound vault",
+		"wrong_passphrase", replace(replace(v3, bindLine, ""), `"v": 3`, `"v": 2`), nil)
+	vault("vault_v3_missing_bind", "v = 3 without bind", "malformed", replace(v3, bindLine, ""), secret)
+	vault("vault_v3_relabelled_v2", "The bound vault.json with v = 2 and bind kept: bind is only allowed in version 3", "malformed",
+		replace(v3, `"v": 3`, `"v": 2`), secret)
+	vault("vault_v2_relabelled_v3", "The v2 vault.json with v = 3 and a bind for the device secret: parses, but wrapped_vk was sealed with the v2 label and without the device secret",
+		"wrong_passphrase", replace(replace(v2, `"v": 2`, `"v": 3`), "  \"wrapped_vk\"", strings.TrimSuffix(bindLine, "\n")+"\n  \"wrapped_vk\""), secret)
+	vault("vault_v3_tampered_kid", "bind.kid replaced by the kid of another device secret, opened with that secret: the kid check passes, unwrap fails (kid is in config_aad, the secret in the KEK)",
+		"wrong_passphrase", replace(v3, b64.EncodeToString(kid[:]), b64.EncodeToString(otherKID[:])), &other)
+	vault("vault_v3_kid_short", "bind.kid decodes to 15 bytes", "malformed",
+		replace(v3, b64.EncodeToString(kid[:]), b64.EncodeToString(kid[:15])), secret)
+	vault("vault_v3_bind_extra_key", "bind has a second key", "malformed",
+		replace(v3, "\" },\n  \"wrapped_vk\"", "\", \"x\": \"\" },\n  \"wrapped_vk\""), secret)
+	vault("vault_v3_t_above", "v3, t = 11 (ceiling 10): rejected before the KDF runs", "unsupported",
+		replace(v3, `"t": 4`, `"t": 11`), secret)
+}
+
 func (g *generator) genNegative(vaultJSON []byte) {
 	// vault.json
 	vault := func(name, desc, expect string, data []byte, pass string) {
@@ -431,13 +587,24 @@ func (g *generator) genNegative(vaultJSON []byte) {
 	vault("vault_kdf_t", "t = 2: rejected before the KDF runs", "unsupported", replace(`"t": 3`, `"t": 2`), testPassphrase)
 	vault("vault_kdf_m_kib", "m_kib = 32768: rejected before the KDF runs", "unsupported",
 		replace(`"m_kib": 65536`, `"m_kib": 32768`), testPassphrase)
-	vault("vault_version", "v = 2", "unsupported", replace(`"v": 1`, `"v": 2`), testPassphrase)
+	vault("vault_version", "v = 4", "unsupported", replace(`"v": 1`, `"v": 4`), testPassphrase)
+	vault("vault_v1_relabelled_v3", "The v1 vault.json with v = 3 and no bind: version 3 requires bind", "malformed",
+		replace(`"v": 1`, `"v": 3`), testPassphrase)
+	vault("vault_version_0", "v = 0", "unsupported", replace(`"v": 1`, `"v": 0`), testPassphrase)
+	vault("vault_v1_t_4", "v1 with t = 4: legal in v2, but v1 takes only t = 3; rejected before the KDF runs", "unsupported",
+		replace(`"t": 3`, `"t": 4`), testPassphrase)
+	vault("vault_v1_m_kib_1gib", "v1 with m_kib = 1048576: legal in v2, but v1 takes only 65536; rejected before the KDF runs", "unsupported",
+		replace(`"m_kib": 65536`, `"m_kib": 1048576`), testPassphrase)
+	vault("vault_v1_relabelled_v2", "The v1 vault.json with v = 2: parses as v2, but wrapped_vk was sealed with the v1 config_aad label", "wrong_passphrase",
+		replace(`"v": 1`, `"v": 2`), testPassphrase)
 	vault("vault_noncanonical", "Extra whitespace: not the canonical writer format", "malformed",
 		replace(`"v": 1,`, `"v":  1,`), testPassphrase)
 	vault("vault_unknown_key", "Unknown key", "malformed", replace("{\n", "{\n  \"x\": 1,\n"), testPassphrase)
-	mismatch := newConfig([]byte(testPassphrase), &g.keys.VK, c.Salt[:], fixed("negative/mismatch_nonce", NonceSize), other)
+	mismatch, _ := newConfig(1, v1KDF, []byte(testPassphrase), &g.keys.VK, c.Salt[:], fixed("negative/mismatch_nonce", NonceSize), other)
 	vault("vault_inbox_pub_mismatch", "wrapped_vk opens (inbox_pub is in its AAD) but inbox_pub is not the one derived from VK",
 		"inbox_key_mismatch", mismatch.Marshal(), testPassphrase)
+	g.genNegativeV2()
+	g.genNegativeV3()
 
 	// Objects. multi = 197842 bytes padded to 200704: 3 full chunks + a 4096-byte final chunk.
 	tiny, multi, exact := g.objectBytes(0), g.objectBytes(1), g.objectBytes(2)

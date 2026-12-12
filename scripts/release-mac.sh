@@ -11,7 +11,12 @@ NOTARY_PROFILE=${NOTARY_PROFILE:-sendndes}
 cd "$(dirname "$0")/.."
 APP=build/sendndes.app
 
+export GOFLAGS=
 sh scripts/build-app.sh
+if go version -m "$APP/Contents/Helpers/ndes" | grep -q ndes_testkdf; then
+	echo "error: the helper was built with the ndes_testkdf tag (test-only KDF cost)" >&2
+	exit 1
+fi
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Contents/Info.plist")
 DMG=build/sendndes-$VERSION.dmg
 

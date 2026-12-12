@@ -40,7 +40,7 @@ An optional **inbox server** lets your other devices send files into the vault. 
 
 | Piece | What it does |
 |---|---|
-| **Mac app** | Create, unlock and browse the vault. Touch ID, Quick Look, auto-lock. Pulls in what the inbox received. |
+| **Mac app** | Create, unlock and browse the vault. Touch ID, in-memory viewer, auto-lock. Pulls in what the inbox received. |
 | **iPhone app** | Send-only. Share photos and files from any app; they are encrypted on the phone. |
 | **Inbox server** (`ndesd`) | The drop box. Runs in Docker or as a Linux binary. |
 | **CLI** (`ndes`) | Everything the Mac app does, plus verify, recover and change passphrase. |
@@ -69,6 +69,8 @@ The [guide](https://klppl.github.io/sendndes/guide/) covers each step with scree
 - **Visible to the host:** how many files there are, roughly how big (sizes are padded), and modification times.
 - **Not protected:** malware on an unlocked device, a weak passphrase, losing both passphrase and recovery key, or a host deleting files or rolling them back.
 
+- **Optional:** *Bind vault to this Mac* (Settings → Security) adds a secret from this Mac's Keychain to the passphrase, so a copy of the vault folder can't be attacked by guessing passphrases. Elsewhere, only the recovery key opens it. See [SECURITY.md](SECURITY.md).
+
 Argon2id for the passphrase, ChaCha20-Poly1305 for content, X25519 for inbox uploads. Full threat model: [SPEC.md §7](SPEC.md).
 
 ## Development
@@ -85,6 +87,12 @@ scripts/test-app.sh             # Mac app core tests
 ```
 
 `core/` Go reference implementation · `cmd/` CLI and server · `app/` Mac app · `ios/` iPhone app · `swift/NdesCore` Swift implementation · `testvectors/` shared vectors. Server reference (flags, systemd, limits): [cmd/ndesd/DEPLOY.md](cmd/ndesd/DEPLOY.md). Mac app notes: [app/README.md](app/README.md).
+
+## Passphrase wordlists
+
+- [EFF's large wordlist](https://www.eff.org/deeplinks/2016/07/new-wordlists-random-passphrases) by Joseph Bonneau for the Electronic Frontier Foundation, licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). The bundled list removes the dice-roll columns and four hyphenated entries, and keeps the remaining words in their original order.
+- [XATO 10,000 most frequent passwords from SecLists](https://github.com/danielmiessler/SecLists/blob/2e3e92569043d24297ca6c35070078e5cf41651e/Passwords/Common-Credentials/xato-net-10-million-passwords-10000.txt), derived from Mark Burnett's 2015 public-domain dataset.
+- The estimator uses a curated Swedish word list and shared Unicode 17 simple lowercase mappings and letter categories. See the [Unicode data license](swift/NdesCore/Sources/NdesCore/PassphraseData/LICENSE-Unicode).
 
 ## License
 

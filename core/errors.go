@@ -9,7 +9,8 @@ var (
 	// ErrMalformed: the file does not have a valid structure (bad magic or
 	// kind, bad lengths, failed structural check, truncated read).
 	ErrMalformed = errors.New("ndes: malformed or incomplete file")
-	// ErrUnsupported: a version or KDF parameter v1 does not accept.
+	// ErrUnsupported: a version, or KDF parameters outside what that
+	// vault.json version accepts (SPEC 4.2).
 	ErrUnsupported = errors.New("ndes: unsupported version or parameters")
 	// ErrAuth: an AEAD authentication check failed.
 	ErrAuth = errors.New("ndes: authentication failed")
@@ -31,6 +32,10 @@ var (
 	ErrKeyUnverifiable = errors.New("ndes: cannot be verified")
 	// ErrRecoveryKeyTypo: the recovery key's checksum does not match.
 	ErrRecoveryKeyTypo = errors.New("ndes: recovery key has a typo (checksum does not match)")
+	// ErrDeviceBound: vault.json is bound to a device (version 3, SPEC 4.7)
+	// and no device secret, or not the one bind.kid names, was given. Checked
+	// before the KDF runs. The recovery key still unlocks the vault.
+	ErrDeviceBound = errors.New("ndes: this vault is bound to a Mac, and that Mac's device key was not given; unlock with the recovery key")
 	// ErrConflict: an object with the inbox file's id exists but is not its ingest result.
 	ErrConflict = errors.New("ndes: conflicting object with the same file_id")
 )

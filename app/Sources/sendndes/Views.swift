@@ -35,7 +35,9 @@ enum Pane: String, CaseIterable, Identifiable {
 
 /// Preference keys owned by the views (AppCore keeps its own).
 enum Prefs {
-    static let skipOpenWarning = "skipOpenWarning"
+    /// Skip the warning before "Open in Default App" (a temporary decrypted copy). A new key: turning off the
+    /// old warning, which was about every Open, does not turn off this one.
+    static let skipExternalOpenWarning = "skipOpenInDefaultAppWarning"
     static let recentVaults = "recentVaults"
     static let hideConnectHint = "hideConnectHint"
 }
@@ -135,6 +137,13 @@ struct ContentView: View {
             RecoveryKeyView(model: model).interactiveDismissDisabled()
         }
         .sheet(isPresented: $showCreate) { CreateVaultView(model: model, close: { showCreate = false }) }
+        .sheet(isPresented: Binding(get: { model.kdfUpgrade != .hidden && !model.kdfUpgradeFromSettings && model.recoveryKey == nil },
+                                    set: { _ in })) {
+            KDFUpgradeView(model: model)
+        }
+        .sheet(isPresented: Binding(get: { model.newPassphraseOffered && model.recoveryKey == nil }, set: { _ in })) {
+            NewPassphraseSheet(model: model)
+        }
         .onAppear { RecentVaults.note(model.vaultPath) }
         .onChange(of: model.vaultPath) { _, new in RecentVaults.note(new) }
     }

@@ -29,6 +29,10 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 cp app/Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp dist/ndes-darwin-arm64 "$APP/Contents/Helpers/ndes"
+if go version -m "$APP/Contents/Helpers/ndes" | grep -q ndes_testkdf; then
+	echo "error: the helper was built with the ndes_testkdf tag (test-only KDF cost)" >&2
+	exit 1
+fi
 chmod 755 "$APP/Contents/Helpers/ndes"
 codesign --force --options runtime $TS -s "$SIGN_IDENTITY" "$APP/Contents/Helpers/ndes"
 HASH=$(shasum -a 256 "$APP/Contents/Helpers/ndes" | cut -d' ' -f1)
@@ -40,6 +44,7 @@ printf 'let helperSHA256: String? = "%s"\n' "$HASH" > "$SRC/Sources/sendndes/Hel
 (cd "$SRC" && swift build -c release --arch arm64) 2>&1 | tee build/swift-build.log
 BIN=$(cd "$SRC" && swift build -c release --arch arm64 --show-bin-path)
 cp "$BIN/sendndes" "$APP/Contents/MacOS/sendndes"
+cp -R "$BIN/NdesCore_NdesCore.bundle" "$APP/Contents/Resources/"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

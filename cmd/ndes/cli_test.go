@@ -9,7 +9,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,9 +22,26 @@ import (
 // itself with NDES_TEST_RUN_MAIN=1 and runs main.
 func TestMain(m *testing.M) {
 	if os.Getenv("NDES_TEST_RUN_MAIN") == "1" {
+		// New vaults get the cheapest legal cost so the tests stay fast;
+		// NDES_TEST_KDF_MKIB raises it (only this test binary reads it).
+		newVaultKDF = testKDF
+		if m, err := strconv.ParseUint(os.Getenv("NDES_TEST_KDF_MKIB"), 10, 32); err == nil {
+			newVaultKDF.MKiB = uint32(m)
+		}
+		// Kill the upgrade just before its rename (TestUpgradeInterrupted).
+		switch os.Getenv("NDES_TEST_UPGRADE_SIGNAL") {
+		case "KILL":
+			upgradeTestHook = func() error { return syscall.Kill(os.Getpid(), syscall.SIGKILL) }
+		case "TERM":
+			upgradeTestHook = func() error {
+				syscall.Kill(os.Getpid(), syscall.SIGTERM)
+				select {} // the signal handler cleans up and exits
+			}
+		}
 		main()
 		return
 	}
+	newVaultKDF = testKDF
 	os.Exit(m.Run())
 }
 
@@ -34,6 +53,12 @@ type result struct {
 type runOpt func(*exec.Cmd)
 
 func inDir(dir string) runOpt { return func(c *exec.Cmd) { c.Dir = dir } }
+
+// withEnv adds environment variables (after the NDES_* filter).
+func withEnv(kv ...string) runOpt { return func(c *exec.Cmd) { c.Env = append(c.Env, kv...) } }
+
+// testKDF is the cheapest legal v2 cost (SPEC 4.2).
+var testKDF = core.KDFParams{T: core.KDFMinT, MKiB: core.KDFMinMKiB}
 
 // ndesIn runs the CLI with stdin as its standard input.
 func ndesIn(t *testing.T, stdin string, opts []runOpt, args ...string) result {
@@ -134,7 +159,7 @@ func noTemps(t *testing.T, root string) {
 
 var recoveryKeyRE = regexp.MustCompile(`[A-Z2-7]{4}(-[A-Z2-7]{4}){13}`)
 
-const pw = "correct horse battery\n"
+const pw = "vagabond-unshackle-emporium-acrobat\n"
 
 // testVault is a vault made with init in a temp directory.
 type testVault struct {
@@ -409,7 +434,7 @@ func TestCLIEndToEnd(t *testing.T) {
 	ok(t, v.run("verify"))
 
 	// passwd: only the new passphrase works
-	pw2 := "a new passphrase\n"
+	pw2 := "snowplow-canary-ivory-pancreas\n"
 	ok(t, ndes(t, pw+pw2, v.args("passwd")...))
 	fails(t, ndes(t, pw, v.args("ls")...))
 	v.pass = pw2
@@ -417,13 +442,13 @@ func TestCLIEndToEnd(t *testing.T) {
 
 	// recover after deleting vault.json
 	cfgPath := filepath.Join(v.dir, "vault.json")
-	fails(t, ndes(t, v.recoveryKey+"\nrecovered passphrase\n", "recover", "--passphrase-stdin", v.dir)) // exists, no --force
+	fails(t, ndes(t, v.recoveryKey+"\ntrimming-robin-tamale-goofiness\n", "recover", "--passphrase-stdin", v.dir)) // exists, no --force
 	os.Remove(cfgPath)
 	var wrong [core.KeySize]byte
 	rand.Read(wrong[:])
-	fails(t, ndes(t, core.EncodeRecoveryKey(wrong)+"\nrecovered passphrase\n", "recover", "--passphrase-stdin", v.dir))
+	fails(t, ndes(t, core.EncodeRecoveryKey(wrong)+"\ntrimming-robin-tamale-goofiness\n", "recover", "--passphrase-stdin", v.dir))
 	notExist(t, cfgPath)
-	pw3 := "recovered passphrase\n"
+	pw3 := "trimming-robin-tamale-goofiness\n"
 	ok(t, ndes(t, strings.ToLower(v.recoveryKey)+"\n"+pw3, "recover", "--passphrase-stdin", v.dir))
 	fails(t, ndes(t, pw2, v.args("ls")...))
 	v.pass = pw3
@@ -550,14 +575,14 @@ func TestReviewH4RecoverChecksum(t *testing.T) {
 		c = 'B'
 	}
 	typo := flat[:7] + string(c) + flat[8:]
-	r := fails(t, ndes(t, typo+"\nnew passphrase!\n", "recover", "--passphrase-stdin", v.dir))
+	r := fails(t, ndes(t, typo+"\ntrimming-robin-tamale-goofiness\n", "recover", "--passphrase-stdin", v.dir))
 	if !strings.Contains(r.stderr, "typo") {
 		t.Fatalf("stderr: %s", r.stderr)
 	}
-	fails(t, ndes(t, strings.Repeat("AAAA-", 13)+"AAAA\nnew passphrase!\n", "recover", "--passphrase-stdin", v.dir))
+	fails(t, ndes(t, strings.Repeat("AAAA-", 13)+"AAAA\ntrimming-robin-tamale-goofiness\n", "recover", "--passphrase-stdin", v.dir))
 	notExist(t, cfg)
 	// The real key on an empty vault works, with a warning.
-	r = ok(t, ndes(t, v.recoveryKey+"\nnew passphrase!\n", "recover", "--passphrase-stdin", v.dir))
+	r = ok(t, ndes(t, v.recoveryKey+"\ntrimming-robin-tamale-goofiness\n", "recover", "--passphrase-stdin", v.dir))
 	if !strings.Contains(r.stderr, "checksum") {
 		t.Fatalf("no empty-vault warning: %s", r.stderr)
 	}
@@ -686,11 +711,49 @@ func TestReviewL5Passphrases(t *testing.T) {
 
 	// A trailing \r is part of the passphrase when no newline follows.
 	dir := filepath.Join(tmp, "c")
-	ok(t, ndes(t, "carriage return\r", "init", "--passphrase-stdin", dir))
+	ok(t, ndes(t, "carriage return\r", "init", "--passphrase-stdin", "--allow-weak-passphrase", dir))
 	ok(t, ndes(t, "carriage return\r", "ls", "--passphrase-stdin", "--vault", dir))
 	ok(t, ndes(t, "carriage return\r\r\n", "ls", "--passphrase-stdin", "--vault", dir))
 	fails(t, ndes(t, "carriage return\n", "ls", "--passphrase-stdin", "--vault", dir))
 	fails(t, ndes(t, "carriage return\r\n", "ls", "--passphrase-stdin", "--vault", dir))
+}
+
+func TestGenerateAndChangePassphrases(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "vault")
+	weak := "Sendnudes2026\n"
+	result := fails(t, ndes(t, weak, "init", "--passphrase-stdin", dir))
+	if !strings.Contains(result.stderr, "Adding a year") {
+		t.Fatal("init did not explain why it refused the passphrase")
+	}
+	notExist(t, filepath.Join(dir, "vault.json"))
+
+	result = ok(t, ndes(t, "", "init", "--generate-passphrase", "--json", dir))
+	recs := parseJSONLines(t, result.stdout)
+	if len(recs) != 3 || recs[0]["type"] != "generated-passphrase" || recs[1]["type"] != "recovery-key" || recs[2]["type"] != "end" {
+		t.Fatal("init did not show one generated passphrase and one recovery key")
+	}
+	old := recs[0]["passphrase"].(string) + "\n"
+	if len(strings.Split(strings.TrimSpace(old), "-")) != 6 {
+		t.Fatal("init did not generate six words")
+	}
+	vaultArgs := []string{"--vault", dir, "--passphrase-stdin"}
+	result = fails(t, ndes(t, old+weak, append([]string{"passwd"}, vaultArgs...)...))
+	if !strings.Contains(result.stderr, "Adding a year") {
+		t.Fatal("passwd did not explain why it refused the new passphrase")
+	}
+	ok(t, ndes(t, old, append([]string{"ls"}, vaultArgs...)...))
+
+	result = ok(t, ndes(t, old, append([]string{"passwd", "--generate-passphrase"}, vaultArgs...)...))
+	lines := strings.Split(result.stdout, "\n")
+	if len(lines) != 6 || !strings.HasPrefix(lines[0], "Generated passphrase") || lines[4] != "Passphrase changed." {
+		t.Fatal("passwd did not show the generated passphrase once")
+	}
+	next := strings.TrimSpace(lines[2]) + "\n"
+	if len(strings.Split(strings.TrimSpace(next), "-")) != 6 {
+		t.Fatal("passwd did not generate six words")
+	}
+	ok(t, ndes(t, next, append([]string{"ls"}, vaultArgs...)...))
+	fails(t, ndes(t, old, append([]string{"ls"}, vaultArgs...)...))
 }
 
 // Review S2: an object whose name is NFD (written by another tool) is

@@ -230,8 +230,9 @@ public final class SenderModel {
         for id in [env.uploadSessionIdentifier, env.uploadSessionIdentifier + ".share"] {
             BackgroundUploader(identifier: id, groupIdentifier: env.appGroup) { _, _ in }.cancelAllAndInvalidate()
         }
+        ShareScratch.sweep(env, includingActive: true)
         outbox.wipeAll()
-        sweepTemporaryFiles()
+        ShareScratch.sweepLegacyTemporaries()
         try? FileManager.default.removeItem(at: env.settingsURL)
         settings = SenderSettings()
         wifi.value = false
@@ -249,14 +250,6 @@ public final class SenderModel {
         keychainLocked = false
         screen = .welcome
         refresh()
-    }
-
-    /// Plaintext leftovers of text and link shares (a crash could leave one).
-    func sweepTemporaryFiles() {
-        let tmp = FileManager.default.temporaryDirectory
-        for u in (try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil)) ?? [] where u.lastPathComponent.hasPrefix("share-") {
-            try? FileManager.default.removeItem(at: u)
-        }
     }
 
     // MARK: Test connection and queue actions
@@ -290,7 +283,8 @@ public final class SenderModel {
     public func didBecomeActive() {
         reloadPairing()
         outbox.expireOldFailures()
-        sweepTemporaryFiles()
+        ShareScratch.sweep(env)
+        ShareScratch.sweepLegacyTemporaries()
         if pairedInfo != nil { startUploads() }
         refresh()
     }

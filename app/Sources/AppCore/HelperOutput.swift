@@ -24,6 +24,10 @@ struct RawRecord: Decodable {
     var delete_failed: Int?
     var item: Bool?
     var key: String?
+    var kdf_upgrade_available: Bool?
+    var upgraded: Bool?
+    var bound: Bool?
+    var changed: Bool?
 }
 
 func decodeRaw(_ line: Data) -> RawRecord? {
@@ -157,6 +161,8 @@ public final class PullAccumulator {
 /// Collects `ndes init --json` output: the recovery key is only trusted once `end` has been seen.
 public final class InitAccumulator {
     public private(set) var recoveryKey: String?
+    /// `recovery-key --json` only: vault.json is below the current KDF cost and `ndes upgrade-kdf` would raise it.
+    public private(set) var kdfUpgradeAvailable = false
     public private(set) var endSeen = false
     public private(set) var errorCode: String?
     private let lock = NSLock()
@@ -170,7 +176,53 @@ public final class InitAccumulator {
         lock.lock(); defer { lock.unlock() }
         guard let r = decodeRaw(line) else { return true }
         switch r.type {
-        case "recovery-key": if let k = r.key, Self.plausibleKey(k) { recoveryKey = k }
+        case "recovery-key":
+            if let k = r.key, Self.plausibleKey(k) { recoveryKey = k }
+            kdfUpgradeAvailable = r.kdf_upgrade_available ?? false
+        case "end": endSeen = true
+        case "error": errorCode = r.code ?? "other"
+        default: break
+        }
+        return true
+    }
+}
+
+/// Collects `ndes bind --json` and `ndes unbind --json` output: success needs the `bind` record and `end`.
+public final class BindAccumulator {
+    public private(set) var bound: Bool?
+    public private(set) var endSeen = false
+    public private(set) var errorCode: String?
+    private let lock = NSLock()
+    public init() {}
+    public var succeeded: Bool { bound != nil && endSeen && errorCode == nil }
+
+    public func feed(_ line: Data) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let r = decodeRaw(line) else { return true }
+        switch r.type {
+        case "bind": bound = r.bound
+        case "end": endSeen = true
+        case "error": errorCode = r.code ?? "other"
+        default: break
+        }
+        return true
+    }
+}
+
+/// Collects `ndes upgrade-kdf --json` output: success needs the `kdf` record and `end`.
+public final class KDFUpgradeAccumulator {
+    public private(set) var kdfSeen = false
+    public private(set) var endSeen = false
+    public private(set) var errorCode: String?
+    private let lock = NSLock()
+    public init() {}
+    public var succeeded: Bool { kdfSeen && endSeen && errorCode == nil }
+
+    public func feed(_ line: Data) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let r = decodeRaw(line) else { return true }
+        switch r.type {
+        case "kdf": kdfSeen = true
         case "end": endSeen = true
         case "error": errorCode = r.code ?? "other"
         default: break

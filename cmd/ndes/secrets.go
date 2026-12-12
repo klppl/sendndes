@@ -3,21 +3,17 @@ package main
 import (
 	"bufio"
 	"crypto/subtle"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/klppl/sendndes/core"
+	"github.com/klppl/sendndes/swift/NdesCore/Sources/NdesCore/PassphraseData"
 	"golang.org/x/term"
-	"golang.org/x/text/unicode/norm"
 )
-
-// minPassphraseLen is the minimum for a new passphrase, in code points after
-// NFC (SPEC 3).
-const minPassphraseLen = 12
 
 // terminal reads secrets interactively. Tests replace it.
 type terminal interface {
@@ -88,9 +84,11 @@ func (a *app) readSecret(prompt string) (string, error) {
 	return a.term.ReadPassword(prompt)
 }
 
-// newPassphrase asks for a new passphrase, twice on a terminal, and enforces
-// the minimum length unless --allow-weak-passphrase was given.
+// newPassphrase generates a phrase or reads and checks a user-chosen one.
 func (a *app) newPassphrase() (string, error) {
+	if a.generatePassphrase {
+		return passphrase.Generate()
+	}
 	p, err := a.readSecret("New passphrase: ")
 	if err != nil {
 		return "", err
@@ -98,8 +96,10 @@ func (a *app) newPassphrase() (string, error) {
 	if p == "" {
 		return "", errors.New("the passphrase must not be empty")
 	}
-	if n := utf8.RuneCountInString(norm.NFC.String(p)); n < minPassphraseLen && !a.allowWeak {
-		return "", fmt.Errorf("the passphrase must have at least %d characters", minPassphraseLen)
+	if !a.allowWeak {
+		if _, refusal := passphrase.Assess(p); refusal != "" {
+			return "", errors.New(refusal)
+		}
 	}
 	if a.interactive() {
 		again, err := a.readSecret("Repeat passphrase: ")
@@ -111,6 +111,24 @@ func (a *app) newPassphrase() (string, error) {
 		}
 	}
 	return p, nil
+}
+
+// showGeneratedPassphrase runs before the vault config is installed so a
+// failed write to stdout cannot leave the user with an undisclosed secret.
+func (a *app) showGeneratedPassphrase(pass string, json bool) error {
+	if !a.generatePassphrase {
+		return nil
+	}
+	var err error
+	if json {
+		err = (jsonLines{a.stdout}).rec("generated-passphrase", "passphrase", pass)
+	} else {
+		_, err = fmt.Fprintf(a.stdout, "Generated passphrase (shown once, save it now):\n\n  %s\n\n", pass)
+	}
+	if err != nil {
+		return errors.New("could not write the generated passphrase")
+	}
+	return nil
 }
 
 // confirmRecoveryKey makes an interactive user retype the recovery key; it
@@ -131,8 +149,49 @@ func (a *app) confirmRecoveryKey(vk *[core.KeySize]byte) error {
 	return nil
 }
 
-// unlock reads vault.json through the vault handle and unlocks it with a
-// passphrase.
+// readDeviceSecret reads the device secret of a bound vault (SPEC 4.7) from
+// the first stdin line when --device-secret-stdin is set: canonical base64
+// of exactly 32 bytes. Every later secret then comes from stdin too. It does
+// nothing without the flag or when the secret has been read already.
+func (a *app) readDeviceSecret() error {
+	if !a.deviceSecretStdin || a.deviceSecret != nil {
+		return nil
+	}
+	a.passStdin = true
+	line, err := a.readSecret("")
+	if err != nil {
+		return err
+	}
+	b, err := base64.StdEncoding.Strict().DecodeString(line)
+	if err != nil || len(b) != core.DeviceSecretSize {
+		clear(b)
+		return fmt.Errorf("%w: --device-secret-stdin needs base64 of %d bytes", core.ErrMalformed, core.DeviceSecretSize)
+	}
+	a.deviceSecret = new(core.DeviceSecret)
+	copy(a.deviceSecret[:], b)
+	clear(b)
+	return nil
+}
+
+func (a *app) wipeDeviceSecret() {
+	if a.deviceSecret != nil {
+		clear(a.deviceSecret[:])
+		a.deviceSecret = nil
+	}
+}
+
+// errBoundHint explains what works for a bound vault without its device key.
+func errBoundHint(err error) error {
+	return fmt.Errorf("%w (the recovery key opens it anywhere: pass it to --vault-key-stdin, or set a new passphrase with `ndes passwd --unbind --vault-key-stdin`, which removes the binding)", err)
+}
+
+// unlock reads vault.json through the vault handle and unlocks it: with the
+// passphrase (never rewriting vault.json; an interactive unlock of a vault
+// below newVaultKDF gets a hint to run upgrade-kdf, SPEC 4.6), and for a
+// vault bound to a Mac with the device secret from --device-secret-stdin
+// (SPEC 4.7), or with --vault-key-stdin from the vault key in recovery-key
+// form, which runs no KDF and needs no device secret (SPEC 4.3 recovery-key
+// unlock).
 func (a *app) unlock(v *dirHandle) (*core.VaultKeys, error) {
 	data, err := v.readConfig()
 	if err != nil {
@@ -145,9 +204,35 @@ func (a *app) unlock(v *dirHandle) (*core.VaultKeys, error) {
 	if err != nil {
 		return nil, err
 	}
+	a.config, a.configBytes = c, data
+	if err := a.readDeviceSecret(); err != nil {
+		return nil, err
+	}
+	if a.vaultKeyStdin {
+		a.passStdin = true // every later secret comes from stdin too
+		key, err := a.readSecret("")
+		if err != nil {
+			return nil, err
+		}
+		return core.UnlockWithRecoveryKey(c, key, nil)
+	}
+	if c.Bound() && a.deviceSecret == nil {
+		// Before asking for a passphrase that cannot work on its own.
+		return nil, errBoundHint(core.ErrDeviceBound)
+	}
 	pass, err := a.readSecret("Passphrase: ")
 	if err != nil {
 		return nil, err
 	}
-	return core.Unlock(c, pass)
+	keys, err := core.UnlockBound(c, pass, a.deviceSecret)
+	if err != nil {
+		if errors.Is(err, core.ErrDeviceBound) {
+			return nil, errBoundHint(err)
+		}
+		return nil, err
+	}
+	if a.interactive() && a.kdfUpgradeAvailable() {
+		fmt.Fprintln(a.stderr, upgradeHint)
+	}
+	return keys, nil
 }

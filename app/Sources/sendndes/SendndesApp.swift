@@ -17,8 +17,10 @@ final class AppState {
         let path = Self.helperPath()
         model = AppModel(secrets: KeychainSecretStore(),
                          runner: HelperRunner(helperPath: path, expectedSHA256: helperSHA256),
-                         biometric: KeychainBiometricStore())
+                         biometric: KeychainBiometricStore(),
+                         deviceKeys: KeychainDeviceKeyStore())
         let m = model
+        m.onLock = { ViewerPasteboard.clearIfOurs() }
         systemLock = SystemLockObserver(onLock: { m.lockForSystemEvent() })
         activity = ActivityMonitor(model: m)
         for sig in [SIGTERM, SIGINT, SIGHUP] {

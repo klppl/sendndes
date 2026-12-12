@@ -4,9 +4,7 @@ import SenderCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The share sheet's work: take what the host app handed over, seal each item straight from its file, queue the
-/// uploads. Nothing here keeps a plaintext copy except text and links, which have no file to start from; those
-/// small temporary files are deleted right after sealing.
+/// Prepares and seals each item in turn, then queues the encrypted uploads.
 @MainActor @Observable
 public final class ShareFlowModel {
     public enum RowState: Equatable {
@@ -19,6 +17,7 @@ public final class ShareFlowModel {
         public let id = UUID()
         public var title: String
         public var state: RowState = .waiting
+        public var metadata: MetadataScrubber.Status?
     }
 
     public private(set) var rows: [Row] = []
@@ -26,6 +25,8 @@ public final class ShareFlowModel {
     public private(set) var notPaired = false
     public private(set) var anyTooLarge = false
     private var cancelled = false
+    private var work: Task<Void, Never>?
+    private var scratch: URL?
     private var sealedIDs: [String] = []
     private var outbox: Outbox?
     public var queuedCount: Int { rows.filter { $0.state == .queued }.count }
@@ -48,6 +49,8 @@ public final class ShareFlowModel {
     /// Cancel means cancel: what was sealed in this run is removed again, nothing is sent.
     public func cancel() {
         cancelled = true
+        work?.cancel()
+        if let scratch { ShareScratch.remove(scratch) }
         for id in sealedIDs { outbox?.discardQuietly(id) }
         sealedIDs = []
         for i in rows.indices where rows[i].state == .queued || rows[i].state == .waiting || rows[i].state == .sealing {
@@ -55,38 +58,53 @@ public final class ShareFlowModel {
         }
     }
 
-    /// Plaintext leftovers of text and link shares from a crashed run (only old ones: another run may be active).
-    private func sweepOldTemporaries() {
-        let tmp = FileManager.default.temporaryDirectory
-        for u in (try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] where u.lastPathComponent.hasPrefix("share-") {
-            let m = (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-            if Date().timeIntervalSince(m) > 3600 { try? FileManager.default.removeItem(at: u) }
-        }
+    public func start() {
+        guard work == nil, !finished, !cancelled else { return }
+        work = Task { await run() }
     }
 
-    public func run() async {
-        defer { finished = true }
-        sweepOldTemporaries()
+    private func run() async {
+        defer { finished = true; work = nil }
+        ShareScratch.sweep(env)
+        ShareScratch.sweepLegacyTemporaries()
         let store = PairingStore(directory: env.configDirectory, secrets: secrets, files: StandardFileProtection())
         guard let pairing = store.load(), let outbox = try? Outbox(directory: env.outboxDirectory, files: StandardFileProtection()) else {
             notPaired = true
             return
         }
         self.outbox = outbox
+        guard let (job, lease) = try? ShareScratch.create(env) else {
+            for i in rows.indices { rows[i].state = .failed("Could not prepare protected storage for this share.") }
+            return
+        }
+        scratch = job
+        defer {
+            ShareScratch.remove(job)
+            close(lease)
+            scratch = nil
+        }
         let settings = SenderSettings.load(env)
         let sealer = ShareSealer(pairing: pairing, outbox: outbox, files: StandardFileProtection(), folder: settings.folder)
         for i in rows.indices {
-            if cancelled { break }
+            if cancelled || Task.isCancelled { break }
             if i >= SenderLimits.maxItemsPerShare {
                 rows[i].state = .skipped("Only \(SenderLimits.maxItemsPerShare) items can be sent at once.")
                 continue
             }
             rows[i].state = .sealing
             do {
-                let item = try await ItemExtractor.seal(provider: providers[i], with: sealer)
-                if cancelled { outbox.discardQuietly(item.id); continue }
+                let result = try await ItemExtractor.seal(provider: providers[i], with: sealer,
+                                                          keepOriginalMetadata: settings.keepOriginalMetadata, job: job)
+                let item = result.item
+                if cancelled || Task.isCancelled || !FileManager.default.fileExists(atPath: job.path) {
+                    outbox.discardQuietly(item.id)
+                    break
+                }
                 sealedIDs.append(item.id)
+                rows[i].metadata = result.metadata
                 rows[i].state = .queued
+            } catch is CancellationError {
+                break
             } catch let e as SealError {
                 switch e {
                 case .tooLarge:
@@ -99,11 +117,15 @@ public final class ShareFlowModel {
                 }
             } catch ItemExtractor.Failure.nothingToSend {
                 rows[i].state = .failed("Nothing in this item can be sent.")
+            } catch MetadataScrubber.Failure.cannotScrub {
+                rows[i].state = .failed("Metadata could not be removed. To send the original, enable Keep original metadata in Settings.")
+            } catch MetadataScrubber.Failure.cannotScrubLargePhoto {
+                rows[i].state = .failed("This full-resolution photo could not be scrubbed safely. Share a smaller copy or enable Keep original metadata in Settings.")
             } catch {
                 rows[i].state = .failed("This item could not be read.")
             }
         }
-        if queuedCount > 0, !cancelled {
+        if queuedCount > 0, !cancelled, !Task.isCancelled, FileManager.default.fileExists(atPath: job.path) {
             // Start the uploads from here: the system keeps them going after this extension is gone.
             // If this extension is still alive when an upload ends, record the result here; otherwise the app
             // is woken for this session's events and records it (SenderModel.handleBackgroundEvents).
@@ -123,69 +145,121 @@ public final class ShareFlowModel {
 enum ItemExtractor {
     enum Failure: Error { case nothingToSend }
 
-    /// Seals one item. File representations are only valid inside their completion handler, so the sealing
-    /// happens there.
-    static func seal(provider: NSItemProvider, with sealer: ShareSealer) async throws -> SealedItem {
+    static func seal(provider: NSItemProvider, with sealer: ShareSealer,
+                     keepOriginalMetadata: Bool, job: URL) async throws -> ShareSealer.ShareResult {
         let name = provider.suggestedName
         let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
+        try Task.checkCancellation()
+        let scratch = job.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
+                                                attributes: ShareScratch.privateAttributes)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+
+        func sealFile(_ url: URL, name: String, mime: String? = nil, type: UTType? = nil) async throws -> ShareSealer.ShareResult {
+            return try await sealer.sealShare(fileAt: url, suggestedName: name, mime: mime, type: type,
+                                              keepOriginalMetadata: keepOriginalMetadata, scratch: scratch)
+        }
+
+        func sealFileURL(_ url: URL) async throws -> ShareSealer.ShareResult {
+            let type = types.first { $0.conforms(to: .image) || $0.conforms(to: .movie) || $0.conforms(to: .video) }
+            let nameExtension = name.map { ($0 as NSString).pathExtension }
+            let staged = try stage(url, in: scratch, fallbackExtension: type?.preferredFilenameExtension ?? nameExtension)
+            return try await sealFile(staged, name: name ?? url.lastPathComponent, type: type)
+        }
+
+        func sealText(_ data: Data, name: String, mime: String) async throws -> ShareSealer.ShareResult {
+            guard Int64(data.count) <= SenderLimits.maxFileBytes else { throw SealError.tooLarge(Int64(data.count)) }
+            let file = scratch.appendingPathComponent("item")
+            guard FileManager.default.createFile(atPath: file.path, contents: data, attributes: scratchFileAttributes)
+            else { throw SealError.cannotRead }
+            return try await sealFile(file, name: name, mime: mime)
+        }
 
         if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
             let item = try await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier)
-            if let url = item as? URL, url.isFileURL { return try sealFileURL(url, name: name ?? url.lastPathComponent, sealer: sealer) }
+            if let url = item as? URL, url.isFileURL { return try await sealFileURL(url) }
         }
         if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
             let item = try await provider.loadItem(forTypeIdentifier: UTType.url.identifier)
             if let url = item as? URL {
-                if url.isFileURL { return try sealFileURL(url, name: name ?? url.lastPathComponent, sealer: sealer) }
+                if url.isFileURL { return try await sealFileURL(url) }
                 let body = "[InternetShortcut]\r\nURL=\(url.absoluteString)\r\n"
                 let base = FileNames.sanitize(name ?? url.host, fallback: "link")
-                return try sealTemporary(Data(body.utf8), name: (base as NSString).deletingPathExtension + ".url", mime: "application/internet-shortcut", sealer: sealer)
+                return try await sealText(Data(body.utf8), name: (base as NSString).deletingPathExtension + ".url", mime: "application/internet-shortcut")
             }
         }
-        let isMedia = types.contains { $0.conforms(to: .image) || $0.conforms(to: .movie) || $0.conforms(to: .pdf) || $0.conforms(to: .audio) }
+        let isMedia = types.contains { $0.conforms(to: .image) || $0.conforms(to: .movie) || $0.conforms(to: .video) || $0.conforms(to: .pdf) || $0.conforms(to: .audio) }
         if !isMedia, provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
             let item = try await provider.loadItem(forTypeIdentifier: UTType.plainText.identifier)
-            // A file behind the text is sealed in place, with no copy of it made here.
-            if let url = item as? URL, url.isFileURL { return try sealFileURL(url, name: name ?? url.lastPathComponent, sealer: sealer) }
+            if let url = item as? URL, url.isFileURL { return try await sealFileURL(url) }
             if let d = item as? Data, Int64(d.count) > SenderLimits.maxFileBytes { throw SealError.tooLarge(Int64(d.count)) }
             let text: String? = (item as? String) ?? (item as? Data).flatMap { String(data: $0, encoding: .utf8) }
             if let text, !text.isEmpty {
                 let base = FileNames.sanitize(name, fallback: FileNames.fallbackName(now: Date(), ext: "txt"))
-                return try sealTemporary(Data(text.utf8), name: base.lowercased().hasSuffix(".txt") ? base : base + ".txt", mime: "text/plain", sealer: sealer)
+                return try await sealText(Data(text.utf8), name: base.lowercased().hasSuffix(".txt") ? base : base + ".txt", mime: "text/plain")
             }
         }
         // Anything else with data behind it: photos, videos, PDFs, documents.
-        guard let type = types.first(where: { $0.conforms(to: .data) && !$0.conforms(to: .url) }) ?? types.first(where: { $0.conforms(to: .item) }) else {
+        guard let type = types.first(where: { $0.conforms(to: .image) || $0.conforms(to: .movie) || $0.conforms(to: .video) })
+            ?? types.first(where: { $0.conforms(to: .data) && !$0.conforms(to: .url) })
+            ?? types.first(where: { $0.conforms(to: .item) }) else {
             throw Failure.nothingToSend
         }
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<SealedItem, Error>) in
+        // The provider may delete its file when coordinated access ends. Stage it on disk
+        // during that access so asynchronous media export can finish without holding up the provider.
+        let (staged, stagedName): (URL, String) = try await withCheckedThrowingContinuation { cont in
             provider.loadInPlaceFileRepresentation(forTypeIdentifier: type.identifier) { url, _, error in
                 guard let url else { cont.resume(throwing: error ?? Failure.nothingToSend); return }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 var n = name ?? url.lastPathComponent
                 if (n as NSString).pathExtension.isEmpty, let e = type.preferredFilenameExtension { n += "." + e }
-                do { cont.resume(returning: try sealer.seal(fileAt: url, suggestedName: n, mime: type.preferredMIMEType)) }
+                do { cont.resume(returning: (try stage(url, in: scratch, fallbackExtension: type.preferredFilenameExtension), n)) }
                 catch { cont.resume(throwing: error) }
             }
         }
+        try Task.checkCancellation()
+        return try await sealFile(staged, name: stagedName, mime: type.preferredMIMEType, type: type)
     }
 
-    private static func sealFileURL(_ url: URL, name: String, sealer: ShareSealer) throws -> SealedItem {
+    private static var scratchFileAttributes: [FileAttributeKey: Any] {
+        var attributes = ShareScratch.privateAttributes
+        attributes[.posixPermissions] = 0o600
+        return attributes
+    }
+
+    private static func stage(_ url: URL, in scratch: URL, fallbackExtension: String?) throws -> URL {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        return try sealer.seal(fileAt: url, suggestedName: name)
-    }
-
-    /// Text and links have no file; a small private temporary file stands in and is removed at once.
-    private static func sealTemporary(_ data: Data, name: String, mime: String, sealer: ShareSealer) throws -> SealedItem {
-        guard Int64(data.count) <= SenderLimits.maxFileBytes else { throw SealError.tooLarge(Int64(data.count)) }
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("share-" + UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let f = dir.appendingPathComponent("item")
-        guard FileManager.default.createFile(atPath: f.path, contents: data, attributes: [.posixPermissions: 0o600]) else { throw SealError.cannotRead }
-        return try sealer.seal(fileAt: f, suggestedName: name, mime: mime)
+        let ext = url.pathExtension.isEmpty ? (fallbackExtension ?? "") : url.pathExtension
+        let base = scratch.appendingPathComponent("source")
+        let staged = ext.isEmpty ? base : base.appendingPathExtension(ext)
+        var coordinationError: NSError?
+        var result: Result<Void, Error>?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinated in
+            result = Result {
+                let (fd, candidate) = try ShareSealer.inspect(coordinated)
+                let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                guard FileManager.default.createFile(atPath: staged.path, contents: nil, attributes: scratchFileAttributes)
+                else { throw SealError.cannotRead }
+                let output = try FileHandle(forWritingTo: staged)
+                defer { try? output.close() }
+                var remaining = candidate.size
+                while remaining > 0 {
+                    guard let chunk = try input.read(upToCount: Int(min(remaining, 64 * 1024))), !chunk.isEmpty
+                    else { throw SealError.fileChanged }
+                    try output.write(contentsOf: chunk)
+                    remaining -= Int64(chunk.count)
+                }
+                guard try input.read(upToCount: 1)?.isEmpty != false else { throw SealError.fileChanged }
+                if let nanos = candidate.mtimeNanos {
+                    let date = Date(timeIntervalSince1970: Double(nanos) / 1_000_000_000)
+                    try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: staged.path)
+                }
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let result else { throw SealError.cannotRead }
+        try result.get()
+        return staged
     }
 }
 
@@ -232,7 +306,8 @@ public struct ShareFlowView: View {
             .padding(20)
         }
         .tint(Theme.pink)
-        .task { await model.run() }
+        .onAppear { model.start() }
+        .onDisappear { if !model.finished { model.cancel() } }
     }
 
     private var mood: Aster.Mood {
@@ -261,6 +336,13 @@ public struct ShareFlowView: View {
             }
             switch row.state {
             case .skipped(let r), .failed(let r): Text(verbatim: r).font(.caption).foregroundStyle(Theme.tomatoText)
+            case .queued:
+                switch row.metadata {
+                case .removed: Text("Location, capture dates, and camera metadata removed.").font(.caption).foregroundStyle(Theme.inkSoft)
+                case .removedWithPhotoEffects: Text("Metadata removed. HDR or depth effects may change.").font(.caption).foregroundStyle(Theme.inkSoft)
+                case .unsupported: Text("Metadata removal is unavailable for this file type.").font(.caption).foregroundStyle(Theme.inkSoft)
+                case .kept, nil: EmptyView()
+                }
             default: EmptyView()
             }
         }
