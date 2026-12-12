@@ -21,6 +21,37 @@ public enum PassphrasePolicy {
     private static let words = String(decoding: listData("eff-large"), as: UTF8.self)
         .split(separator: "\n").map(String.init)
     private static let dictionary = Set(words)
+    private static let swedish = Set(String(decoding: listData("swedish-words"), as: UTF8.self)
+        .split(separator: "\n").map(String.init))
+
+    private struct ScalarRange {
+        let first: UInt32
+        let last: UInt32
+        let lowerDelta: Int
+        let letter: Bool
+    }
+
+    // The same Unicode 17 ranges supply simple lowercase and letter categories
+    // in Go and Swift, independently of the OS Unicode release.
+    private static let unicodeRanges = String(decoding: listData("unicode-letters"), as: UTF8.self)
+        .split(separator: "\n").map { line in
+            let values = line.split(separator: " ").map { Int($0)! }
+            return ScalarRange(first: UInt32(values[0]), last: UInt32(values[1]),
+                               lowerDelta: values[2], letter: values[3] == 1)
+        }
+
+    private static func scalarInfo(_ scalar: UInt32) -> ScalarRange? {
+        var low = 0
+        var high = unicodeRanges.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if unicodeRanges[mid].last < scalar { low = mid + 1 }
+            else { high = mid }
+        }
+        guard low < unicodeRanges.count, unicodeRanges[low].first <= scalar else { return nil }
+        return unicodeRanges[low]
+    }
+
     private static let common: [String: Int] = {
         let entries = String(decoding: listData("common-passwords"), as: UTF8.self)
             .lowercased().components(separatedBy: "\n")
@@ -78,9 +109,10 @@ public enum PassphrasePolicy {
         guard normalized.count >= minimumLength else {
             return Assessment(bits: 0, refusal: "Use at least 12 characters.")
         }
-        let text = normalized.prefix(scanLimit).map {
-            (65...90).contains($0.value) ? $0.value + 32 : $0.value
+        let lowercased = normalized.prefix(scanLimit).map {
+            UInt32(Int($0.value) + (scalarInfo($0.value)?.lowerDelta ?? 0))
         }
+        let text = string(lowercased).precomposedStringWithCanonicalMapping.unicodeScalars.map(\.value)
         let compact = string(text.filter { !separator($0) })
         if let cost = commonCost(compact) {
             return Assessment(bits: cost, refusal: "That passphrase is too common.")
@@ -120,7 +152,7 @@ public enum PassphrasePolicy {
         return Assessment(bits: result.bits, refusal: reason)
     }
 
-    // The working alphabet is NFC Unicode scalars, with ASCII-only folding.
+    // The working alphabet is NFC Unicode scalars.
     private static func string<S: Collection>(_ part: S) -> String where S.Element == UInt32 {
         String(String.UnicodeScalarView(part.map { Unicode.Scalar($0)! }))
     }
@@ -167,8 +199,8 @@ public enum PassphrasePolicy {
         for (start, c) in text.enumerated() {
             let bits: Int
             if separator(c) { bits = 0 }
-            else if digit(c) { bits = 3 }
-            else if c < 128 && !(97...122).contains(c) { bits = 2 }
+            else if digit(c) || scalarInfo(c)?.letter == true { bits = 3 }
+            else if c < 128 { bits = 2 }
             else { bits = 4 }
             addEstimate(&best, start, start + 1, bits)
             let last = min(start + patternLimit, text.count)
@@ -182,6 +214,9 @@ public enum PassphrasePolicy {
                 }
                 if dictionary.contains(s) || dictionary.contains(i) || dictionary.contains(l) {
                     addEstimate(&best, start, end, 13, .dictionaryWord)
+                }
+                if swedish.contains(s) || swedish.contains(i) || swedish.contains(l) {
+                    addEstimate(&best, start, end, 8, .dictionaryWord)
                 }
                 if sequenceRows.contains(where: { $0.contains(s) }) {
                     addEstimate(&best, start, end, 7, .sequence)

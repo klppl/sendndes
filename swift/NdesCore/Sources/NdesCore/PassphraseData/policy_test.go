@@ -15,8 +15,8 @@ func TestSharedPassphrasePolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	var vectors struct {
-		EffSHA256, CommonSHA256 string
-		Cases                   []struct {
+		EffSHA256, CommonSHA256, SwedishSHA256, UnicodeSHA256 string
+		Cases                                                 []struct {
 			Name, Passphrase, Refusal string
 			Bits                      int
 		}
@@ -30,8 +30,11 @@ func TestSharedPassphrasePolicy(t *testing.T) {
 	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(commonList))); got != vectors.CommonSHA256 {
 		t.Fatalf("embedded common-password digest = %s", got)
 	}
-	if len(words) != 7776 || len(dictionary) != 7776 {
-		t.Fatal("EFF list must have 7,776 distinct words")
+	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(swedishList))); got != vectors.SwedishSHA256 {
+		t.Fatalf("embedded Swedish wordlist digest = %s", got)
+	}
+	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(unicodeList))); got != vectors.UnicodeSHA256 {
+		t.Fatalf("embedded Unicode letter table digest = %s", got)
 	}
 	if len(vectors.Cases) == 0 {
 		t.Fatal("missing policy cases")
@@ -46,6 +49,14 @@ func TestSharedPassphrasePolicy(t *testing.T) {
 }
 
 func TestGenerate(t *testing.T) {
+	if len(words) != 7772 || len(dictionary) != 7772 {
+		t.Fatal("EFF list must have 7,772 distinct words")
+	}
+	for _, word := range words {
+		if strings.ContainsRune(word, '-') {
+			t.Error("generator wordlist contains a separator")
+		}
+	}
 	phrase, err := Generate()
 	if err != nil {
 		t.Fatal(err)

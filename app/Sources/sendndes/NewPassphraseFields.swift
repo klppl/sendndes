@@ -66,16 +66,10 @@ struct NewPassphraseFields: View {
     }
 
     private func copy() {
-        let item = NSPasteboardItem()
-        item.setString(draft.passphrase, forType: .string)
-        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        guard pasteboard.writeObjects([item]) else { return }
-        let count = pasteboard.changeCount
+        guard let count = ViewerPasteboard.copyProtected(draft.passphrase) else { return }
         copiedCount = count
         DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
-            if NSPasteboard.general.changeCount == count { NSPasteboard.general.clearContents() }
+            ViewerPasteboard.clearIfOurs(matching: count)
             if copiedCount == count { copiedCount = nil }
         }
     }

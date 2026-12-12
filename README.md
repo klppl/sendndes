@@ -88,8 +88,9 @@ scripts/test-app.sh             # Mac app core tests
 
 ## Passphrase wordlists
 
-- [EFF's large wordlist](https://www.eff.org/deeplinks/2016/07/new-wordlists-random-passphrases) by Joseph Bonneau for the Electronic Frontier Foundation, licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). The bundled list removes the dice-roll columns and keeps the original word order.
+- [EFF's large wordlist](https://www.eff.org/deeplinks/2016/07/new-wordlists-random-passphrases) by Joseph Bonneau for the Electronic Frontier Foundation, licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/). The bundled list removes the dice-roll columns and four hyphenated entries, and keeps the remaining words in their original order.
 - [XATO 10,000 most frequent passwords from SecLists](https://github.com/danielmiessler/SecLists/blob/2e3e92569043d24297ca6c35070078e5cf41651e/Passwords/Common-Credentials/xato-net-10-million-passwords-10000.txt), derived from Mark Burnett's 2015 public-domain dataset.
+- The estimator uses a curated Swedish word list and shared Unicode 17 simple lowercase mappings and letter categories. See the [Unicode data license](swift/NdesCore/Sources/NdesCore/PassphraseData/LICENSE-Unicode).
 
 ## License
 

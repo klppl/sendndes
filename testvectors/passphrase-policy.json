@@ -1,6 +1,8 @@
 {
-  "effSHA256": "6d557f0693958fb5e650b68b5bee585eb82cf4da32965505c789e924743bc522",
+  "effSHA256": "18586c092f641ecd1a471dd6ab35618ab69f0aa7483486424f7caf0996d06259",
   "commonSHA256": "c63d5e4ccc31344d662583cc39ca4bd5bd20517ff1d24501f0c4e0c22d9b722a",
+  "swedishSHA256": "84ad5657b13a614b4c0a2c854baf5bcada09bb4b7d397aa1414ae38d298c9f93",
+  "unicodeSHA256": "5ad58101cf55c3f2a5e1b341478492e1142e11c1021542b63304e2fa72f0e91a",
   "cases": [
     {
       "name": "short",
@@ -130,26 +132,26 @@
     },
     {
       "name": "generic threshold passes",
-      "passphrase": "F#r20QhH^C7?upVZ9!K_ew",
-      "bits": 72,
+      "passphrase": "F#r20QhH^C7?upVZ9!K_ewZ9%7bY",
+      "bits": 76,
       "refusal": null
     },
     {
       "name": "generic threshold refuses",
       "passphrase": "X4f!bP8?m9rV",
-      "bits": 41,
+      "bits": 34,
       "refusal": "Use a longer, less predictable passphrase."
     },
     {
       "name": "unicode nfc",
-      "passphrase": "åßðÆ çóøýþñ ÉΩЯ勇🎈🌙🐋",
-      "bits": 68,
+      "passphrase": "åßðÆ çóøýþñ ÉΩЯ勇🎈🌙🐋💎🐳🌿",
+      "bits": 66,
       "refusal": null
     },
     {
       "name": "unicode nfd",
-      "passphrase": "åßðÆ çóøýþñ ÉΩЯ勇🎈🌙🐋",
-      "bits": 68,
+      "passphrase": "åßðÆ çóøýþñ ÉΩЯ勇🎈🌙🐋💎🐳🌿",
+      "bits": 66,
       "refusal": null
     },
     {
@@ -180,13 +182,49 @@
       "name": "predictable prose",
       "passphrase": "myverysecureandstrongpassword",
       "refusal": "That passphrase uses a common password or app name.",
-      "bits": 55
+      "bits": 52
     },
     {
       "name": "common pangram",
       "passphrase": "TheQuickBrownFoxJumpsOverTheLazyDog",
       "refusal": "That passphrase is too common.",
       "bits": 6
+    },
+    {
+      "name": "unaccented Swedish prose",
+      "passphrase": "hemligtlosenord",
+      "bits": 16,
+      "refusal": "Use more randomly chosen words."
+    },
+    {
+      "name": "accented Swedish prose",
+      "passphrase": "hemligtlösenord",
+      "bits": 16,
+      "refusal": "Use more randomly chosen words."
+    },
+    {
+      "name": "uppercase Swedish prose",
+      "passphrase": "HEMLIGTLÖSENORD",
+      "bits": 16,
+      "refusal": "Use more randomly chosen words."
+    },
+    {
+      "name": "Swedish words uppercase",
+      "passphrase": "KATT HUND SOMMAR VINTER SVERIGE STOCKHOLM",
+      "bits": 48,
+      "refusal": "Use more randomly chosen words."
+    },
+    {
+      "name": "Swedish prose with decomposed accents",
+      "passphrase": "HEMLIGTLÖSENORD",
+      "bits": 16,
+      "refusal": "Use more randomly chosen words."
+    },
+    {
+      "name": "unknown alphabetic prose",
+      "passphrase": "tcnmeyjkpxgwdvr",
+      "bits": 45,
+      "refusal": "Use a longer, less predictable passphrase."
     }
   ]
 }

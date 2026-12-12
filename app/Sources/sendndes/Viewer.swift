@@ -142,7 +142,7 @@ private final class LinkBlocker: NSObject, PDFViewDelegate {
     func pdfViewWillClick(onLink sender: PDFView, with url: URL) {}
 }
 
-/// What the viewers put on the general pasteboard, so lock can take it off again.
+/// App copies that must be removed from the general pasteboard on lock.
 @MainActor
 enum ViewerPasteboard {
     private static var written: Int?
@@ -157,16 +157,23 @@ enum ViewerPasteboard {
         let before = pb.changeCount
         superCopy()
         guard pb.changeCount != before else { return }
-        let text = pb.string(forType: .string) ?? ""
-        pb.prepareForNewContents(with: .currentHostOnly)
-        pb.setString(text, forType: .string)
-        pb.setData(Data(), forType: concealed)
-        pb.setData(Data(), forType: transient)
-        written = pb.changeCount
+        copyProtected(pb.string(forType: .string) ?? "")
     }
-    /// Clears the pasteboard if it still holds what a viewer copied (nothing else was copied since).
-    static func clearIfOurs() {
-        guard let w = written else { return }
+
+    @discardableResult
+    static func copyProtected(_ text: String) -> Int? {
+        let pb = NSPasteboard.general
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: concealed)
+        item.setData(Data(), forType: transient)
+        pb.prepareForNewContents(with: .currentHostOnly)
+        written = pb.writeObjects([item]) ? pb.changeCount : nil
+        return written
+    }
+    /// An expiry for a specific copy must leave newer copies on the pasteboard.
+    static func clearIfOurs(matching count: Int? = nil) {
+        guard let w = written, count == nil || count == w else { return }
         written = nil
         if NSPasteboard.general.changeCount == w { NSPasteboard.general.clearContents() }
     }

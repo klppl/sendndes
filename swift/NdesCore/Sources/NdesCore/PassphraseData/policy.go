@@ -6,6 +6,8 @@ import (
 	_ "embed"
 	"math/big"
 	"math/bits"
+	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -18,9 +20,48 @@ var wordList string
 //go:embed common-passwords.txt
 var commonList string
 
+//go:embed swedish-words.txt
+var swedishList string
+
+//go:embed unicode-letters.txt
+var unicodeList string
+
 var words = strings.Fields(wordList)
 var dictionary = wordSet(words)
+var swedish = wordSet(strings.Fields(swedishList))
 var common = commonCosts()
+
+type unicodeRange struct {
+	first, last, lowerDelta rune
+	letter                  bool
+}
+
+// The same Unicode 17 ranges supply simple lowercase and letter categories
+// in Go and Swift, independently of the OS Unicode release.
+var unicodeRanges = func() []unicodeRange {
+	var ranges []unicodeRange
+	for _, line := range strings.Split(strings.TrimSpace(unicodeList), "\n") {
+		fields := strings.Fields(line)
+		var values [4]int
+		for i := range values {
+			value, err := strconv.Atoi(fields[i])
+			if err != nil {
+				panic(err)
+			}
+			values[i] = value
+		}
+		ranges = append(ranges, unicodeRange{rune(values[0]), rune(values[1]), rune(values[2]), values[3] == 1})
+	}
+	return ranges
+}()
+
+func scalarInfo(c rune) unicodeRange {
+	i := sort.Search(len(unicodeRanges), func(i int) bool { return unicodeRanges[i].last >= c })
+	if i < len(unicodeRanges) && unicodeRanges[i].first <= c {
+		return unicodeRanges[i]
+	}
+	return unicodeRange{}
+}
 
 func commonCosts() map[string]int {
 	costs := make(map[string]int)
@@ -85,7 +126,7 @@ type estimate struct {
 }
 
 // Assess returns an estimated bit count and a refusal reason, if any. This
-// policy must match PassphrasePolicy.swift. Only the estimator folds ASCII.
+// policy must match PassphrasePolicy.swift. Only the estimator lowercases.
 func Assess(input string) (int, string) {
 	if !utf8.ValidString(input) || strings.ContainsAny(input, "\r\n") {
 		return 0, "Use valid Unicode without line breaks."
@@ -96,14 +137,12 @@ func Assess(input string) (int, string) {
 	}
 	text := make([]rune, 0, scanLimit)
 	for _, c := range input {
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		text = append(text, c)
+		text = append(text, c+scalarInfo(c).lowerDelta)
 		if len(text) == scanLimit {
 			break
 		}
 	}
+	text = []rune(norm.NFC.String(string(text)))
 
 	compact := strings.Map(func(c rune) rune {
 		if separator(c) {
@@ -215,9 +254,9 @@ func score(text []rune) estimate {
 		switch {
 		case separator(c):
 			bits = 0
-		case digit(c):
+		case digit(c) || scalarInfo(c).letter:
 			bits = 3
-		case c < 128 && (c < 'a' || c > 'z'):
+		case c < 128:
 			bits = 2
 		}
 		addEstimate(best, start, start+1, bits, 0)
@@ -230,6 +269,9 @@ func score(text []rune) estimate {
 			}
 			if dictionary[s] || dictionary[i] || dictionary[l] {
 				addEstimate(best, start, end, 13, dictionaryWord)
+			}
+			if swedish[s] || swedish[i] || swedish[l] {
+				addEstimate(best, start, end, 8, dictionaryWord)
 			}
 			for _, row := range sequenceRows {
 				if strings.Contains(row, s) {
