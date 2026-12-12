@@ -23,7 +23,7 @@ var errExists = errors.New("already exists")
 var errNotRegular = errors.New("not a regular file")
 
 // maxConfigSize caps how much of vault.json is read (SPEC 4.2).
-const maxConfigSize = 4096
+const maxConfigSize = core.MaxConfigSize
 
 // What a signal handler must undo: temp files that exist right now, and
 // hooks such as restoring the terminal or removing directories init created.

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/klppl/sendndes/core"
 )
@@ -409,4 +410,30 @@ func TestPasswdKeepsTheCost(t *testing.T) {
 		t.Fatalf("passwd wrote v%d %+v", c.V, c.KDF)
 	}
 	unlocksTo(t, dir, "snowplow-canary-ivory-pancreas", vectorVK(t))
+}
+
+// TestUpgradeSweepsStaleTemps: an old, unlocked .ndes-*.part in the vault root
+// (a killed earlier write) is removed by upgrade-kdf; a fresh one is kept.
+func TestUpgradeSweepsStaleTemps(t *testing.T) {
+	dir, _ := v1Vault(t)
+	old := filepath.Join(dir, ".ndes-00112233445566aa.part")
+	fresh := filepath.Join(dir, ".ndes-00112233445566bb.part")
+	for _, p := range []string{old, fresh} {
+		if err := os.WriteFile(p, []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	past := time.Now().Add(-20 * time.Minute)
+	if err := os.Chtimes(old, past, past); err != nil {
+		t.Fatal(err)
+	}
+	ok(t, upgradeIn(t, dir, nil))
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatal("stale temp file kept")
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatal("fresh temp file removed")
+	}
+	os.Remove(fresh)
+	noTemps(t, dir)
 }

@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"errors"
+	"os"
 	"runtime"
 	"testing"
 )
@@ -118,5 +119,21 @@ func TestUpgradeKeepsVK(t *testing.T) {
 	}
 	if _, need := UpgradeTarget(c, target); need {
 		t.Error("upgrade is not idempotent")
+	}
+}
+
+// TestParseConfigSizeCap: ParseConfig itself refuses vault.json over
+// MaxConfigSize, before decoding (review: the cap was only in the CLI reader).
+func TestParseConfigSizeCap(t *testing.T) {
+	ok, err := os.ReadFile("../testvectors/vault/vault_v2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseConfig(ok); err != nil {
+		t.Fatalf("valid file: %v", err)
+	}
+	big := append(bytes.Repeat([]byte(" "), MaxConfigSize+1-len(ok)), ok...)
+	if _, err := ParseConfig(big); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("oversized: %v", err)
 	}
 }

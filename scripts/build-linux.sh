@@ -8,12 +8,18 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-export GOTOOLCHAIN=local CGO_ENABLED=0
+# GOFLAGS is cleared so a stray -tags (ndes_testkdf lowers the KDF cost of new vaults, tests only) or
+# other flag from the environment cannot reach a release binary.
+export GOTOOLCHAIN=local CGO_ENABLED=0 GOFLAGS=
 mkdir -p dist
 
 build() { # GOOS GOARCH package output
 	echo "building $4 ($1/$2)"
 	GOOS=$1 GOARCH=$2 go build -trimpath -o "dist/$4" "$3"
+	if go version -m "dist/$4" | grep -q ndes_testkdf; then
+		echo "error: dist/$4 was built with the ndes_testkdf tag" >&2
+		exit 1
+	fi
 }
 
 build linux amd64 ./cmd/ndesd ndesd-linux-amd64

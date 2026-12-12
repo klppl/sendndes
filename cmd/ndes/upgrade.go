@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/klppl/sendndes/core"
 	"golang.org/x/sys/unix"
@@ -168,19 +169,41 @@ func upgradeErrCode(err error) string {
 	return jsonErrCode(err)
 }
 
-// upgradeConfig replaces vault.json like passwd does (SPEC 4.4): temp file,
-// fsync, read back and unlock with the same passphrase, a re-read that the file
-// is still the one unlocked, then one rename. The caller holds the vault lock.
-// A signal before the rename removes the temp file and leaves vault.json as it
-// was; after it, the new file is complete.
+// upgradeConfig replaces vault.json like passwd does (SPEC 4.4). The caller
+// holds the vault lock. Argon2id runs before the temp file exists (so a kill
+// or an out-of-memory during the minutes-long worst case leaves nothing
+// behind): WrapVaultKey derives the new KEK once and checks the new bytes
+// open with it to the same VK and inbox_pub. The temp file is then written,
+// fsynced, read back and compared byte for byte with those checked bytes,
+// vault.json is re-read to check it is still the file unlocked, and one
+// rename replaces it. A signal before the rename removes the temp file and
+// leaves vault.json as it was; after it, the new file is complete.
 func upgradeConfig(v *dirHandle, read []byte, target core.KDFParams, pass string, keys *core.VaultKeys) error {
 	still := unchangedSince(v, read)
 	if err := still(); err != nil {
 		return err
 	}
+	// A read-only vault fails here, before the KDF.
+	if err := unix.Faccessat(v.fd(), ".", unix.W_OK, 0); err != nil {
+		return err
+	}
+	sweepStaleTemps(v)
+	data, err := core.WrapVaultKey(keys, pass, target)
+	if err != nil {
+		return err
+	}
 	return writeAt(v, core.ConfigFile, writeOpts{
 		overwrite: true,
-		check:     configChecker(pass, keys),
+		check: func(r *os.File) error {
+			back, err := io.ReadAll(io.LimitReader(r, maxConfigSize+1))
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(back, data) {
+				return errors.New("written vault.json reads back different")
+			}
+			return nil
+		},
 		beforeRename: func() error {
 			if upgradeTestHook != nil {
 				if err := upgradeTestHook(); err != nil {
@@ -190,11 +213,23 @@ func upgradeConfig(v *dirHandle, read []byte, target core.KDFParams, pass string
 			return still()
 		},
 	}, func(w io.Writer) error {
-		data, err := core.WrapVaultKey(keys, pass, target)
-		if err != nil {
-			return err
-		}
-		_, err = w.Write(data)
+		_, err := w.Write(data)
 		return err
 	})
+}
+
+// sweepStaleTemps removes .ndes-*.part files in the vault root that are older
+// than staleTempAge and that no process holds open (left by SIGKILL, an
+// out-of-memory kill or a power loss during a vault.json write; SPEC 4.6).
+// The caller holds the vault lock, so no other vault.json write is running.
+func sweepStaleTemps(v *dirHandle) {
+	entries, err := v.list()
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if n := e.Name(); strings.HasPrefix(n, ".ndes-") && strings.HasSuffix(n, core.PartSuffix) {
+			v.removeIfStale(n)
+		}
+	}
 }

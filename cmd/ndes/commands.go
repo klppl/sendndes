@@ -910,17 +910,23 @@ func (a *app) cmdPasswd(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := a.showGeneratedPassphrase(pass, false); err != nil {
+	// Lock and check that vault.json is still the file unlocked before a
+	// generated passphrase is shown: one that is never used must not be shown.
+	if err := lockVault(v, true); err != nil {
 		return err
 	}
-	if err := lockVault(v, true); err != nil {
+	if err := unchangedSince(v, a.configBytes)(); err != nil {
+		return fmt.Errorf("%w; passphrase not changed, run passwd again", err)
+	}
+	sweepStaleTemps(v)
+	if err := a.showGeneratedPassphrase(pass, false); err != nil {
 		return err
 	}
 	if err := replaceConfigIfUnchanged(v, data, pass, keys, a.configBytes); err != nil {
 		if errors.Is(err, errConfigChanged) {
 			return fmt.Errorf("%w; passphrase not changed, run passwd again", err)
 		}
-		return err
+		return fmt.Errorf("%w; passphrase not changed", err)
 	}
 	_, err = fmt.Fprintln(a.stdout, "Passphrase changed.")
 	return err

@@ -28,7 +28,10 @@ const (
 	KDFMinMKiB = 65536   // 64 MiB
 	KDFMaxMKiB = 4194304 // 4 GiB
 
-	SaltSize      = 16
+	SaltSize = 16
+	// MaxConfigSize caps vault.json (SPEC 4.2); ParseConfig refuses larger
+	// input before decoding it.
+	MaxConfigSize = 4096
 	wrappedVKSize = NonceSize + KeySize + TagSize
 )
 
@@ -68,6 +71,9 @@ type Config struct {
 // ParseConfig parses and checks vault.json (SPEC 4.2). It does not run the
 // KDF, and it rejects KDF parameters outside the bounds before anyone can.
 func ParseConfig(data []byte) (*Config, error) {
+	if len(data) > MaxConfigSize {
+		return nil, fmt.Errorf("%w: %s is larger than %d bytes", ErrMalformed, ConfigFile, MaxConfigSize)
+	}
 	var raw struct {
 		V   *int64 `json:"v"`
 		KDF *struct {
