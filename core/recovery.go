@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base32"
@@ -13,7 +12,7 @@ import (
 var recoveryEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 const (
-	recoveryChecksumLabel = "ndes/v1/recovery-checksum"
+	recoveryChecksumLabel = "ndes/v4/recovery-checksum"
 	recoveryChecksumSize  = 3
 	recoveryKeyChars      = (KeySize + recoveryChecksumSize) * 8 / 5 // 56, no unused bits
 )
@@ -81,65 +80,53 @@ type ObjectSample struct {
 	ID     FileID
 }
 
-// InboxSample is the start of an inbox file, used to check a recovery key:
-// Prefix holds up to the first InboxSamplePrefixMax bytes (enough for the
-// header and the first chunk), Size is the full file length and ID the
-// file_id from its name.
-//
-// A caller with many inbox files should not keep every prefix in memory (a hostile
-// host can plant tens of thousands): it sets Load instead of Prefix. Load fills buf
-// (InboxSamplePrefixMax bytes) with the start of the file and returns the filled part,
-// or nil if the file cannot be read; it is called while the key is checked, one file at
-// a time, and the returned slice is not kept.
-type InboxSample struct {
-	Prefix []byte
-	Size   int64
-	ID     FileID
-	Load   func(buf []byte) []byte
+// RecordSample is a state record file, used to check a vault key: Data is
+// the whole file (RecordFileSize bytes when well formed) and ID the record
+// id from its name.
+type RecordSample struct {
+	Data []byte
+	ID   FileID
 }
 
-// InboxSamplePrefixMax is how many bytes of an inbox file an InboxSample needs.
-const InboxSamplePrefixMax = inboxFixedHeader + maxMetaLen + StoredChunkSize
-
-// RecoverySamples is what a recovery key is checked against (SPEC 4.5).
+// RecoverySamples is what a vault key is checked against (SPEC 4.3, 4.5).
 type RecoverySamples struct {
+	Records []RecordSample
 	Objects []ObjectSample
-	Inbox   []InboxSample
 }
 
 // Verification says how a recovery key was checked (SPEC 4.5).
 type Verification int
 
 const (
-	VerifiedByObject Verification = iota + 1 // case 1
-	VerifiedByInbox                          // case 2
-	Unverifiable                             // case 3, accepted only with an explicit override
-	ChecksumOnly                             // case 4
+	Verified     Verification = iota + 1 // case 1: a state record or an object confirms it
+	Unverifiable                         // case 2: accepted only with an explicit override
+	ChecksumOnly                         // case 3: nothing to check against
 )
 
-// RecoveryCheck is the result of checking a recovery key.
+// RecoveryCheck is the result of checking a vault key.
 type RecoveryCheck struct {
 	How       Verification
+	Records   int // state records that authenticate with the key
 	Readable  int // readable objects (SPEC 4.5)
 	Unwrapped int // readable objects that unwrap with the key
 }
 
-// CheckRecoveryKey checks a recovery key against the vault in the order of
-// SPEC 4.5. Nothing the host can plant makes it reject a correct key: when
-// no object unwraps and no inbox file authenticates it returns an error
-// wrapping ErrKeyUnverifiable (case 3), which the user may override.
-func CheckRecoveryKey(recoveryKey string, s RecoverySamples) (RecoveryCheck, error) {
+// CheckVaultKey checks keys against the vault (SPEC 4.3, 4.5): it is
+// Verified if at least one state record authenticates or one readable object
+// unwraps with it. Nothing the host can plant counts against a key; files
+// that fail prove nothing. Records are tried first and the first that
+// authenticates ends the check, unless all is set (recover counts objects).
+func CheckVaultKey(keys *VaultKeys, s RecoverySamples, all bool) RecoveryCheck {
 	var rc RecoveryCheck
-	vk, err := DecodeRecoveryKey(recoveryKey)
-	if err != nil {
-		return rc, err
+	for _, r := range s.Records {
+		if _, err := OpenRecord(r.Data, r.ID, keys); err == nil {
+			rc.Records++
+			if !all {
+				rc.How = Verified
+				return rc
+			}
+		}
 	}
-	defer clear(vk[:])
-	keys, err := DeriveVaultKeys(vk)
-	if err != nil {
-		return rc, err
-	}
-	defer keys.Wipe()
 	for _, o := range s.Objects {
 		fk, err := o.unwrapFK(keys)
 		switch {
@@ -147,79 +134,53 @@ func CheckRecoveryKey(recoveryKey string, s RecoverySamples) (RecoveryCheck, err
 			clear(fk[:])
 			rc.Readable++
 			rc.Unwrapped++
+			if !all && rc.Records == 0 {
+				rc.How = Verified
+				return rc
+			}
 		case errors.Is(err, ErrAuth):
 			rc.Readable++ // it passed every check before the unwrap
 		}
 	}
-	if rc.Unwrapped > 0 {
-		rc.How = VerifiedByObject
-		return rc, nil
-	}
-	var scratch []byte
-	for i := range s.Inbox {
-		in := &s.Inbox[i]
-		if in.Load != nil {
-			if scratch == nil {
-				scratch = make([]byte, InboxSamplePrefixMax)
-			}
-			in.Prefix = in.Load(scratch)
-		}
-		ok := in.authenticates(keys)
-		if in.Load != nil {
-			in.Prefix = nil
-		}
-		if ok {
-			rc.How = VerifiedByInbox
-			return rc, nil
-		}
-	}
-	if len(s.Objects) > 0 || len(s.Inbox) > 0 {
+	switch {
+	case rc.Records > 0 || rc.Unwrapped > 0:
+		rc.How = Verified
+	case len(s.Records) > 0 || len(s.Objects) > 0:
 		rc.How = Unverifiable
-		return rc, fmt.Errorf("%w: 0 of %d readable objects unwrap with this key; the key may be wrong or the objects damaged",
+	default:
+		rc.How = ChecksumOnly
+	}
+	return rc
+}
+
+// CheckRecoveryKey checks a recovery key against the vault in the order of
+// SPEC 4.5. Nothing the host can plant makes it reject a correct key: when
+// no state record and no object confirms it, it returns an error wrapping
+// ErrKeyUnverifiable (case 2), which the user may override.
+func CheckRecoveryKey(recoveryKey string, s RecoverySamples) (RecoveryCheck, error) {
+	vk, err := DecodeRecoveryKey(recoveryKey)
+	if err != nil {
+		return RecoveryCheck{}, err
+	}
+	defer clear(vk[:])
+	keys, err := DeriveVaultKeys(vk)
+	if err != nil {
+		return RecoveryCheck{}, err
+	}
+	defer keys.Wipe()
+	rc := CheckVaultKey(keys, s, true)
+	if rc.How == Unverifiable {
+		return rc, fmt.Errorf("%w: no state record authenticates and 0 of %d readable objects unwrap with this key; the key may be wrong or the vault damaged",
 			ErrKeyUnverifiable, rc.Readable)
 	}
-	rc.How = ChecksumOnly
 	return rc, nil
 }
 
-// authenticates reports whether the sample's meta_blob and first chunk
-// authenticate under keys. A failure proves nothing about the key.
-func (s *InboxSample) authenticates(keys *VaultKeys) bool {
-	hdr, err := readInboxHeader(bytes.NewReader(s.Prefix))
-	if err != nil || hdr.fileID != s.ID {
-		return false
-	}
-	ctTotal := s.Size - hdr.size()
-	n, err := chunkCount(ctTotal)
-	if err != nil {
-		return false
-	}
-	dh, err := x25519(keys.InboxPriv[:], hdr.ephPub[:])
-	if err != nil {
-		return false
-	}
-	fk := inboxFK(dh, keys.InboxAuth[:], &hdr.ephPub, &keys.InboxPub)
-	clear(dh)
-	defer clear(fk[:])
-	fkeys := deriveFileKeys(&fk)
-	defer fkeys.wipe()
-	if _, err := decryptMeta(hdr.metaBlob, &fkeys.meta, hdr.fileID); err != nil {
-		return false
-	}
-	off, first := hdr.size(), min(StoredChunkSize, ctTotal)
-	if int64(len(s.Prefix)) < off+first {
-		return false
-	}
-	nonce := chunkNonce(0, n == 1)
-	plain, err := open(&fkeys.content, nonce[:], s.Prefix[off:off+first], hdr.fileID[:])
-	clear(plain)
-	return err == nil
-}
-
-// RecoverVault rebuilds vault.json from the recovery key and a new passphrase,
-// with KDF parameters p (SPEC 4.5). It runs CheckRecoveryKey first and writes nothing on an error;
-// case 3 is accepted only if allowUnverified is set. The interactive retype
-// SPEC 4.5 asks for in cases 3 and 4 is the caller's job.
+// RecoverVault rebuilds vault.json (unbound) from the recovery key and a new
+// passphrase, with KDF parameters p (SPEC 4.5). It runs CheckRecoveryKey
+// first and writes nothing on an error; case 2 is accepted only if
+// allowUnverified is set. The interactive retype SPEC 4.5 asks for in cases
+// 2 and 3 is the caller's job.
 func RecoverVault(recoveryKey, newPassphrase string, p KDFParams, s RecoverySamples, allowUnverified bool) ([]byte, RecoveryCheck, error) {
 	v, err := CheckRecoveryKey(recoveryKey, s)
 	if errors.Is(err, ErrKeyUnverifiable) && allowUnverified {
@@ -235,43 +196,28 @@ func RecoverVault(recoveryKey, newPassphrase string, p KDFParams, s RecoverySamp
 		return nil, v, err
 	}
 	defer keys.Wipe()
-	data, err := WrapVaultKey(keys, newPassphrase, p)
+	data, err := WrapVaultKey(keys, newPassphrase, p, nil)
 	return data, v, err
 }
 
-// UnlockWithRecoveryKey unlocks the vault from a recovery key (SPEC 4.3).
-// samples (possibly empty) are only used to tell ErrVaultAltered from
-// ErrWrongRecoveryKey when inbox_pub does not match.
-func UnlockWithRecoveryKey(c *Config, recoveryKey string, samples []ObjectSample) (*VaultKeys, error) {
-	vk, err := DecodeRecoveryKey(recoveryKey)
+// UnlockWithVaultKey unlocks the vault from its key in recovery-key form
+// (SPEC 4.3): the recovery key, or a client's session key. vault.json holds
+// nothing to check VK against, so the key must be confirmed by the vault's
+// own files: a state record that authenticates, or an object that unwraps.
+// Otherwise it fails with ErrWrongRecoveryKey.
+func UnlockWithVaultKey(key string, s RecoverySamples) (*VaultKeys, error) {
+	vk, err := DecodeRecoveryKey(key)
 	if err != nil {
 		return nil, err
 	}
 	defer clear(vk[:])
-	keys, err := keysCheckingInboxPub(c, vk)
-	if err == nil {
-		return keys, nil
-	}
-	if err != ErrInboxKeyMismatch {
-		return nil, err
-	}
-	derived, err := DeriveVaultKeys(vk)
+	keys, err := DeriveVaultKeys(vk)
 	if err != nil {
 		return nil, err
 	}
-	defer derived.Wipe()
-	if unwrapsAny(samples, derived) {
-		return nil, ErrVaultAltered
+	if CheckVaultKey(keys, s, false).How != Verified {
+		keys.Wipe()
+		return nil, ErrWrongRecoveryKey
 	}
-	return nil, ErrWrongRecoveryKey
-}
-
-func unwrapsAny(samples []ObjectSample, keys *VaultKeys) bool {
-	for _, s := range samples {
-		if fk, err := s.unwrapFK(keys); err == nil {
-			clear(fk[:])
-			return true
-		}
-	}
-	return false
+	return keys, nil
 }

@@ -9,9 +9,10 @@ import (
 const (
 	ConfigFile  = "vault.json"
 	ObjectsDir  = "objects"
-	InboxDir    = "inbox"
+	StateDir    = "state"
 	ObjectExt   = ".obj"
 	InboxExt    = ".inb"
+	RecordExt   = ".rec"
 	PartSuffix  = ".part"
 	fileIDChars = 2 * FileIDSize
 )
@@ -61,6 +62,21 @@ func ParseObjectPath(rel string) (FileID, error) {
 		return FileID{}, fmt.Errorf("%w: prefix directory does not match file_id", ErrPathMismatch)
 	}
 	return id, nil
+}
+
+// RecordName returns "<record id hex>.rec".
+func RecordName(id FileID) string { return id.String() + RecordExt }
+
+// RecordPath returns "state/<record id hex>.rec".
+func RecordPath(id FileID) string { return StateDir + "/" + RecordName(id) }
+
+// ParseRecordName returns the record id a state record named name must have.
+func ParseRecordName(name string) (FileID, error) {
+	stem, ok := strings.CutSuffix(name, RecordExt)
+	if !ok {
+		return FileID{}, fmt.Errorf("%w: state record name must end in %s", ErrPathMismatch, RecordExt)
+	}
+	return ParseFileID(stem)
 }
 
 // ParseInboxName returns the file_id an inbox file named name must have.

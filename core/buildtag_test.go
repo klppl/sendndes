@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -62,7 +63,7 @@ func TestNoDeterministicHookInReleaseBuild(t *testing.T) {
 
 	// No exported function in the release package takes a key, id, nonce,
 	// salt or random source as a parameter. Pure path formatting is allowed.
-	allowed := []string{"ObjectPath", "InboxName"}
+	allowed := []string{"ObjectPath", "InboxName", "RecordName", "RecordPath"}
 	forbidden := []string{"fk", "fileid", "id", "nonce", "wrapnonce", "metanonce", "ephpriv", "salt", "rand", "random", "seed"}
 	fset := token.NewFileSet()
 	for _, f := range pkg.GoFiles {
@@ -83,5 +84,59 @@ func TestNoDeterministicHookInReleaseBuild(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestReleaseFloor builds and runs a small program against this package
+// without any tag: outside `go test` the 1 GiB floor applies and a 64 MiB
+// vault.json is unsupported (SPEC 4.2).
+func TestReleaseFloor(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a program")
+	}
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	gomod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gosum, _ := os.ReadFile(filepath.Join(root, "go.sum"))
+	// The main module's go line and requirements, so nothing is downloaded.
+	rest := string(gomod[strings.Index(string(gomod), "\ngo ")+1:])
+	mod := "module floorcheck\n\n" + rest + "\nrequire github.com/klppl/sendndes v0.0.0\n\nreplace github.com/klppl/sendndes => " + root + "\n"
+	prog := `package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+
+	"github.com/klppl/sendndes/core"
+)
+
+func main() {
+	c := core.Config{KDF: core.KDFParams{T: 3, MKiB: core.KDFTestMinMKiB}}
+	_, err := core.ParseConfig(c.Marshal())
+	fmt.Print(errors.Is(err, core.ErrUnsupported))
+	os.Exit(0)
+}
+`
+	for name, data := range map[string]string{"go.mod": mod, "go.sum": string(gosum), "main.go": prog} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("go", "run", "-mod=mod", ".")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOFLAGS=", "GOPROXY=off", "GOWORK=off")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go run: %v\n%s", err, out)
+	}
+	if string(out) != "true" {
+		t.Fatalf("a release build accepted a 64 MiB vault.json (%q)", out)
 	}
 }

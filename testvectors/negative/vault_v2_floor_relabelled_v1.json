@@ -1,6 +1,0 @@
-{
-  "v": 1,
-  "kdf": { "alg": "argon2id", "salt": "XAHEtkthAZmGKVK/501mjQ==", "t": 3, "m_kib": 65536, "p": 1 },
-  "wrapped_vk": "I6v9Nd16S534MOfLW/TbUiypCGmaahaPcg+8XtLojlCptBv+YtQP8htgDLgLS98eTZ20xTYH3UtmV/p4",
-  "inbox_pub": "8y7GkIkalWsLb+r0sDvvV2b070TCxRYeMbFiDNbeXkQ="
-}
