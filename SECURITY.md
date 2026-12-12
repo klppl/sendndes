@@ -16,6 +16,10 @@ Helpful to include:
 
 This is a one-person project, so replies are best effort. There is no bug bounty. Fixes go into the next release, and the advisory is published once a fixed version is out.
 
+## Threat model and audits
+
+The threat model is in [audit/THREAT_MODEL.md](audit/THREAT_MODEL.md). The December 2026 AI-run audits and their follow-ups are in [audit/](audit/). The latest is [AUDIT_2026-12-12-r4.md](audit/AUDIT_2026-12-12-r4.md). They are AI reviews, not a human cryptographer's audit.
+
 ## Supported versions
 
 Only the [latest release](https://github.com/klppl/sendndes/releases/latest) gets fixes.
