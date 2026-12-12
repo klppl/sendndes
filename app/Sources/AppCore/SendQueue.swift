@@ -28,20 +28,17 @@ public final class SendQueue {
     public var credentialsProblem: () -> String = { "Set the server address and token in Settings first." }
     private var activity: NSObjectProtocol?
     private var loopTask: Task<Void, Never>?
-    private var interruptReason: String?
+    public var canQueue: () -> Bool = { true }
 
     public init(client: ServerClient = ServerClient(), credentials: @escaping () -> (ServerURL, String, ServerKeys?)?) {
         self.client = client
         self.credentials = credentials
     }
 
-    public convenience init(client: ServerClient = ServerClient(), legacyCredentials: @escaping () -> (ServerURL, String)?) {
-        self.init(client: client, credentials: { legacyCredentials().map { ($0.0, $0.1, nil) } })
-    }
-
     public var isIdle: Bool { !running }
 
     public func add(urls: [URL]) {
+        guard canQueue() else { return }
         let exp = InputExpander.expand(urls)
         notes = []
         if exp.tooMany { notes.append("More than \(InputExpander.maxFiles) files: nothing beyond the first \(InputExpander.maxFiles) was added.") }
@@ -77,12 +74,11 @@ public final class SendQueue {
         loopTask = Task { await self.loop() }
     }
 
-    /// Cancels the upload in flight (the connection is dropped, so the server removes its partial file), puts
-    /// that item back to waiting and pauses the queue with `reason`. Nothing happens when idle.
-    public func interrupt(_ reason: String) {
-        guard running else { return }
-        interruptReason = reason
+    public func clearOnLock() {
         loopTask?.cancel()
+        items.removeAll()
+        notes.removeAll()
+        pausedReason = nil
     }
 
     /// Waits until the queue has nothing left to do (for tests).
@@ -93,31 +89,29 @@ public final class SendQueue {
     private func loop() async {
         defer {
             running = false
+            loopTask = nil
             if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil }
+            start()
         }
-        while pausedReason == nil, let i = items.firstIndex(where: { $0.state == .waiting }) {
-            if let r = interruptReason { interruptReason = nil; pausedReason = r; return }
+        while !Task.isCancelled, pausedReason == nil, let i = items.firstIndex(where: { $0.state == .waiting }) {
             guard let (server, token, keys) = credentials() else {
                 pausedReason = credentialsProblem()
                 return
             }
             items[i].state = .sending
+            let id = items[i].id
             let spec = items[i].spec
             let result = await client.upload(file: spec.url, name: spec.name, dir: spec.dir, server: server, token: token, keys: keys)
-            guard let j = items.firstIndex(where: { $0.spec == spec && $0.state == .sending }) else { continue }
-            let interrupted = interruptReason
+            guard !Task.isCancelled, let j = items.firstIndex(where: { $0.id == id }) else { return }
             switch result {
             case .success:
                 items[j].state = .sent
-            case .failure where interrupted != nil:
-                items[j].state = .waiting
             case .failure(let f) where f.pausesQueue:
                 items[j].state = .waiting
                 pausedReason = f.message
             case .failure(let f):
                 items[j].state = .failed(f.message)
             }
-            if let r = interrupted { interruptReason = nil; pausedReason = r; return }
         }
     }
 }

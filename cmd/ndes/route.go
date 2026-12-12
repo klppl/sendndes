@@ -37,6 +37,9 @@ func osRouteInterface(dst netip.Addr) (string, error) {
 		return "", errors.New("no local address")
 	}
 	local = local.Unmap()
+	if !tailscaleIPv4Prefix.Contains(local) && !tailscaleIPv6Prefix.Contains(local) {
+		return "", errNotTailscaleRoute
+	}
 	ifs, err := net.Interfaces()
 	if err != nil {
 		return "", err

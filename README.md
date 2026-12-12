@@ -40,7 +40,7 @@ An optional **inbox server** lets your other devices send files into the vault. 
 
 | Piece | What it does |
 |---|---|
-| **Mac app** | Create, unlock and browse the vault. Touch ID, in-memory viewer, auto-lock. Pulls in what the inbox received. |
+| **Mac app** | Create, unlock and browse the vault. In-memory viewer, auto-lock and optional Touch ID on provisioned builds. Seals uploads while unlocked and pulls in what the inbox received. |
 | **iPhone app** | Send-only. Share photos and files from any app; they are encrypted on the phone. |
 | **Inbox server** (`ndesd`) | The drop box. Runs in Docker or as a Linux binary. |
 | **CLI** (`ndes`) | Everything the Mac app does, plus verify, recover, change passphrase, and pair, list and revoke sender devices (`ndes device`). |

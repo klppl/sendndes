@@ -20,7 +20,7 @@ final class InboxWatcherTests: XCTestCase {
 
     func send(_ name: String) async {
         let f = env.writeSource(name, Data("hello \(name)".utf8))
-        let r = await ServerClient().upload(file: f, name: name, dir: "", server: server, token: goodToken)
+        let r = await ServerClient().upload(file: f, name: name, dir: "", server: server, token: goodToken, keys: env.secrets.keys)
         guard case .success = r else { return XCTFail("upload: \(r)") }
     }
 

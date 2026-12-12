@@ -40,7 +40,7 @@ public final class TokenFile {
             defer { close(fd) }
             fchmod(fd, 0o600)
             var bytes = Array((token + "\n").utf8)
-            defer { for i in bytes.indices { bytes[i] = 0 } }
+            defer { bytes.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) } }
             var off = 0
             while off < bytes.count {
                 let n = bytes.withUnsafeBytes { write(fd, $0.baseAddress! + off, bytes.count - off) }

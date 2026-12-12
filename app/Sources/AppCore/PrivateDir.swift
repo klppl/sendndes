@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 /// `TokenFile.sweep`, which matches the same directory pattern.
 public final class PrivateDir {
     public let path: String
+    let randomHex: String
     private var removed = false
     private let lock = NSLock()
     private static let activeLock = NSLock()
@@ -15,16 +16,17 @@ public final class PrivateDir {
         let root = base ?? TokenFile.userTempDir
         var rnd = [UInt8](repeating: 0, count: 16)
         guard SecRandomCopyBytes(kSecRandomDefault, rnd.count, &rnd) == errSecSuccess else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)) }
-        let dir = "\(root)/sendndes-\(getpid())-" + rnd.map { String(format: "%02x", $0) }.joined()
+        let randomHex = rnd.map { String(format: "%02x", $0) }.joined()
+        let dir = "\(root)/sendndes-\(getpid())-\(randomHex)"
         if mkdir(dir, 0o700) != 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         let mark = open("\(dir)/.metadata_never_index", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         if mark >= 0 { close(mark) }
-        let d = PrivateDir(path: dir)
+        let d = PrivateDir(path: dir, randomHex: randomHex)
         activeLock.lock(); active.append(d); activeLock.unlock()
         return d
     }
 
-    private init(path: String) { self.path = path }
+    private init(path: String, randomHex: String) { self.path = path; self.randomHex = randomHex }
 
     /// Idempotent. The directory only ever holds regular files made by the helper; anything else is left alone.
     public func remove() {

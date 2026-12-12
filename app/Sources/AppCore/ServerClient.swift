@@ -19,7 +19,7 @@ public enum UploadFailure: Error, Equatable {
     public var message: String {
         switch self {
         case .tokenRejected: return "The server rejected the token."
-        case .tooLarge: return "Larger than the server allows (--max-upload-bytes)."
+        case .tooLarge: return "Larger than the server allows (--max-sealed-bytes)."
         case .rateLimited: return "The server is refusing requests for a while (too many failed logins or uploads)."
         case .inboxFull: return "Server inbox full; pull first."
         case .badName: return "The server rejected the file's name or folder."
@@ -35,7 +35,7 @@ public enum UploadFailure: Error, Equatable {
         case .notTailscaleRoute: return RouteGuard.routeMessage
         case .serverOutOfSpace: return "The server is out of space."
         case .uploadRejected: return "The server could not store this file."
-        case .sealingNeeded: return "This server only accepts files encrypted on your Mac. Add the server keys in Settings > Server."
+        case .sealingNeeded: return "Unlock the vault and connect to the server to load the sealing keys."
         case .dateOutOfRange: return "This file's modification date is out of range (before 1677 or after 2262)."
         }
     }
@@ -46,7 +46,7 @@ public enum UploadFailure: Error, Equatable {
 public struct ServerClient {
     private let route: RouteGuard
     public init(route: RouteGuard = RouteGuard()) { self.route = route }
-    /// Test seam: runs after the file was opened and checked, before the body is sent.
+    /// Test seam: runs after the file was opened and checked, before reading the opened descriptor.
     var beforeBody: (() -> Void)?
 
     private static func changedSince(_ before: stat, fd: Int32) -> Bool {
@@ -59,6 +59,7 @@ public struct ServerClient {
     public func upload(file: URL, name: String, dir: String, server: ServerURL, token: String, keys: ServerKeys? = nil) async -> Result<String, UploadFailure> {
         // H1: checked again for every file (the route can change after sleep); never falls back.
         guard route.allows(server) else { return .failure(.notTailscaleRoute) }
+        guard let keys else { return .failure(.sealingNeeded) }
         let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return .failure(.cantRead) }
         defer { close(fd) }
@@ -69,128 +70,79 @@ public struct ServerClient {
         }
         let mime = UTType(filenameExtension: file.pathExtension)?.preferredMIMEType
 
-        if let keys {
-            let pdir: PrivateDir
-            do {
-                pdir = try PrivateDir.create()
-            } catch {
-                return .failure(.cantRead)
-            }
-            defer { pdir.remove() }
+        let pdir: PrivateDir
+        do {
+            pdir = try PrivateDir.create()
+        } catch {
+            return .failure(.cantRead)
+        }
+        defer { pdir.remove() }
 
-            let meta: Metadata
-            do {
-                meta = try Metadata(name: name, dir: dir, mtime: ns, mime: mime ?? "", rev: 1, size: Int64(before.st_size))
-            } catch {
-                return .failure(.badName)
-            }
-
-            let sealer: InboxSealer
-            do {
-                sealer = try keys.makeSealer()
-            } catch {
-                return .failure(.uploadRejected)
-            }
-
-            let sealedPath = pdir.path + "/sealed.inb"
-            let outFD = open(sealedPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-            guard outFD >= 0 else { return .failure(.cantRead) }
-            defer { close(outFD) }
-
-            let fileID: FileID
-            do {
-                let inHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-                let outHandle = FileHandle(fileDescriptor: outFD, closeOnDealloc: false)
-                fileID = try sealer.seal(plaintext: FileInput(inHandle), metadata: meta, to: FileOutput(outHandle))
-            } catch {
-                // The size goes into the metadata first, so a file that grew or shrank while
-                // it was read fails the sealer; report that as a change, not a server problem.
-                return .failure(Self.changedSince(before, fd: fd) ? .fileChanged(deleted: false) : .uploadRejected)
-            }
-
-            if Self.changedSince(before, fd: fd) {
-                return .failure(.fileChanged(deleted: false))
-            }
-
-            var sealedStat = stat()
-            guard fstat(outFD, &sealedStat) == 0 else { return .failure(.cantRead) }
-            let sealedSize = Int64(sealedStat.st_size)
-
-            var req = URLRequest(url: URL(string: server.canonical + "/inbox/" + fileID.hex)!)
-            req.httpMethod = "PUT"
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            req.setValue(String(sealedSize), forHTTPHeaderField: "Content-Length")
-            req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-
-            beforeBody?()
-            let outcome = await Transfer.run(request: req, body: FDBody(fd: outFD, length: sealedSize))
-
-            switch outcome {
-            case .failure(let f):
-                return .failure(f)
-            case .success(let (status, body)):
-                switch status {
-                case 200, 201:
-                    guard let id = Self.parseID(body), id == fileID.hex else { return .failure(.unexpectedResponse) }
-                    return .success(id)
-                case 401, 403: return .failure(.tokenRejected)
-                case 409: return .failure(.uploadRejected)
-                case 413: return .failure(.tooLarge)
-                case 429: return .failure(.rateLimited)
-                case 507:
-                    return .failure(String(decoding: body, as: UTF8.self).contains("out of space") ? .serverOutOfSpace : .inboxFull)
-                case 400:
-                    let text = String(decoding: body, as: UTF8.self)
-                    return .failure(text.contains("upload failed") || text.contains("incomplete upload") || text.contains("malformed") ? .uploadRejected : .badName)
-                case 408, 500...599: return .failure(.serverError)
-                default: return .failure(.unexpectedResponse)
-                }
-            }
+        let meta: Metadata
+        do {
+            meta = try Metadata(name: name, dir: dir, mtime: ns, mime: mime ?? "", rev: 1, size: Int64(before.st_size))
+        } catch {
+            return .failure(.badName)
         }
 
-        var req = URLRequest(url: URL(string: server.canonical + "/inbox")!)
+        let sealer: InboxSealer
+        do {
+            sealer = try keys.makeSealer()
+        } catch {
+            return .failure(.uploadRejected)
+        }
+
+        let sealedPath = pdir.path + "/sealed.inb"
+        let outFD = open(sealedPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard outFD >= 0 else { return .failure(.cantRead) }
+        defer { close(outFD) }
+
+        beforeBody?()
+        let fileID: FileID
+        do {
+            let inHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            let outHandle = FileHandle(fileDescriptor: outFD, closeOnDealloc: false)
+            fileID = try sealer.seal(plaintext: FileInput(inHandle), metadata: meta, to: FileOutput(outHandle))
+        } catch {
+            // The size goes into the metadata first, so a file that grew or shrank while
+            // it was read fails the sealer; report that as a change, not a server problem.
+            return .failure(Self.changedSince(before, fd: fd) ? .fileChanged(deleted: false) : .uploadRejected)
+        }
+
+        if Self.changedSince(before, fd: fd) {
+            return .failure(.fileChanged(deleted: false))
+        }
+
+        var sealedStat = stat()
+        guard fstat(outFD, &sealedStat) == 0 else { return .failure(.cantRead) }
+        let sealedSize = Int64(sealedStat.st_size)
+
+        var req = URLRequest(url: URL(string: server.canonical + "/inbox/" + fileID.hex)!)
         req.httpMethod = "PUT"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        req.setValue(Data(name.utf8).base64EncodedString(), forHTTPHeaderField: "X-Ndes-Name-B64")
-        if !dir.isEmpty { req.setValue(Data(dir.utf8).base64EncodedString(), forHTTPHeaderField: "X-Ndes-Dir-B64") }
-        req.setValue(String(ns), forHTTPHeaderField: "X-Ndes-Mtime")
-        if let mime, mime.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7f }) {
-            req.setValue(mime, forHTTPHeaderField: "X-Ndes-Mime")
-        }
+        req.setValue(String(sealedSize), forHTTPHeaderField: "Content-Length")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
 
-        // L5: the body is streamed from this open descriptor (pread on a dup), never re-opened by path, so a
-        // path swapped after the check above cannot change what is sent. Exactly st_size bytes are sent.
-        req.setValue(String(before.st_size), forHTTPHeaderField: "Content-Length")
-        beforeBody?()
-        let outcome = await Transfer.run(request: req, body: FDBody(fd: fd, length: Int64(before.st_size)))
-        var after = stat()
-        let changed = fstat(fd, &after) != 0 || after.st_size != before.st_size || after.st_ino != before.st_ino
-            || after.st_dev != before.st_dev
-            || after.st_mtimespec.tv_sec != before.st_mtimespec.tv_sec || after.st_mtimespec.tv_nsec != before.st_mtimespec.tv_nsec
+        guard route.allows(server) else { return .failure(.notTailscaleRoute) }
+        let outcome = await Transfer.run(request: req, body: FDBody(fd: outFD, length: sealedSize))
 
         switch outcome {
         case .failure(let f):
             return .failure(f)
         case .success(let (status, body)):
             switch status {
-            case 201:
-                guard let id = Self.parseID(body) else { return .failure(.unexpectedResponse) }
-                if changed {
-                    let deleted = await deleteOwn(id: id, server: server, token: token)
-                    return .failure(.fileChanged(deleted: deleted))
-                }
+            case 200, 201:
+                guard let id = Self.parseID(body), id == fileID.hex else { return .failure(.unexpectedResponse) }
                 return .success(id)
             case 401, 403: return .failure(.tokenRejected)
-            case 404: return .failure(.sealingNeeded)
+            case 409: return .failure(.uploadRejected)
             case 413: return .failure(.tooLarge)
             case 429: return .failure(.rateLimited)
             case 507:
-                // ndesd: "server out of space" is the disk; the other 507 bodies are inbox limits (files or bytes).
                 return .failure(String(decoding: body, as: UTF8.self).contains("out of space") ? .serverOutOfSpace : .inboxFull)
             case 400:
-                // Only "upload failed" and "incomplete upload stream" are not about the name or metadata.
                 let text = String(decoding: body, as: UTF8.self)
-                return .failure(text.contains("upload failed") || text.contains("incomplete upload") ? .uploadRejected : .badName)
+                return .failure(text.contains("upload failed") || text.contains("incomplete upload") || text.contains("malformed") ? .uploadRejected : .badName)
             case 408, 500...599: return .failure(.serverError)
             default: return .failure(.unexpectedResponse)
             }
@@ -282,6 +234,7 @@ public struct ServerClient {
     }
 
     func deleteOwn(id: String, server: ServerURL, token: String) async -> Bool {
+        guard route.allows(server), isValidID(id) else { return false }
         var req = URLRequest(url: URL(string: server.canonical + "/inbox/" + id)!)
         req.httpMethod = "DELETE"
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -306,6 +259,8 @@ final class Transfer: NSObject, URLSessionDataDelegate {
     private var cap = Transfer.bodyCap
     private var overflow = false
     private var cancelledByUs = false
+    private let cancellationLock = NSLock()
+    private var cancelled = false
     private var session: URLSession?
     private var body: FDBody?
 
@@ -332,13 +287,25 @@ final class Transfer: NSObject, URLSessionDataDelegate {
                 cfg.timeoutIntervalForResource = 24 * 3600
                 cfg.connectionProxyDictionary = [:] // no system proxy: the token goes straight to the server
                 let s = URLSession(configuration: cfg, delegate: t, delegateQueue: nil)
-                t.session = s
                 t.body = body
+                t.cancellationLock.lock()
+                guard !t.cancelled else {
+                    t.cancellationLock.unlock()
+                    s.invalidateAndCancel()
+                    t.finish(.failure(.unreachable))
+                    return
+                }
+                t.session = s
                 let task = body != nil ? s.uploadTask(withStreamedRequest: request) : s.dataTask(with: request)
                 task.resume()
+                t.cancellationLock.unlock()
             }
         } onCancel: {
-            t.session?.invalidateAndCancel()
+            t.cancellationLock.lock()
+            t.cancelled = true
+            let session = t.session
+            t.cancellationLock.unlock()
+            session?.invalidateAndCancel()
         }
     }
 

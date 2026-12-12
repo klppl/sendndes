@@ -17,6 +17,7 @@ final class ViewerWindows: NSObject, NSWindowDelegate {
         let window: NSWindow
         var teardown: () -> Void = {}
         var loader: MemoryAssetLoader?
+        var preparation: Task<Void, Never>?
         init(file: DecryptedFile, window: NSWindow) { self.file = file; self.window = window }
     }
     private var open: [ObjectIdentifier: Entry] = [:]
@@ -27,12 +28,13 @@ final class ViewerWindows: NSObject, NSWindowDelegate {
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 640),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = f.name
+        w.sharingType = .none
         w.isReleasedWhenClosed = false
         w.isRestorable = false
         w.tabbingMode = .disallowed
         w.delegate = self
         let entry = Entry(file: f, window: w)
-        w.contentView = content(for: entry)
+        prepare(entry)
         open[ObjectIdentifier(w)] = entry
         f.onClose = { [weak w] in w?.close() }
         w.center()
@@ -42,6 +44,7 @@ final class ViewerWindows: NSObject, NSWindowDelegate {
     func windowWillClose(_ n: Notification) {
         guard let w = n.object as? NSWindow, let e = open.removeValue(forKey: ObjectIdentifier(w)) else { return }
         // Views let go of the bytes, and the media loader stops reading, before they are zeroed.
+        e.preparation?.cancel()
         e.teardown()
         e.loader?.cancel()   // detaches and waits for a read in progress
         e.loader = nil
@@ -52,11 +55,32 @@ final class ViewerWindows: NSObject, NSWindowDelegate {
 
     // MARK: content
 
-    private func content(for e: Entry) -> NSView {
-        let data = e.file.data
+    private func prepare(_ entry: Entry) {
+        let kind = entry.file.kind
+        let data = entry.file.data
+        if kind == .media || kind == .rtf {
+            entry.window.contentView = content(for: entry, prepared: .unsupported)
+            return
+        }
+        // Decode an independent snapshot so lock can zero the original without racing a decoder.
+        let snapshot = SecureBuffer(expected: data.count, limit: max(1, data.count))
+        guard data.withUnsafeBytes({ snapshot.append($0) }) else { return }
+        entry.preparation = Task { [weak entry] in
+            let worker = Task.detached(priority: .userInitiated) { ViewerPreview.decode(snapshot.data, kind: kind) }
+            let prepared = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, let entry, !entry.file.closed else { return }
+            entry.window.contentView = content(for: entry, prepared: prepared)
+            entry.preparation = nil
+        }
+    }
+
+    private func content(for e: Entry, prepared: ViewerPreview) -> NSView {
         switch e.file.kind {
         case .image:
-            guard let img = NSImage(data: data) else { return failed() }
+            guard case .image(let image) = prepared else { return failed() }
+            let img = NSImage(cgImage: image, size: .zero)
             let iv = NSImageView()
             iv.menu = nil
             iv.image = img
@@ -66,27 +90,37 @@ final class ViewerWindows: NSObject, NSWindowDelegate {
             e.teardown = { [weak iv] in iv?.image = nil }
             return iv
         case .pdf:
-            guard let doc = PDFDocument(data: data) else { return failed() }
-            PDFSanitizer.stripOutsideActions(doc)
+            guard case .pdf(let doc) = prepared else { return failed() }
             let pv = SafePDFView()
             pv.autoScales = true
             pv.delegate = LinkBlocker.shared
             if pv.responds(to: NSSelectorFromString("setEnableDataDetectors:")) { pv.setValue(false, forKey: "enableDataDetectors") }
             pv.document = doc
-            e.teardown = { [weak pv] in pv?.document = nil }
+            let monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak pv] event in
+                if let pv, !event.modifierFlags.contains(.control), event.window === pv.window,
+                   pv.bounds.contains(pv.convert(event.locationInWindow, from: nil)) {
+                    pv.clearSelection()
+                }
+                return event
+            }
+            e.teardown = { [weak pv] in
+                if let monitor { NSEvent.removeMonitor(monitor) }
+                pv?.document = nil
+            }
             return pv
         case .text:
-            return textView(NSAttributedString(string: String(decoding: data, as: UTF8.self),
+            guard case .text(let str) = prepared else { return failed() }
+            return textView(NSAttributedString(string: str,
                                                attributes: [.font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
                                                             .foregroundColor: NSColor.textColor]), e)
         case .rtf:
-            guard let s = NSMutableAttributedString(rtf: data, documentAttributes: nil) else { return failed() }
+            guard let s = NSMutableAttributedString(rtf: e.file.data, documentAttributes: nil), s.length <= 256 << 10 else { return failed() }
             // No clickable links: a click would tell a server that the file was read.
             s.removeAttribute(.link, range: NSRange(location: 0, length: s.length))
             return textView(s, e)
         case .media:
             let ext = (e.file.name as NSString).pathExtension.lowercased()
-            let loader = MemoryAssetLoader(data: data, contentType: UTType(filenameExtension: ext)?.identifier ?? "public.data")
+            let loader = MemoryAssetLoader(data: e.file.data, contentType: UTType(filenameExtension: ext)?.identifier ?? "public.data")
             e.loader = loader
             let player = AVPlayer(playerItem: AVPlayerItem(asset: loader.asset(fileExtension: ext)))
             player.allowsExternalPlayback = false        // no AirPlay
@@ -149,17 +183,6 @@ enum ViewerPasteboard {
     static let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
     static let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
 
-    /// Runs a view's own copy, then, if it put something on the pasteboard, writes it again as plain text
-    /// for this Mac only (no Universal Clipboard) and marked concealed and transient (clipboard managers
-    /// don't keep it), and notes it so lock can take it off.
-    static func copy(_ superCopy: () -> Void) {
-        let pb = NSPasteboard.general
-        let before = pb.changeCount
-        superCopy()
-        guard pb.changeCount != before else { return }
-        copyProtected(pb.string(forType: .string) ?? "")
-    }
-
     @discardableResult
     static func copyProtected(_ text: String) -> Int? {
         let pb = NSPasteboard.general
@@ -192,7 +215,13 @@ private func viewerMenu(_ extra: [(String, Selector)] = []) -> NSMenu {
 
 final class SafeTextView: NSTextView {
     override func menu(for event: NSEvent) -> NSMenu? { viewerMenu() }
-    override func copy(_ sender: Any?) { ViewerPasteboard.copy { super.copy(sender) } }
+    override func copy(_ sender: Any?) {
+        let selection = selectedRange()
+        let text = string as NSString
+        guard selection.length > 0, selection.location <= text.length,
+              selection.length <= text.length - selection.location else { return }
+        ViewerPasteboard.copyProtected(text.substring(with: selection))
+    }
     /// No dragging the selection out (a drop on Finder would write a .textClipping).
     override func dragSelection(with event: NSEvent, offset mouseOffset: NSSize, slideBack: Bool) -> Bool { false }
     override func validRequestor(forSendType sendType: NSPasteboard.PasteboardType?, returnType: NSPasteboard.PasteboardType?) -> Any? { nil }
@@ -204,7 +233,10 @@ final class SafePDFView: PDFView {
     override func menu(for event: NSEvent) -> NSMenu? {
         viewerMenu([("Zoom In", #selector(PDFView.zoomIn(_:))), ("Zoom Out", #selector(PDFView.zoomOut(_:)))])
     }
-    override func copy(_ sender: Any?) { ViewerPasteboard.copy { super.copy(sender) } }
+    override func copy(_ sender: Any?) {
+        guard let text = currentSelection?.string, !text.isEmpty else { return }
+        ViewerPasteboard.copyProtected(text)
+    }
     override func validRequestor(forSendType sendType: NSPasteboard.PasteboardType?, returnType: NSPasteboard.PasteboardType?) -> Any? { nil }
     override func quickLook(with event: NSEvent) {}
     override func showDefinition(for attrString: NSAttributedString?, at textBaselineOrigin: NSPoint) {}
@@ -212,6 +244,5 @@ final class SafePDFView: PDFView {
     override func perform(_ action: PDFAction) {
         if type(of: action) == PDFActionGoTo.self { super.perform(action) }
     }
-    // Known limit: PDFView lets a text selection be dragged out (a drop on Finder writes a .textClipping).
-    // PDFKit has no public hook to refuse that drag without also breaking selection, so it is left as is.
+
 }

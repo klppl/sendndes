@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import LocalAuthentication
 import NdesCore
 import Security
 
@@ -40,7 +42,7 @@ public final class DeviceSecretBox: @unchecked Sendable {
     /// The line `ndes --device-secret-stdin` reads.
     public func base64() -> String { withBytes { Data($0).base64EncodedString() } }
 
-    /// `bind.kid` for this secret (SPEC 4.7), the Keychain item's name.
+    /// `bind.kid` for this secret (SPEC 4.7), used to derive the Keychain account.
     public func kid() -> [UInt8] {
         withBytes { raw in
             var tmp = [UInt8](raw)
@@ -81,6 +83,8 @@ public enum DeviceKeyLocation: Equatable, Sendable {
 
 /// Where the device secrets of vaults bound to this Mac live, one item per `bind.kid`.
 public protocol DeviceKeyStoring: AnyObject {
+    var needsLoginKeychain: Bool { get }
+    func save(_ secret: DeviceSecretBox, kid: [UInt8], allowLoginKeychain: Bool) throws
     /// Which keychain holds the item for `kid`, found without reading the secret; nil if there is none.
     func location(kid: [UInt8]) -> DeviceKeyLocation?
     /// Stores `secret` under `kid`. Throws if it could not be stored.
@@ -90,69 +94,98 @@ public protocol DeviceKeyStoring: AnyObject {
     func remove(kid: [UInt8])
 }
 
-/// Device secrets in the Keychain, never synchronizable. The item is first offered to the data-protection
-/// keychain as `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (not in iCloud Keychain, not in backups, not
-/// moved by Migration Assistant). A build without a keychain-access-group entitlement (the ad-hoc signed
-/// app) is refused there (`errSecMissingEntitlement`), and the item goes to the login keychain instead, like
-/// the app's other items: not synchronized, but part of a Time Machine backup of the login keychain (which is
-/// encrypted with the Mac login password) and copied by Migration Assistant. Reads try both.
+extension DeviceKeyStoring {
+    public var needsLoginKeychain: Bool { false }
+    public func save(_ secret: DeviceSecretBox, kid: [UInt8], allowLoginKeychain: Bool) throws {
+        try save(secret, kid: kid)
+    }
+}
+
+/// Uses biometric protection whenever the signed keychain access group is available.
 public final class KeychainDeviceKeyStore: DeviceKeyStoring {
     private let service: String
 
     public init(service: String = "se.klippel.sendndes.device-key") { self.service = service }
+    public var needsLoginKeychain: Bool { !ProtectedKeychain.available }
 
-    private func base(_ kid: [UInt8], dataProtection: Bool) -> [String: Any] {
-        var q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+    private func query(account: String, dataProtection: Bool) -> [String: Any] {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                 kSecAttrService as String: service,
-                                kSecAttrAccount as String: kid.map { String(format: "%02x", $0) }.joined(),
-                                kSecAttrSynchronizable as String: false]
-        if dataProtection { q[kSecUseDataProtectionKeychain as String] = true }
-        return q
+                                kSecAttrAccount as String: account]
+        return dataProtection ? q.merging(ProtectedKeychain.attributes) { _, value in value } : q
+    }
+
+    private func read(_ base: [String: Any]) -> Data? {
+        var q = base
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess else { return nil }
+        return out as? Data
+    }
+
+    private func base(_ kid: [UInt8], dataProtection: Bool, createSalt: Bool = false) -> [String: Any]? {
+        let saltQuery = query(account: "account-salt-v1", dataProtection: dataProtection)
+        var salt = read(saltQuery)
+        if salt == nil, createSalt, let random = DeviceSecretBox.random() {
+            var add = saltQuery
+            if dataProtection { add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly }
+            add[kSecValueData as String] = random.withBytes { Data($0) }
+            let status = SecItemAdd(add as CFDictionary, nil)
+            guard status == errSecSuccess || status == errSecDuplicateItem else { return nil }
+            salt = read(saltQuery)
+        }
+        guard let salt, salt.count == DeviceSecretBox.size else { return nil }
+        let account = HMAC<SHA256>.authenticationCode(for: Data(kid), using: SymmetricKey(data: salt))
+            .map { String(format: "%02x", $0) }.joined()
+        return query(account: account, dataProtection: dataProtection)
     }
 
     public func save(_ secret: DeviceSecretBox, kid: [UInt8]) throws {
-        var data = secret.withBytes { Data($0) }
-        defer { data.resetBytes(in: 0..<data.count) }
-        var q = base(kid, dataProtection: true)
-        q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        q[kSecAttrLabel as String] = "send n*des device key"
-        q[kSecAttrDescription as String] = "Unlocks a send n*des vault bound to this Mac. Deleting it leaves only the recovery key."
-        q[kSecValueData as String] = data
-        var s = SecItemAdd(q as CFDictionary, nil)
-        if s == errSecMissingEntitlement {
-            var legacy = base(kid, dataProtection: false)
-            legacy[kSecAttrLabel as String] = q[kSecAttrLabel as String]
-            legacy[kSecAttrDescription as String] = q[kSecAttrDescription as String]
-            legacy[kSecValueData as String] = data
-            s = SecItemAdd(legacy as CFDictionary, nil)
+        try save(secret, kid: kid, allowLoginKeychain: false)
+    }
+
+    public func save(_ secret: DeviceSecretBox, kid: [UInt8], allowLoginKeychain: Bool) throws {
+        let dp = !needsLoginKeychain
+        guard dp || allowLoginKeychain, var q = base(kid, dataProtection: dp, createSalt: true) else {
+            throw KeychainError(status: errSecNotAvailable)
         }
-        if s != errSecSuccess { throw KeychainError(status: s) }
+        if dp { q[kSecAttrAccessControl as String] = try ProtectedKeychain.biometricAccess() }
+        q[kSecAttrLabel as String] = "send n*des device key"
+        var data = secret.withBytes { Data($0) }
+        defer { data.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) } }
+        q[kSecValueData as String] = data
+        let status = SecItemAdd(q as CFDictionary, nil)
+        if status != errSecSuccess { throw KeychainError(status: status) }
     }
 
     public func location(kid: [UInt8]) -> DeviceKeyLocation? {
-        for (dp, where_) in [(true, DeviceKeyLocation.thisMacOnly), (false, .loginKeychain)] {
-            var q = base(kid, dataProtection: dp)
-            q[kSecMatchLimit as String] = kSecMatchLimitOne
-            if SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess { return where_ }
+        for dp in [true, false] {
+            guard var q = base(kid, dataProtection: dp) else { continue }
+            if dp {
+                let context = LAContext()
+                context.interactionNotAllowed = true
+                q[kSecUseAuthenticationContext as String] = context
+            }
+            let status = SecItemCopyMatching(q as CFDictionary, nil)
+            if status == errSecSuccess || (dp && status == errSecInteractionNotAllowed) {
+                return dp ? .thisMacOnly : .loginKeychain
+            }
         }
         return nil
     }
 
     public func load(kid: [UInt8]) -> DeviceSecretBox? {
         for dp in [true, false] {
-            var q = base(kid, dataProtection: dp)
-            q[kSecReturnData as String] = true
-            q[kSecMatchLimit as String] = kSecMatchLimitOne
-            var out: CFTypeRef?
-            guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { continue }
-            // The Keychain's own copy (d) is immutable and cannot be wiped here.
-            if let b = DeviceSecretBox.copying(d), b.kid() == kid { return b }
+            guard let q = base(kid, dataProtection: dp), let data = read(q) else { continue }
+            if let b = DeviceSecretBox.copying(data), b.kid() == kid { return b }
         }
         return nil
     }
 
     public func remove(kid: [UInt8]) {
-        SecItemDelete(base(kid, dataProtection: true) as CFDictionary)
-        SecItemDelete(base(kid, dataProtection: false) as CFDictionary)
+        for dp in [true, false] {
+            if let q = base(kid, dataProtection: dp) { SecItemDelete(q as CFDictionary) }
+        }
     }
 }

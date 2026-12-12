@@ -127,8 +127,11 @@ final class AutoLockTests: XCTestCase {
         env.model.lockForSystemEvent()
         await q.waitUntilIdle()
         XCTAssertEqual(env.model.lockState, .locked)
-        XCTAssertTrue(q.items.allSatisfy { $0.state == .waiting }, "nothing marked sent or failed")
-        XCTAssertTrue(q.pausedReason?.hasPrefix("Interrupted") == true, q.pausedReason ?? "nil")
+        XCTAssertTrue(q.items.isEmpty)
+        XCTAssertTrue(q.notes.isEmpty)
+        XCTAssertNil(q.pausedReason)
+        q.add(urls: [env.writeSource("locked.txt", Data("locked".utf8))])
+        XCTAssertTrue(q.items.isEmpty)
         XCTAssertEqual(srv.requests.filter { $0.hasPrefix("PUT /inbox") }.count, 1, "the second file never started")
     }
 

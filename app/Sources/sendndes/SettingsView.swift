@@ -21,7 +21,6 @@ struct SettingsView: View {
 
 private struct GeneralTab: View {
     @Bindable var model: AppModel
-    @AppStorage(Prefs.skipExternalOpenWarning) private var skipOpenWarning = false
 
     private static let lockChoices = [1, 5, 10, 15, 30, 60, 120]
 
@@ -49,8 +48,8 @@ private struct GeneralTab: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
+                Toggle("Remember recent vaults on this Mac", isOn: $model.rememberVaults)
                 Toggle("Bring in new files from the inbox while the vault is unlocked", isOn: $model.autoPull)
-                Toggle("Warn before Open in Default App (writes a temporary decrypted copy)", isOn: Binding(get: { !skipOpenWarning }, set: { skipOpenWarning = !$0 }))
             }
         }
         .formStyle(.grouped)
@@ -59,7 +58,6 @@ private struct GeneralTab: View {
 
 private struct ServerTab: View {
     let model: AppModel
-    @State private var keysNote: String?
 
     var body: some View {
         Form {
@@ -72,45 +70,14 @@ private struct ServerTab: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
-                DisclosureGroup("Advanced: type a token or let the server lock files") {
-                    VStack(alignment: .leading, spacing: 12) {
-                        ServerForm(model: model)
-                        LabeledContent {
-                            Button("Copy Server Keys") { copyServerKeys() }.disabled(model.lockState != .unlocked)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Server keys")
-                                Text(model.lockState == .unlocked ? "Only for a server that locks files itself (not recommended)." : "Unlock the vault first.")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        if let keysNote { Text(verbatim: keysNote).font(.callout) }
-                    }
-                    .padding(.top, 6)
+                DisclosureGroup("Advanced: enter an access token") {
+                    ServerForm(model: model).padding(.top, 6)
                 }
             }
         }
         .formStyle(.grouped)
     }
 
-    private func copyServerKeys() {
-        keysNote = nil
-        Task {
-            guard let keys = await model.serverKeys() else { keysNote = "Could not read the keys. Is the vault unlocked?"; return }
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.setString(keys.clipboardText, forType: .string)
-            pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
-            let count = pb.changeCount
-            keysNote = "Copied. Check value \(keys.fingerprint); the admin page should show the same."
-            if model.tokenIsSet && !model.tokenNeedsReentry {
-                try? model.saveSettings(serverURL: model.serverURLText, token: nil, serverKeys: keys, vaultPath: model.vaultPath)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
-                if NSPasteboard.general.changeCount == count { NSPasteboard.general.clearContents() }
-            }
-        }
-    }
 }
 
 private struct SecurityTab: View {
@@ -126,8 +93,14 @@ private struct SecurityTab: View {
                         .disabled(!model.touchIDEnabled && model.lockState != .unlocked)
                     if let m = model.touchIDMessage { Text(verbatim: m).font(.callout) }
                 } footer: {
-                    Text("Keeps the passphrase in your login keychain behind Touch ID (or your Mac password). Convenient, but weaker than typing it: anything running as you while the keychain is open could read it. Unlock the vault first to turn it on.")
+                    Text("The data-protection keychain releases the passphrase only to the current Touch ID enrollment on this Mac. Unlock the vault first to turn it on.")
                         .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Section("Touch ID") {
+                    Text(model.protectedKeychainAvailable
+                         ? "Touch ID needs an enrolled fingerprint on this Mac."
+                         : "Touch ID needs a build signed with the data-protection keychain entitlement and a matching provisioning profile.")
                 }
             }
             Section {
@@ -178,15 +151,16 @@ struct RecoveryReveal: View {
     @State private var key: String?
     @State private var working = false
     @State private var hideTask: Task<Void, Never>?
+    @State private var revealTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let key, model.lockState == .unlocked {
-                Text(verbatim: key).font(.system(.body, design: .monospaced).bold()).textSelection(.enabled)
+                Text(verbatim: key).font(.system(.body, design: .monospaced).bold()).textSelection(.disabled).accessibilityHidden(true)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
                     .background(Theme.sun.opacity(0.3), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                Button("Hide") { hide() }
+                Button("Hide") { hide() }.background(RecoveryWindowProtection())
             } else if model.lockState != .unlocked {
                 Text("Unlock the vault to show the recovery key.").foregroundStyle(.secondary)
             } else {
@@ -206,14 +180,21 @@ struct RecoveryReveal: View {
         .onDisappear { hide() }
     }
 
-    private func hide() { hideTask?.cancel(); key = nil; pass = "" }
+    private func hide() {
+        hideTask?.cancel()
+        revealTask?.cancel()
+        working = false
+        key = nil
+        pass = ""
+    }
 
     private func reveal(typed: Bool) {
         let p = typed ? pass : nil
         pass = ""
         working = true
-        Task {
+        revealTask = Task {
             let k = await model.revealRecoveryKey(passphrase: p)
+            guard !Task.isCancelled else { return }
             working = false
             guard let k, model.lockState == .unlocked else { return }
             key = k

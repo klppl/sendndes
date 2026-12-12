@@ -20,7 +20,6 @@ public protocol SecretStoring: AnyObject {
     func setCredential(token: String, server: String, serverKeys: ServerKeys?) throws
     func deleteToken()
     /// Scopes the credential to a vault: each vault has its own server address, token and keys.
-    /// `adoptLegacy` moves the old single (unscoped) credential to this vault if it has none yet.
     func select(vault: String, adoptLegacy: Bool)
 }
 
@@ -33,8 +32,7 @@ extension SecretStoring {
 
 public struct KeychainError: Error { public let status: OSStatus }
 
-/// The bearer token and server keys in the login keychain (legacy, not the data-protection
-/// keychain), a generic password, not synchronizable (owner decision A5-fix).
+/// Server credentials live in the device-only data-protection keychain.
 public final class KeychainSecretStore: SecretStoring {
     private let service: String
     private let legacyAccount: String
@@ -47,31 +45,14 @@ public final class KeychainSecretStore: SecretStoring {
     }
 
     public func select(vault: String, adoptLegacy: Bool) {
-        let scoped = vault.isEmpty ? legacyAccount : legacyAccount + ":" + vault
-        guard scoped != legacyAccount else { account = scoped; return }
-        account = scoped
-        guard adoptLegacy, credential() == nil else { return }
-        var q = base
-        q[kSecAttrAccount as String] = legacyAccount
-        q[kSecReturnData as String] = true
-        q[kSecMatchLimit as String] = kSecMatchLimitOne
-        var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return }
-        var add = base
-        add[kSecValueData as String] = d
-        if SecItemAdd(add as CFDictionary, nil) == errSecSuccess {
-            SecItemDelete([kSecClass as String: kSecClassGenericPassword,
-                           kSecAttrService as String: service,
-                           kSecAttrAccount as String: legacyAccount,
-                           kSecAttrSynchronizable as String: false] as CFDictionary)
-        }
+        account = vault.isEmpty ? legacyAccount : legacyAccount + ":" + vault
     }
 
     private var base: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service,
          kSecAttrAccount as String: account,
-         kSecAttrSynchronizable as String: false]
+         kSecAttrSynchronizable as String: false].merging(ProtectedKeychain.attributes) { _, value in value }
     }
 
     private struct Payload: Codable {
@@ -97,16 +78,19 @@ public final class KeychainSecretStore: SecretStoring {
             }
             return StoredCredential(token: p.token, server: p.server, serverKeys: keys)
         }
-        // An older item: the raw token with no server. It stays visible as "saved" but is never sent.
-        return String(data: d, encoding: .utf8).map { StoredCredential(token: $0, server: nil) }
+        return nil
     }
 
     public func setCredential(token: String, server: String, serverKeys: ServerKeys? = nil) throws {
-        deleteToken()
         var q = base
         let payload = Payload(v: 1, server: server, token: token, inboxPub: serverKeys?.inboxPub, kAuth: serverKeys?.kAuth)
-        q[kSecValueData as String] = try JSONEncoder().encode(payload)
-        let s = SecItemAdd(q as CFDictionary, nil)
+        let data = try JSONEncoder().encode(payload)
+        q[kSecValueData as String] = data
+        q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        var s = SecItemAdd(q as CFDictionary, nil)
+        if s == errSecDuplicateItem {
+            s = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        }
         if s != errSecSuccess { throw KeychainError(status: s) }
     }
 

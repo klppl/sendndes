@@ -73,6 +73,14 @@ public final class SecureBuffer: @unchecked Sendable {
 public enum ViewerKind: Equatable, Sendable {
     case image, pdf, text, rtf, media
 
+    public var inputLimit: Int? {
+        switch self {
+        case .image, .pdf: return 32 << 20
+        case .text, .rtf: return 256 << 10
+        case .media: return nil
+        }
+    }
+
     public static func of(fileName: String) -> ViewerKind? {
         guard OpenPolicy.canOpen(fileName: fileName) else { return nil }
         guard let t = UTType(filenameExtension: (fileName as NSString).pathExtension.lowercased()) else { return nil }

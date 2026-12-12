@@ -42,7 +42,7 @@ Off by default. In the Mac app, Settings > Security > "Bind vault to this Mac" m
 
 What it costs: the passphrase works only on that Mac. On another Mac, after reinstalling macOS, after the Keychain is reset or the "send n*des device key" item is deleted, you need the recovery key (then set a new passphrase, which removes the binding, and bind again if you want). Without the recovery key, losing the device secret loses the vault.
 
-Where the secret lives: the app offers it to the data-protection keychain as "this device only" (not in iCloud Keychain, backups or Migration Assistant). Today's ad-hoc signed build has no keychain entitlement, so the secret goes to the login keychain like the app's other items: never synchronized, but included in Time Machine backups of the login keychain (encrypted with your Mac login password) and moved by Migration Assistant. Malware running as you on an unlocked Mac can read it, as it can read anything else of yours (SPEC §7).
+The Mac stores the device secret in the data-protection keychain with the current Touch ID enrollment and device-only, when-unlocked accessibility. Its account name is derived with HMAC-SHA-256 under a random local Keychain salt. A build without the access group asks for explicit consent before storing a binding key in the login keychain, which can be backed up by Time Machine. A passphrase saved for optional Touch ID unlock uses biometric protection in the data-protection keychain. Server tokens and sealing keys have device-only, when-unlocked accessibility. Legacy login-keychain passphrases are removed at launch.
 
 ## In scope
 

@@ -26,6 +26,7 @@ final class MemoryBiometric: BiometricUnlocking {
 final class MemoryDeviceKeys: DeviceKeyStoring {
     var items: [[UInt8]: Data] = [:]
     var failSave = false
+    var needsLoginKeychain = false
     var where_: DeviceKeyLocation = .loginKeychain
     func location(kid: [UInt8]) -> DeviceKeyLocation? { items[kid] == nil ? nil : where_ }
     func save(_ secret: DeviceSecretBox, kid: [UInt8]) throws {
@@ -35,6 +36,9 @@ final class MemoryDeviceKeys: DeviceKeyStoring {
     func load(kid: [UInt8]) -> DeviceSecretBox? { items[kid].flatMap { DeviceSecretBox.copying($0) } }
     func remove(kid: [UInt8]) { items[kid] = nil }
 }
+
+let testSealingKeys = ServerKeys(inboxPub: Data(0..<32).base64EncodedString(),
+                                 kAuth: Data(repeating: 0xAB, count: 32).base64EncodedString())!
 
 struct ToolResult { var status: Int32; var out: Data; var err: Data }
 
@@ -146,11 +150,13 @@ final class Env {
         FileManager.default.createFile(atPath: tmp + "/ndesd.token", contents: Data((goodToken + "\n").utf8), attributes: [.posixPermissions: 0o600])
         runner = HelperRunner(helperPath: helper, expectedSHA256: sha256Hex(of: helper))
         let suite = UserDefaults(suiteName: defaultsName)!
-        suite.set("http://127.0.0.1:\(port)", forKey: AppModel.urlKey)
+        suite.set(true, forKey: AppModel.rememberVaultsKey)
+        suite.set([vault: "http://127.0.0.1:\(port)"], forKey: AppModel.urlsKey)
         suite.set(vault, forKey: AppModel.vaultKey)
         // The inbox watcher is off in tests unless a test turns it on: it would pull behind their backs.
         suite.set(false, forKey: AppModel.autoPullKey)
         secrets.value = goodToken
+        secrets.keys = ServerKeys(text: String(decoding: cfg.out, as: UTF8.self))
         secrets.server = "http://127.0.0.1:\(port)"
         model = AppModel(defaults: suite, secrets: secrets, runner: runner, biometric: biometric, deviceKeys: deviceKeys, tempBase: tokenBase)
         if startServer { try startServerProcess(maxUploadBytes: maxUploadBytes, extraArgs: serverArgs) }
@@ -160,7 +166,7 @@ final class Env {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: binDir + "/ndesd")
         p.arguments = ["--enable-server-sealing", "--config", tmp + "/server.conf", "--token-file", tmp + "/ndesd.token", "--inbox", inbox,
-                       "--listen", "127.0.0.1:\(port)", "--max-upload-bytes", String(maxUploadBytes)] + extraArgs
+                       "--listen", "127.0.0.1:\(port)", "--max-upload-bytes", String(maxUploadBytes), "--max-sealed-bytes", String(maxUploadBytes)] + extraArgs
         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
         try p.run()
         server = p

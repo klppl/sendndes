@@ -69,6 +69,19 @@ final class BindTests: XCTestCase {
         XCTAssertEqual(model.vaultBound, false)
     }
 
+    func testBindingRequiresConsentBeforeUsingLoginKeychain() async throws {
+        let key = recoveryKey()
+        await env.unlock()
+        env.deviceKeys.needsLoginKeychain = true
+        let configBefore = try vaultJSON()
+        let refused = await model.bindToThisMac(passphrase: passphrase, recoveryKey: key)
+        XCTAssertFalse(refused)
+        XCTAssertEqual(try vaultJSON(), configBefore)
+        XCTAssertTrue(env.deviceKeys.items.isEmpty)
+        let accepted = await model.bindToThisMac(passphrase: passphrase, recoveryKey: key, allowLoginKeychain: true)
+        XCTAssertTrue(accepted)
+    }
+
     func testBoundVaultUnlocksWithTheDeviceKeyAndKeepsItThroughPasswd() async throws {
         _ = try await bind()
         let cfg = try config()
@@ -140,7 +153,7 @@ final class BindTests: XCTestCase {
         XCTAssertEqual(model.lockState, .unlocked, model.vaultMessage ?? "nil")
     }
 
-    func testRecoveryThenBindAgainOnThisMac() async throws {
+    func testRecoveryPreservesBindingOnThisMac() async throws {
         let rk = try await bind()
         let oldKID = try config().bindKID
         model.lock()
@@ -151,8 +164,8 @@ final class BindTests: XCTestCase {
         XCTAssertTrue(set)
         let cfg = try config()
         XCTAssertEqual(cfg.version, 3, model.bindMessage ?? "nil")
-        XCTAssertNotEqual(cfg.bindKID, oldKID)
-        XCTAssertEqual(Array(env.deviceKeys.items.keys), [cfg.bindKID!], "the old binding's key is deleted, the new one kept")
+        XCTAssertEqual(cfg.bindKID, oldKID)
+        XCTAssertEqual(Array(env.deviceKeys.items.keys), [cfg.bindKID!], "the original binding's key is kept")
         model.lock()
         await model.unlock(passphrase: next)
         XCTAssertEqual(model.lockState, .unlocked, model.vaultMessage ?? "nil")
@@ -174,8 +187,8 @@ final class BindTests: XCTestCase {
         XCTAssertEqual(model.lockState, .unlocked)
     }
 
-    /// A lock while `ndes bind` waits to start: vault.json stays unbound and the new key is removed again.
-    func testLockDuringBindLeavesNoKeyBehind() async throws {
+    /// An interrupted bind leaves the candidate key available even when the file still looks unbound.
+    func testLockDuringBindRetainsTheCandidateKey() async throws {
         let rk = recoveryKey()
         await env.unlock()
         let before = try vaultJSON()
@@ -192,8 +205,31 @@ final class BindTests: XCTestCase {
         env.runner.beforeSpawn = nil
         XCTAssertFalse(ok)
         XCTAssertEqual(try vaultJSON(), before)
-        XCTAssertTrue(env.deviceKeys.items.isEmpty)
+        XCTAssertEqual(env.deviceKeys.items.count, 1)
         XCTAssertFalse(model.bindBusy)
+    }
+
+    func testSwitchingVaultsWhileUnbindingKeepsTheOriginalKey() async throws {
+        _ = try await bind()
+        let before = try vaultJSON()
+        let kid = try XCTUnwrap(config().bindKID)
+        let other = env.tmp + "/other"
+        let initialized = runTool(env.helper, ["init", other, "--passphrase-stdin", "--allow-weak-passphrase"],
+                                  stdin: passphrase + "\n")
+        XCTAssertEqual(initialized.status, 0)
+        let gate = DispatchSemaphore(value: 0)
+        let reached = expectation(description: "about to unbind")
+        env.runner.beforeSpawn = { reached.fulfill(); gate.wait() }
+        let m = model
+        let attempt = Task { await m.unbindFromThisMac(passphrase: passphrase) }
+        await fulfillment(of: [reached], timeout: 30)
+        model.setVaultPath(other)
+        gate.signal()
+        let unbound = await attempt.value
+        env.runner.beforeSpawn = nil
+        XCTAssertFalse(unbound)
+        XCTAssertEqual(try vaultJSON(), before)
+        XCTAssertNotNil(env.deviceKeys.items[kid])
     }
 
     func testKDFUpgradeKeepsTheBinding() async throws {
@@ -266,7 +302,7 @@ final class KeychainDeviceKeySmokeTests: XCTestCase {
         let s = DeviceSecretBox.random()!
         let kid = s.kid()
         defer { store.remove(kid: kid) }
-        try store.save(s, kid: kid)
+        try store.save(s, kid: kid, allowLoginKeychain: true)
         let back = try XCTUnwrap(store.load(kid: kid))
         XCTAssertTrue(back.same(as: s))
         XCTAssertNotNil(store.location(kid: kid))

@@ -197,7 +197,7 @@
             <p>The same code appears on the server page next to the Mac's name. If it matches, press <b>Approve</b>. The Mac now has its own access, kept in its Keychain.</p>
           </li>
         </ol>
-        <p>Sending now works while the vault is locked. To connect another device later, press <b>Add a device</b> under Devices on the server page; that opens the window again for ten minutes.</p>
+        <p>Unlock the vault to send files. The Mac encrypts each file before upload and clears the send queue when the vault locks. To connect another device later, press <b>Add a device</b> under Devices on the server page; that opens the window again for ten minutes.</p>
       </section>
 
       <section id="iphone">
@@ -303,7 +303,7 @@
               <tr><td>Mac: "The route to this address does not go through Tailscale"</td><td>You entered a plain-http Tailscale IP address, and the app checks that it is really reached over Tailscale. Connect Tailscale, or better, use the <code>https://</code> address.</td></tr>
               <tr><td>The iPhone build fails with "Device isn't registered in your developer account" or "No profiles for …"</td><td>Xcode is still using a free Personal Team. In Xcode → Settings → Accounts sign in with your paid account (sign out and back in if it only lists "Personal Team"), then run the script again.</td></tr>
               <tr><td>Xcode: "Manual pairing of this device is already in progress"</td><td>Unlock the phone, tap <b>Trust</b> on its prompt, turn on Developer Mode, then unplug and replug the cable.</td></tr>
-              <tr><td>Camera won't start on the scan screen</td><td>Allow the camera under Settings → send n*des, or use <b>Paste pairing code</b> instead. The camera is used only to read the pairing QR code.</td></tr>
+              <tr><td>Camera won't start on the scan screen</td><td>Allow the camera under Settings → send n*des. The camera is used only to read the pairing QR code.</td></tr>
             </tbody>
           </table>
         </div>
