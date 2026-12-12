@@ -28,6 +28,9 @@ const (
 	sessionTTL     = 12 * time.Hour
 	maxAdminBody   = 64 << 10
 	maxListedFiles = 200
+	// The global cap on setup and login attempts: 20 at once, then one every 3 seconds, for all callers.
+	globalAuthBurst  = 20
+	globalAuthRefill = 3 * time.Second
 )
 
 func hashPassword(pw string, salt []byte) []byte {
@@ -62,7 +65,10 @@ type adminServer struct {
 	cookiePath string
 	loginRL    *ipRateLimiter
 	setupRL    *ipRateLimiter
-	static     http.Handler
+	// globalRL caps setup and login attempts from everyone together, so no number of addresses (or a
+	// proxy's forwarded ones) buys more guesses (L6).
+	globalRL *ipRateLimiter
+	static   http.Handler
 
 	mu       sync.Mutex
 	sessions map[string]time.Time
@@ -75,6 +81,7 @@ func newAdminServer(m *manager, allowPublic bool) *adminServer {
 		allowPublic: allowPublic,
 		loginRL:     newIPRateLimiter(5, 10*time.Second),
 		setupRL:     newIPRateLimiter(5, 10*time.Second),
+		globalRL:    newIPRateLimiter(globalAuthBurst, globalAuthRefill),
 		static:      http.FileServerFS(sub),
 		sessions:    map[string]time.Time{},
 		cookiePath:  "/",
@@ -187,23 +194,17 @@ func (a *adminServer) allowed(r *http.Request) bool {
 	return privateAddr(ap.Addr())
 }
 
-// clientKey identifies the caller for rate limiting. Behind a trusted proxy
-// every connection comes from the proxy, so use the address it reports.
+// clientKey identifies the caller for rate limiting: the TCP peer, or behind one of the configured trusted
+// proxies the client it reports (L6). A forwarding header from any other peer is ignored, so a LAN or tailnet
+// peer cannot pick a fresh bucket per attempt. IPv6 clients count per /64.
 func (a *adminServer) clientKey(r *http.Request) string {
-	if a.onePort {
-		if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil && privateAddr(ap.Addr()) && proxied(r) {
-			if ips, _ := forwardedClients(r); len(ips) > 0 {
-				return ips[0].String()
-			}
-		}
-		return clientIP(r.RemoteAddr)
-	}
-	if a.behindProxy {
-		if v := strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip")); v != "" && len(v) < 64 {
-			return v
-		}
-	}
-	return clientIP(r.RemoteAddr)
+	return clientKeyFor(r, a.m.trusted())
+}
+
+// allowAuthAttempt charges one setup or login attempt to the caller's bucket and to the global one.
+func (a *adminServer) allowAuthAttempt(rl *ipRateLimiter, r *http.Request) bool {
+	now := time.Now()
+	return rl.allow(a.clientKey(r), now) && a.globalRL.allow("*", now)
 }
 
 func (a *adminServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -272,30 +273,13 @@ func (a *adminServer) routeAuthed(w http.ResponseWriter, r *http.Request, p, met
 		a.handleStatus(w, r)
 	case p == "/api/interfaces" && method == http.MethodGet:
 		writeJSON(w, http.StatusOK, listInterfaces())
-	case p == "/api/keys" && method == http.MethodPost:
-		a.handleKeys(w, r)
-	case p == "/api/token" && method == http.MethodGet:
-		tok, err := a.m.token()
-		if err != nil {
-			apiErr(w, http.StatusConflict, "link your vault first")
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"token": tok})
-	case p == "/api/token/regenerate" && method == http.MethodPost:
-		tok, err := a.m.regenerateToken()
-		if err != nil && tok == "" {
-			apiErr(w, http.StatusConflict, err.Error())
-			return
-		}
-		resp := map[string]string{"token": tok}
-		if err != nil {
-			resp["warning"] = err.Error()
-		}
-		writeJSON(w, http.StatusOK, resp)
 	case p == "/api/pairing" && method == http.MethodGet:
 		writeJSON(w, http.StatusOK, a.m.pairingView())
 	case p == "/api/pairing/open" && method == http.MethodPost:
-		var req struct{ Minutes int }
+		var req struct {
+			Minutes int
+			Role    string // upload (a phone, the default) or both (the owner's Mac)
+		}
 		if !readJSON(w, r, &req) {
 			return
 		}
@@ -303,7 +287,12 @@ func (a *adminServer) routeAuthed(w http.ResponseWriter, r *http.Request, p, met
 			apiErr(w, http.StatusBadRequest, "minutes must be between 1 and 60")
 			return
 		}
-		a.m.pair.open(time.Duration(req.Minutes) * time.Minute)
+		role, ok := parseWindowRole(req.Role)
+		if !ok {
+			apiErr(w, http.StatusBadRequest, "role must be upload or both")
+			return
+		}
+		a.m.pair.open(time.Duration(req.Minutes)*time.Minute, role)
 		writeJSON(w, http.StatusOK, a.m.pairingView())
 	case p == "/api/pairing/close" && method == http.MethodPost:
 		a.m.pair.close()
@@ -444,7 +433,7 @@ func (a *adminServer) handleSetup(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusConflict, "already set up")
 		return
 	}
-	if !a.setupRL.allow(a.clientKey(r), time.Now()) {
+	if !a.allowAuthAttempt(a.setupRL, r) {
 		apiErr(w, http.StatusTooManyRequests, "too many attempts, wait a minute")
 		return
 	}
@@ -475,7 +464,7 @@ func (a *adminServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, http.StatusConflict, "set a password first")
 		return
 	}
-	if !a.loginRL.allow(a.clientKey(r), time.Now()) {
+	if !a.allowAuthAttempt(a.loginRL, r) {
 		apiErr(w, http.StatusTooManyRequests, "too many attempts, wait a minute")
 		return
 	}
@@ -509,7 +498,7 @@ func (a *adminServer) handlePassword(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if !a.loginRL.allow(a.clientKey(r), time.Now()) {
+	if !a.allowAuthAttempt(a.loginRL, r) {
 		apiErr(w, http.StatusTooManyRequests, "too many attempts, wait a minute")
 		return
 	}
@@ -531,20 +520,6 @@ func (a *adminServer) handlePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	a.endSessions(cur)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (a *adminServer) handleKeys(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Text string }
-	if !readJSON(w, r, &req) {
-		return
-	}
-	if err := a.m.setKeys(req.Text); err != nil {
-		// The keys were saved if the server merely failed to start; the
-		// status panel shows the start error.
-		apiErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, a.m.status())
 }
 
 func (a *adminServer) handleSettings(w http.ResponseWriter, r *http.Request) {

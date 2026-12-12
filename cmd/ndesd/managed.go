@@ -3,9 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,13 +26,14 @@ import (
 // Managed mode: ndesd keeps everything under one data directory and is set up
 // from the admin web GUI instead of flags.
 //
-//	<data>/server.conf   optional: inbox_pub, k_auth, token (mode 0600). The keys are there only if the owner
-//	                     pasted them under Advanced (server-side sealing for scripts); without them the server
-//	                     holds no keys and devices upload files they sealed themselves.
 //	<data>/tokens        one "<role> <label> <sha256-hex>" per line (mode 0600): the devices approved in the
 //	                     web GUI, plus any added by hand; reloaded on SIGHUP.
 //	<data>/admin.json    admin password hash and sync settings (mode 0600)
+//	<data>/setup-code    the one-time code that claims a fresh server (mode 0600; removed once used)
 //	<data>/inbox/        the sealed .inb files
+//
+// The server holds no vault key and no plaintext token: devices pair by approval and upload files they sealed
+// themselves. A <data>/server.conf left by an older version (vault keys, shared token) stops it from starting.
 const (
 	confFileName   = "server.conf"
 	stateFileName  = "admin.json"
@@ -52,17 +51,23 @@ type syncSettings struct {
 	// PublicURL is only shown to the owner as the address devices should type
 	// (for a proxy or tunnel name). The server never uses it.
 	PublicURL            string `json:"public_url,omitempty"`
-	MaxUploadBytes       int64  `json:"max_upload_bytes"`
+	MaxUploadBytes       int64  `json:"max_upload_bytes"` // largest sealed upload (PUT /inbox/{id} body)
 	MaxInboxFiles        int    `json:"max_inbox_files"`
 	MaxConcurrentUploads int    `json:"max_concurrent_uploads"`
+	// MaxInboxAgeDays: a file nobody fetched is deleted after this many days (L10).
+	MaxInboxAgeDays int `json:"max_inbox_age_days"`
+	// TrustedProxies: the reverse proxies or tunnels in front of the server (CIDRs, comma-separated). Only
+	// their forwarding headers name the client for the rate limits (L6, L8). NDESD_TRUSTED_PROXIES overrides it.
+	TrustedProxies string `json:"trusted_proxies,omitempty"`
 }
 
 func defaultSyncSettings(listen string) syncSettings {
 	return syncSettings{
 		Listen:               listen,
-		MaxUploadBytes:       1 << 30,
+		MaxUploadBytes:       defaultMaxSealedBytes,
 		MaxInboxFiles:        100,
 		MaxConcurrentUploads: defaultMaxConcurrentPUTs,
+		MaxInboxAgeDays:      int(defaultMaxInboxAge / (24 * time.Hour)),
 	}
 }
 
@@ -113,6 +118,12 @@ func (s syncSettings) validateLimits() error {
 	if s.MaxConcurrentUploads < 1 || s.MaxConcurrentUploads > 64 {
 		return errors.New("concurrent uploads must be between 1 and 64")
 	}
+	if s.MaxInboxAgeDays < 1 || s.MaxInboxAgeDays > 3650 {
+		return errors.New("days a file may wait must be between 1 and 3650")
+	}
+	if _, err := parseProxySet(s.TrustedProxies); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -124,7 +135,6 @@ type adminState struct {
 	// Opened: the sync server has run before, so it starts again by itself when ndesd restarts.
 	Opened bool `json:"opened,omitempty"`
 	// SetupDone: the owner finished the guided setup in the web GUI (only steers which screen it shows).
-	// Always written, so a file without the key is one from before the guided setup existed.
 	SetupDone bool         `json:"setup_done"`
 	Sync      syncSettings `json:"sync"`
 }
@@ -156,6 +166,12 @@ type manager struct {
 	// envPass is set when NDESD_ADMIN_PASSWORD gives the admin password: a salted hash, never the password
 	// itself. It overrides a password saved in admin.json, and the page cannot change it.
 	envPass *envPassword
+
+	// Set from flags or the environment; they override the GUI's settings.
+	envTrusted    proxySet      // NDESD_TRUSTED_PROXIES (used when envTrustedSet)
+	envTrustedSet bool          //
+	envMaxAge     time.Duration // NDESD_MAX_INBOX_AGE_DAYS (0: the GUI's setting)
+	ownerViaProxy bool          // NDESD_OWNER_VIA_PROXY=1
 }
 
 type envPassword struct{ salt, hash []byte }
@@ -233,6 +249,9 @@ func (m *manager) useSharedListener(addr string) {
 // prepareSettings returns what setSettings stores for s, or why it can't. On a shared port the address,
 // port and HTTPS fields keep their saved values: the listener is not the GUI's to change.
 func (m *manager) prepareSettings(s syncSettings) (syncSettings, error) {
+	if s.MaxInboxAgeDays == 0 { // not given: the default
+		s.MaxInboxAgeDays = int(defaultMaxInboxAge / (24 * time.Hour))
+	}
 	m.mu.Lock()
 	shared, cur := m.sharedAddr != "", m.state.Sync
 	m.mu.Unlock()
@@ -259,12 +278,15 @@ func newManager(dataDir string, defaultListen string, ackDefault bool, stderr io
 	if err := os.MkdirAll(filepath.Join(dataDir, inboxDirName), 0o700); err != nil {
 		return nil, err
 	}
+	if _, err := os.Lstat(filepath.Join(dataDir, confFileName)); err == nil {
+		return nil, fmt.Errorf("%s: %w", filepath.Join(dataDir, confFileName), errOldServerConf)
+	}
 	dir, err := openInboxDir(filepath.Join(dataDir, inboxDirName), stderr)
 	if err != nil {
 		return nil, err
 	}
 	m := &manager{dataDir: dataDir, dir: dir, reg: newTempRegistry(), stderr: stderr, defaultListen: defaultListen, ackDefault: ackDefault}
-	m.tokens = newTokenStore(filepath.Join(dataDir, tokensFileName), nil, func(ts *tokenSet) {
+	m.tokens = newTokenStore(filepath.Join(dataDir, tokensFileName), func(ts *tokenSet) {
 		if h := m.handler.Load(); h != nil {
 			h.setTokens(ts)
 		}
@@ -272,7 +294,6 @@ func newManager(dataDir string, defaultListen string, ackDefault bool, stderr io
 	m.pair = newPairing(m.tokens)
 	m.state.Sync = defaultSyncSettings(defaultListen)
 	m.state.Sync.AckPlainHTTP = ackDefault
-	legacy := false
 	data, err := os.ReadFile(filepath.Join(dataDir, stateFileName))
 	switch {
 	case err == nil:
@@ -280,18 +301,9 @@ func newManager(dataDir string, defaultListen string, ackDefault bool, stderr io
 			dir.Close()
 			return nil, fmt.Errorf("%s: %w", stateFileName, err)
 		}
-		var keys map[string]json.RawMessage
-		if json.Unmarshal(data, &keys) == nil {
-			_, hasSetupDone := keys["setup_done"]
-			legacy = !hasSetupDone
-		}
 	case !errors.Is(err, os.ErrNotExist):
 		dir.Close()
 		return nil, err
-	}
-	// Installs linked before the guided setup existed have nothing left to set up.
-	if legacy && m.configured() {
-		m.state.SetupDone = true
 	}
 	return m, nil
 }
@@ -338,134 +350,6 @@ func (m *manager) saveStateLocked() error {
 		return err
 	}
 	return m.writePrivate(stateFileName, append(data, '\n'))
-}
-
-// configured reports whether the vault's server keys were pasted (server-side sealing is then possible). The
-// server itself runs either way: devices pair with it and upload files they sealed themselves.
-func (m *manager) configured() bool {
-	cfg, err := m.readConfig()
-	if err != nil {
-		return false
-	}
-	defer cfg.Wipe()
-	return cfg.HasKeys
-}
-
-// readConfig loads server.conf, which may be missing or hold no keys.
-func (m *manager) readConfig() (*serverConfig, error) {
-	return loadManagedConfig(m.path(confFileName))
-}
-
-func newToken() (string, error) {
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(b[:]), nil
-}
-
-// writeConfig stores keys and token as server.conf.
-func (m *manager) writeConfig(cfg *serverConfig) error {
-	b64 := base64.StdEncoding
-	out := ""
-	if cfg.HasKeys {
-		out += fmt.Sprintf("inbox_pub: %s\nk_auth: %s\n", b64.EncodeToString(cfg.InboxPub[:]), b64.EncodeToString(cfg.KAuth[:]))
-	}
-	if len(cfg.Token) > 0 {
-		out += fmt.Sprintf("token: %s\n", cfg.Token)
-	}
-	return m.writePrivate(confFileName, []byte(out))
-}
-
-// setKeys installs pasted `inbox_pub:` / `k_auth:` text. It keeps the existing
-// token, or generates one on first setup.
-func (m *manager) setKeys(text string) error {
-	if len(text) > maxServerConfigSize {
-		return errors.New("that is too long to be the server keys")
-	}
-	pasted, err := parseServerConfigBytes([]byte(text))
-	if err != nil {
-		return fmt.Errorf("could not read the server keys: %w", err)
-	}
-	defer pasted.Wipe()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	token := pasted.Token
-	if len(token) == 0 {
-		if old, err := m.readConfig(); err == nil {
-			token = append([]byte(nil), old.Token...)
-			old.Wipe()
-		}
-		if len(token) == 0 {
-			t, err := newToken()
-			if err != nil {
-				return err
-			}
-			token = []byte(t)
-		}
-	}
-	pasted.Token = token
-	if err := m.writeConfig(pasted); err != nil {
-		return err
-	}
-	m.state.Stopped = false
-	if err := m.saveStateLocked(); err != nil {
-		return err
-	}
-	// The keys are saved. If the server cannot start (port taken, bad
-	// settings) the reason is shown in the status panel, not as a failed save.
-	_ = m.restartLocked()
-	return nil
-}
-
-// regenerateToken replaces the bearer token; every client must be updated.
-func (m *manager) regenerateToken() (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	cfg, err := m.readConfig()
-	if err != nil || !cfg.HasKeys {
-		return "", errors.New("link your vault first")
-	}
-	defer cfg.Wipe()
-	t, err := newToken()
-	if err != nil {
-		return "", err
-	}
-	cfg.Token = []byte(t)
-	if err := m.writeConfig(cfg); err != nil {
-		return "", err
-	}
-	if m.run != nil {
-		if err := m.restartLocked(); err != nil {
-			return t, err
-		}
-	}
-	return t, nil
-}
-
-func (m *manager) token() (string, error) {
-	cfg, err := m.readConfig()
-	if err != nil {
-		return "", err
-	}
-	defer cfg.Wipe()
-	if len(cfg.Token) == 0 {
-		return "", errors.New("this server has no shared token: devices connect from the Devices card")
-	}
-	return string(cfg.Token), nil
-}
-
-// keyFingerprint is a short, non-secret check value of inbox_pub so the owner
-// can see the server holds the keys of the vault they expect.
-func (m *manager) keyFingerprint() string {
-	cfg, err := m.readConfig()
-	if err != nil || !cfg.HasKeys {
-		return ""
-	}
-	defer cfg.Wipe()
-	sum := sha256.Sum256(cfg.InboxPub[:])
-	h := strings.ToUpper(hex.EncodeToString(sum[:4]))
-	return h[:4] + "-" + h[4:]
 }
 
 func (m *manager) setSettings(s syncSettings) error {
@@ -532,10 +416,6 @@ func (m *manager) startLocked() error {
 		m.lastErr = err.Error()
 		return err
 	}
-	cfg, err := m.readConfig()
-	if err != nil {
-		return fail(err)
-	}
 	s := m.state.Sync
 	shared := m.sharedAddr != ""
 	check := s.validate
@@ -543,13 +423,19 @@ func (m *manager) startLocked() error {
 		check = s.validateLimits
 	}
 	if err := check(); err != nil {
-		cfg.Wipe()
 		return fail(err)
+	}
+	trusted, err := m.trustedLocked()
+	if err != nil {
+		return fail(err)
+	}
+	maxAge := time.Duration(s.MaxInboxAgeDays) * 24 * time.Hour
+	if m.envMaxAge > 0 {
+		maxAge = m.envMaxAge
 	}
 	useTLS := s.TLSCert != "" && !shared
 	if useTLS {
 		if _, err := readProtectedFile(s.TLSKey); err != nil {
-			cfg.Wipe()
 			return fail(fmt.Errorf("TLS key: %w", err))
 		}
 	}
@@ -557,30 +443,23 @@ func (m *manager) startLocked() error {
 	if !shared {
 		ln, err = net.Listen("tcp", s.Listen)
 		if err != nil {
-			cfg.Wipe()
 			return fail(fmt.Errorf("cannot listen on %s: %w", s.Listen, err))
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	h := newInboxServer(ctx, m.dir, m.reg, cfg, serverOpts{
-		maxUploadBytes:    s.MaxUploadBytes,
+	h := newInboxServer(ctx, m.dir, m.reg, serverOpts{
+		maxSealedBytes:    s.MaxUploadBytes,
 		ioTimeout:         defaultIOTimeout,
 		writeTimeout:      defaultWriteTimeout,
 		maxConcurrentPUTs: s.MaxConcurrentUploads,
 		maxConcurrentReqs: defaultMaxConcurrentReqs,
 		maxInboxFiles:     s.MaxInboxFiles,
 		slotWaitTimeout:   defaultSlotWaitTimeout,
-
-		// Only if the owner pasted the vault's keys (an advanced choice): otherwise the server holds none.
-		enableServerSealing: cfg.HasKeys,
-		clientIPHeader:      os.Getenv("NDESD_CLIENT_IP_HEADER"),
+		minFreeBytes:      defaultMinFreeBytes, // L5: keep the same free-space margin as classic mode
+		maxInboxAge:       maxAge,
+		trustedProxies:    trusted,
+		ownerViaProxy:     m.ownerViaProxy,
 	})
-	var legacy *tokenSet
-	if len(cfg.Token) > 0 {
-		legacy = legacyTokenSet(cfg.Token)
-	}
-	cfg.Wipe()
-	m.tokens.setLegacy(legacy)
 	h.setPairing(m.pair)
 	m.handler.Store(h)
 	if terr := m.tokens.loadApply(); terr != nil {
@@ -589,7 +468,6 @@ func (m *manager) startLocked() error {
 		if ln != nil {
 			_ = ln.Close()
 		}
-		h.Wipe()
 		return fail(fmt.Errorf("tokens file: %w", terr))
 	}
 	m.gate.set(h)
@@ -635,41 +513,49 @@ func (m *manager) markOpenedLocked() {
 }
 
 // startsAtBoot says whether ndesd opens the inbox by itself when it starts: unless the owner closed it, once
-// it was set up (finished the guided setup, pasted vault keys, or opened it before). A fresh install waits
-// for the owner, so the sync port stays closed until someone has claimed the server.
-func startsAtBoot(st adminState, configured bool) bool {
-	return !st.Stopped && (st.SetupDone || st.Opened || configured)
+// it was set up (finished the guided setup, or opened it before). A fresh install waits for the owner, so the
+// sync port stays closed until someone has claimed the server.
+func startsAtBoot(st adminState) bool {
+	return !st.Stopped && (st.SetupDone || st.Opened)
 }
 
 // startAtBoot opens the inbox if startsAtBoot says so. It reports whether it tried.
 func (m *manager) startAtBoot() (bool, error) {
-	configured := m.configured()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !startsAtBoot(m.state, configured) {
+	if !startsAtBoot(m.state) {
 		return false, nil
 	}
 	return true, m.startLocked()
 }
 
-// reloadTokens re-reads server.conf's token and <data>/tokens into the running server (SIGHUP). On any
-// error the running server keeps what it has.
+// trustedLocked is the trusted proxy list in force: NDESD_TRUSTED_PROXIES if set, else the GUI's setting.
+func (m *manager) trustedLocked() (proxySet, error) {
+	if m.envTrustedSet {
+		return m.envTrusted, nil
+	}
+	return parseProxySet(m.state.Sync.TrustedProxies)
+}
+
+// trusted is trustedLocked for callers without m.mu (the web GUI's rate limits). A broken setting trusts nobody.
+func (m *manager) trusted() proxySet {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ps, err := m.trustedLocked()
+	if err != nil {
+		return nil
+	}
+	return ps
+}
+
+// reloadTokens re-reads <data>/tokens into the running server (SIGHUP). On any error the running server
+// keeps what it has.
 func (m *manager) reloadTokens() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.run == nil {
 		return errNothingToReload
 	}
-	cfg, err := m.readConfig()
-	if err != nil {
-		return err
-	}
-	var legacy *tokenSet
-	if len(cfg.Token) > 0 {
-		legacy = legacyTokenSet(cfg.Token)
-	}
-	cfg.Wipe()
-	m.tokens.setLegacy(legacy)
 	return m.tokens.loadApply()
 }
 
@@ -682,6 +568,7 @@ func (m *manager) stopLocked() {
 	}
 	m.run = nil
 	r.cancel() // aborts uploads in progress
+	defer r.handler.waitExpiry()
 	if r.srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -693,7 +580,6 @@ func (m *manager) stopLocked() {
 		fmt.Fprintf(m.stderr, "ndesd: inbox closed\n")
 	}
 	wait(10 * time.Second)
-	r.handler.Wipe()
 }
 
 // shutdown stops everything and wipes secrets (called on signals and exit).
@@ -758,29 +644,37 @@ func (m *manager) freeBytes() int64 {
 }
 
 type syncStatus struct {
-	Linked      bool         `json:"linked"`
-	Running     bool         `json:"running"`
-	Stopped     bool         `json:"stopped"`
-	Addr        string       `json:"addr,omitempty"`
-	TLS         bool         `json:"tls"`
-	Error       string       `json:"error,omitempty"`
-	Fingerprint string       `json:"fingerprint,omitempty"`
-	SetupDone   bool         `json:"setup_done"`
-	Settings    syncSettings `json:"settings"`
+	Running   bool         `json:"running"`
+	Stopped   bool         `json:"stopped"`
+	Addr      string       `json:"addr,omitempty"`
+	TLS       bool         `json:"tls"`
+	Error     string       `json:"error,omitempty"`
+	SetupDone bool         `json:"setup_done"`
+	Settings  syncSettings `json:"settings"`
+	// TrustedFromEnv / AgeFromEnv: NDESD_TRUSTED_PROXIES / NDESD_MAX_INBOX_AGE_DAYS override those settings;
+	// the values in force are then TrustedInForce / AgeDaysInForce (Settings keeps what the GUI saved).
+	TrustedFromEnv bool   `json:"trusted_from_env"`
+	TrustedInForce string `json:"trusted_proxies_in_force"`
+	AgeFromEnv     bool   `json:"age_from_env"`
+	AgeDaysInForce int    `json:"max_inbox_age_days_in_force"`
+	OwnerViaProxy  bool   `json:"owner_via_proxy"`
 	// OnePort: devices and the web GUI share one port (the GUI under /admin). Settings.Listen is then that
 	// port's address and the listen and HTTPS settings can't be changed in the GUI.
 	OnePort bool `json:"one_port"`
 }
 
 func (m *manager) status() syncStatus {
-	linked := m.configured()
-	fp := ""
-	if linked {
-		fp = m.keyFingerprint()
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	st := syncStatus{Linked: linked, Stopped: m.state.Stopped, Error: m.lastErr, Fingerprint: fp, SetupDone: m.state.SetupDone, Settings: m.state.Sync}
+	st := syncStatus{Stopped: m.state.Stopped, Error: m.lastErr, SetupDone: m.state.SetupDone, Settings: m.state.Sync,
+		TrustedFromEnv: m.envTrustedSet, AgeFromEnv: m.envMaxAge > 0, OwnerViaProxy: m.ownerViaProxy,
+		TrustedInForce: m.state.Sync.TrustedProxies, AgeDaysInForce: m.state.Sync.MaxInboxAgeDays}
+	if m.envTrustedSet {
+		st.TrustedInForce = m.envTrusted.String()
+	}
+	if m.envMaxAge > 0 {
+		st.AgeDaysInForce = int(m.envMaxAge / (24 * time.Hour))
+	}
 	if m.sharedAddr != "" {
 		st.OnePort = true
 		st.Settings.Listen, st.Settings.TLSCert, st.Settings.TLSKey, st.Settings.AckPlainHTTP = m.sharedAddr, "", "", true
@@ -911,6 +805,7 @@ func (m *manager) pairingView() map[string]any {
 	return map[string]any{
 		"open":         m.pair.secondsOpen() > 0,
 		"seconds_left": m.pair.secondsOpen(),
+		"role":         m.pair.windowRole(),
 		"requests":     m.pair.pending(),
 		"devices":      m.tokens.devices(),
 	}
@@ -919,7 +814,6 @@ func (m *manager) pairingView() map[string]any {
 // resetOptions say what "start over" removes. The admin password and the inbox files stay unless asked.
 type resetOptions struct {
 	Devices  bool `json:"devices"`  // every approved device and pending request; closes the pairing window
-	Keys     bool `json:"keys"`     // pasted vault keys and the shared token (server.conf)
 	Settings bool `json:"settings"` // reachability, limits and TLS back to the defaults
 	Files    bool `json:"files"`    // the sealed files waiting in the inbox
 }
@@ -932,14 +826,12 @@ func (m *manager) reset(o resetOptions) error {
 	if o.Devices {
 		m.pair.close()
 		m.pair.mu.Lock()
+		for _, r := range m.pair.reqs {
+			clear(r.token)
+		}
 		m.pair.reqs = map[string]*pairRequest{}
 		m.pair.mu.Unlock()
 		if err := os.Remove(m.path(tokensFileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	if o.Keys {
-		if err := os.Remove(m.path(confFileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}

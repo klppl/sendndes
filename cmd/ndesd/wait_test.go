@@ -102,22 +102,6 @@ func TestInboxWaitWakesOnClientSealedUpload(t *testing.T) {
 	<-ch
 }
 
-func TestInboxWaitWakesOnServerSealedUpload(t *testing.T) {
-	opts := defaultServerOpts()
-	opts.waitTimeout = 30 * time.Second
-	env := startTestServer(t, opts)
-	ch := env.longPoll(testBearerToken)
-	env.waitForWaiters(1)
-	resp, body := env.doReq("PUT", "/inbox", map[string][]string{"X-Ndes-Name": {"a.txt"}}, strings.NewReader("hello"), 5)
-	if resp.StatusCode != 201 {
-		t.Fatalf("upload: %d %s", resp.StatusCode, body)
-	}
-	r := recvReply(t, ch, 5*time.Second)
-	if r.code != 200 || r.arrived != "1" || len(r.ids) != 1 {
-		t.Fatalf("woke with %+v", r)
-	}
-}
-
 func TestInboxWaitTimesOutWithTheList(t *testing.T) {
 	env := sealedEnv(t, func(o *serverOpts) { o.waitTimeout = 150 * time.Millisecond })
 	id, data := env.sealedFile(10)
@@ -178,10 +162,11 @@ func TestInboxWaitersDoNotHoldRequestSlotsAndAreCapped(t *testing.T) {
 		o.maxWaiters = 3
 	})
 	var chans []<-chan waitReply
-	for range 3 {
-		chans = append(chans, env.longPoll(pullToken))
+	// One at a time: three arriving together would compete for the two request slots before they park.
+	for i, tok := range []string{pullToken, pullToken, testBearerToken} { // at most maxWaitsPerToken per token
+		chans = append(chans, env.longPoll(tok))
+		env.waitForWaiters(i + 1)
 	}
-	env.waitForWaiters(3)
 	if n := len(env.srv.reqSem); n != 0 {
 		t.Fatalf("waiters hold %d request slots", n)
 	}
@@ -191,7 +176,7 @@ func TestInboxWaitersDoNotHoldRequestSlotsAndAreCapped(t *testing.T) {
 			t.Fatalf("GET /inbox while waiters wait: %d", code)
 		}
 	}
-	if code, body := env.call("GET", "/v1/inbox/wait", pullToken, nil, nil); code != 429 {
+	if code, body := env.call("GET", "/v1/inbox/wait", testBearerToken, nil, nil); code != 429 {
 		t.Fatalf("a waiter over the cap: %d %s", code, body)
 	}
 	// An upload still works and wakes all of them.
@@ -205,6 +190,42 @@ func TestInboxWaitersDoNotHoldRequestSlotsAndAreCapped(t *testing.T) {
 		}
 	}
 	env.waitForWaiters(0)
+}
+
+// C08: one token cannot take every waiter slot. AGY-13: a token revoked while it waits gets no list.
+func TestInboxWaitPerTokenCapAndRecheckOnWake(t *testing.T) {
+	env := sealedEnv(t, func(o *serverOpts) { o.waitTimeout = 30 * time.Second; o.maxWaiters = 8 })
+	a, b := env.longPoll(pullToken), env.longPoll(pullToken)
+	env.waitForWaiters(2)
+	if code, body := env.call("GET", "/v1/inbox/wait", pullToken, nil, nil); code != 429 || !strings.Contains(body, "this token") {
+		t.Fatalf("a third waiter for one token: %d %s", code, body)
+	}
+	owner := env.longPoll(testBearerToken) // another token still gets a slot
+	env.waitForWaiters(3)
+
+	// The pull token is revoked while its two waiters wait; then a file arrives.
+	env.srv.setTokens(mustTokens(t, "upload phone "+hashHex(uploadToken), "both owner "+hashHex(testBearerToken)))
+	id, data := env.sealedFile(10)
+	if code, _ := env.call("PUT", "/inbox/"+id.String(), uploadToken, data, nil); code != 201 {
+		t.Fatal("upload")
+	}
+	for _, ch := range []<-chan waitReply{a, b} {
+		select {
+		case r := <-ch:
+			if r.code != http.StatusUnauthorized || r.ids != nil || r.arrived != "" {
+				t.Fatalf("a revoked waiter got %+v", r)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no answer")
+		}
+	}
+	if r := recvReply(t, owner, 5*time.Second); r.code != 200 || !slices.Contains(r.ids, id.String()) {
+		t.Fatalf("the owner's waiter: %+v", r)
+	}
+	env.waitForWaiters(0)
+	if len(env.srv.waits) != 0 {
+		t.Fatalf("per-token waiter counts leaked: %v", env.srv.waits)
+	}
 }
 
 func TestInboxWaitReleasedWhenTheInboxCloses(t *testing.T) {
@@ -242,11 +263,11 @@ func TestManagedInboxWaitReleasedOnStop(t *testing.T) {
 	e := newAdminEnv(t)
 	e.m.setPassword("correct horse battery")
 	e.ok("POST", "/api/login", map[string]string{"password": "correct horse battery"})
-	e.ok("POST", "/api/keys", map[string]string{"text": randKeyText(t)})
 	var tok struct{ Token string }
-	json.Unmarshal(e.ok("GET", "/api/token", nil).Body.Bytes(), &tok)
+	tok.Token = e.pairMac("mac")
 	var st syncStatus
-	json.Unmarshal(e.ok("POST", "/api/settings", map[string]any{"listen": freeAddr(t), "max_upload_bytes": 10 << 20, "max_inbox_files": 5, "max_concurrent_uploads": 2}).Body.Bytes(), &st)
+	e.ok("POST", "/api/settings", map[string]any{"listen": freeAddr(t), "max_upload_bytes": 10 << 20, "max_inbox_files": 5, "max_concurrent_uploads": 2})
+	json.Unmarshal(e.ok("POST", "/api/server/start", nil).Body.Bytes(), &st)
 	if !st.Running {
 		t.Fatalf("not running: %+v", st)
 	}

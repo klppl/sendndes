@@ -231,7 +231,7 @@
 <pre id="terminal-text"><code><span class="pr">$</span> curl -fsSLO https://raw.githubusercontent.com/klppl/sendndes/main/docker-compose.yml
 <span class="pr">$</span> docker compose up -d
 <span class="pr">$</span> tailscale serve --bg --https=443 http://127.0.0.1:8485
-<span class="pr">$</span> docker compose logs ndesd   <span class="cm"># setup code and a link to the setup page</span></code></pre>
+<span class="pr">$</span> docker compose exec ndesd /ndesd setup-code   <span class="cm"># the one-time setup code</span></code></pre>
     </div>
   </section>
 

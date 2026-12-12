@@ -1,15 +1,29 @@
 # send n*des inbox server.
-#   docker compose up -d && docker compose logs ndesd   (the log shows the setup code and link)
+#   docker compose up -d
+#   docker compose exec ndesd /ndesd setup-code    (the one-time code to claim the web GUI; never in the log)
 #
 # One port, bound to this machine only. Devices connect to it; the admin page is at
 # http://127.0.0.1:8485/admin (from another computer: ssh -L 8485:127.0.0.1:8485 <this-machine>).
-# Devices need HTTPS; with Tailscale on this machine:
+# Recommended: reach it over Tailscale only. With Tailscale on this machine:
 #   tailscale serve --bg --https=443 http://127.0.0.1:8485
-# and they connect to https://<this-machine>.<your-tailnet>.ts.net (admin: https://<this-machine>.<your-tailnet>.ts.net/admin).
+# and the Mac and the phone connect to https://<this-machine>.<your-tailnet>.ts.net (admin: .../admin).
+# A public tunnel (Cloudflare Tunnel) is the alternative: see cmd/ndesd/CLOUDFLARE.md. Through it the phone can
+# pair and upload, but the owner's calls (approving devices, listing, fetching and deleting files) are refused
+# unless NDESD_OWNER_VIA_PROXY=1 is set below, which needs Cloudflare Access (mTLS or a service token) in front.
 services:
   ndesd:
-    image: ghcr.io/klppl/sendndes:latest
+    # A release tag, never :latest. Upgrade by changing it on purpose. For a stricter pin use the digest:
+    #   image: ghcr.io/klppl/sendndes@sha256:<digest from `docker buildx imagetools inspect ghcr.io/klppl/sendndes:<tag>`>
+    image: ghcr.io/klppl/sendndes:0.2.0
     restart: unless-stopped
+    # Runs as the image's unprivileged user from the start, with no capabilities, no privilege gain and a
+    # read-only root file system; only the data volume is writable. A fresh named volume already belongs to
+    # 65532. For a bind mount, chown it to 65532:65532 on the host first (or drop `user:` and add
+    # cap_add: [CHOWN, DAC_OVERRIDE, SETUID, SETGID], so ndesd fixes the ownership as root and then drops to 65532).
+    user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
     volumes:
       - ndesd-data:/data
     ports:
@@ -17,8 +31,15 @@ services:
     # environment:
     #   # Optional: the admin password (10+ characters). Skips the setup code; the page can't change it.
     #   NDESD_ADMIN_PASSWORD: "choose a long password"
-    #   # Only if a public tunnel (Cloudflare Tunnel) or proxy should reach /admin too; protect <host>/admin
-    #   # with Cloudflare Access (or another access policy) first:
+    #   # Days an uploaded file may wait in the inbox before it is deleted (default 30).
+    #   NDESD_MAX_INBOX_AGE_DAYS: "30"
+    #   # Only with a public tunnel or proxy (Cloudflare Tunnel) in front:
+    #   # the proxy's addresses, so rate limits count each client and not the tunnel as one (CIDRs, comma-separated).
+    #   NDESD_TRUSTED_PROXIES: "172.16.0.0/12"
+    #   # Let the owner's calls (Mac app: approve devices, list, fetch, delete) through that proxy. Only with an
+    #   # access policy (Cloudflare Access mTLS or service token) in front of the whole host.
+    #   NDESD_OWNER_VIA_PROXY: "1"
+    #   # Let the web GUI (/admin) through that proxy too; protect <host>/admin with Cloudflare Access first.
     #   NDESD_ADMIN_BEHIND_PROXY: "1"
 volumes:
   ndesd-data:

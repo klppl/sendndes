@@ -8,15 +8,28 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 // runManaged runs ndesd with the owner-only web GUI. By default devices and the GUI share one listener on
 // syncListen, with the GUI under /admin; opening and closing the inbox from the GUI only switches whether
 // device requests are served. An explicit adminListen gives the GUI a listener of its own (the older layout)
 // and the inbox then gets its own listener on the saved sync address.
-func runManaged(dataDir, adminListen string, allowPublic, behindProxy bool, syncListen string, stderr io.Writer) int {
+// managedOpts are the flags and environment managed mode starts with.
+type managedOpts struct {
+	dataDir, adminListen, syncListen string
+	allowPublic, behindProxy         bool
+	maxInboxAge                      time.Duration // explicit --max-inbox-age-days / NDESD_MAX_INBOX_AGE_DAYS (0: the GUI's)
+	trustedEnv                       bool          // --trusted-proxies / NDESD_TRUSTED_PROXIES was given
+	trusted                          proxySet
+	ownerViaProxy                    bool
+}
+
+func runManaged(o managedOpts, stderr io.Writer) int {
+	dataDir, adminListen, allowPublic, behindProxy, syncListen := o.dataDir, o.adminListen, o.allowPublic, o.behindProxy, o.syncListen
 	onePort := adminListen == ""
 	if !onePort {
 		host, _, err := net.SplitHostPort(adminListen)
@@ -56,6 +69,10 @@ func runManaged(dataDir, adminListen string, allowPublic, behindProxy bool, sync
 	}
 	defer m.dir.Close()
 	defer m.shutdown()
+	m.envTrusted, m.envTrustedSet, m.envMaxAge, m.ownerViaProxy = o.trusted, o.trustedEnv, o.maxInboxAge, o.ownerViaProxy
+	if o.ownerViaProxy {
+		fmt.Fprintln(stderr, "ndesd: warning: the owner's calls are accepted through public proxies (NDESD_OWNER_VIA_PROXY=1); keep an access policy in front")
+	}
 
 	listen, what := adminListen, "admin listen"
 	if onePort {
@@ -95,16 +112,11 @@ func runManaged(dataDir, adminListen string, allowPublic, behindProxy bool, sync
 		page = open + adminPrefix + "/"
 	}
 	if !m.hasPassword() {
-		code, err := m.ensureSetupCode()
-		if err != nil {
+		if _, err := m.ensureSetupCode(); err != nil {
 			fmt.Fprintf(stderr, "ndesd: %v\n", err)
 			return 1
 		}
-		codePath := m.path(setupCodeFile)
-		if inContainer() {
-			codePath += " (inside the container)"
-		}
-		fmt.Fprint(stderr, setupBanner(code, page, sshHint, codePath))
+		fmt.Fprint(stderr, setupBanner(page, sshHint, m.path(setupCodeFile), inContainer()))
 	}
 	fmt.Fprintf(stderr, "ndesd: web GUI: open %s%s\n", page, guiWhere(sshHint))
 	if onePort {
@@ -218,22 +230,27 @@ func guiWhere(sshHint string) string {
 	return where + " (from another computer: " + sshHint + ", then open the same address there)"
 }
 
-// setupBanner is the first-run notice: the setup code and a link that fills it in. page is the GUI's address
-// with its trailing slash.
-func setupBanner(code, open, sshHint, codePath string) string {
+// setupBanner is the first-run notice. It never holds the setup code, and the page link carries none: the code
+// stays in codePath (mode 0600), out of logs (docker logs, journald) and out of browser history (L10). The
+// owner reads it with "ndesd setup-code" and types it in. page is the GUI's address with its trailing slash.
+func setupBanner(page, sshHint, codePath string, container bool) string {
 	const rule = "======================================================================\n"
-	link := open + "?code=" + code
 	var b strings.Builder
 	b.WriteString("\n" + rule)
 	b.WriteString("  ndesd: first run. Claim this server in the web GUI.\n\n")
-	fmt.Fprintf(&b, "    Setup code:  %s\n", code)
-	fmt.Fprintf(&b, "    Open:        %s\n", link)
+	fmt.Fprintf(&b, "    Open:        %s\n", page)
+	if container {
+		b.WriteString("    Setup code:  docker exec <container> /ndesd setup-code\n")
+		b.WriteString("                 (docker compose exec ndesd /ndesd setup-code)\n")
+	} else {
+		fmt.Fprintf(&b, "    Setup code:  see %s (mode 0600), or run: ndesd setup-code --data %s\n", codePath, filepath.Dir(codePath))
+	}
 	if sshHint != "" {
 		b.WriteString("\n  Server on another computer? Tunnel the page to yours first:\n")
 		fmt.Fprintf(&b, "    %s\n", sshHint)
-		b.WriteString("  then open the link above there.\n")
+		b.WriteString("  then open the address above there.\n")
 	}
-	fmt.Fprintf(&b, "\n  The code works once. It is also saved in %s\n", codePath)
+	b.WriteString("\n  Type the code into the page. It works once and is never printed here.\n")
 	b.WriteString(rule + "\n")
 	return b.String()
 }

@@ -1,46 +1,31 @@
 package main
 
 import (
-	"crypto/subtle"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"syscall"
-	"unicode/utf8"
-
-	"github.com/klppl/sendndes/core"
 )
 
 const (
-	maxServerConfigSize = 4096
-	minTokenLen         = 32
-	maxTokenLen         = 512
+	// maxProtectedFileSize bounds the small private files ndesd reads (a TLS key, the setup code).
+	maxProtectedFileSize = 4096
+	// maxTokenLen is the longest bearer token looked at; anything longer is refused before hashing.
+	maxTokenLen = 512
 )
 
-var strictB64 = base64.StdEncoding.Strict()
-
-// serverConfig holds the cryptographic keys and bearer token for ndesd.
-// ndesd never reads vault.json and never holds VK or inbox_priv (SPEC 3, 6.2).
-type serverConfig struct {
-	HasKeys  bool // inbox_pub and k_auth are set (server-side sealing is possible)
-	InboxPub [core.KeySize]byte
-	KAuth    [core.KeySize]byte
-	Token    []byte
-}
-
-func (c *serverConfig) Wipe() {
-	clear(c.InboxPub[:])
-	clear(c.KAuth[:])
-	clear(c.Token)
-}
-
 // readProtectedFile opens p with O_NOFOLLOW, verifies it is a regular file of
-// at most maxServerConfigSize bytes with mode permissions that forbid group or
+// at most limit bytes with mode permissions that forbid group or
 // world access (mode & 0o077 == 0), and returns its contents.
 func readProtectedFile(p string) ([]byte, error) {
+	return readProtectedFileMax(p, maxProtectedFileSize)
+}
+
+func readProtectedFileMax(p string, limit int64) ([]byte, error) {
 	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
@@ -59,154 +44,23 @@ func readProtectedFile(p string) ([]byte, error) {
 	if st.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("%s: permissions %04o are too open (must not be accessible by group or others; chmod 0600)", display(p), st.Mode().Perm())
 	}
-	if st.Size() > maxServerConfigSize {
-		return nil, fmt.Errorf("%s: larger than %d bytes", display(p), maxServerConfigSize)
+	if st.Size() > limit {
+		return nil, fmt.Errorf("%s: larger than %d bytes", display(p), limit)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxServerConfigSize+1))
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxServerConfigSize {
+	if int64(len(data)) > limit {
 		clear(data)
-		return nil, fmt.Errorf("%s: larger than %d bytes", display(p), maxServerConfigSize)
+		return nil, fmt.Errorf("%s: larger than %d bytes", display(p), limit)
 	}
 	return data, nil
 }
 
-// loadServerConfig parses the server config file (inbox_pub, k_auth, and
-// optionally token) and optional separate token file.
-func loadServerConfig(configPath, tokenFilePath string, tokenOptional bool) (*serverConfig, error) {
-	data, err := readProtectedFile(configPath)
-	if err != nil {
-		return nil, err
-	}
-	defer clear(data)
-
-	cfg, err := parseServerConfigBytes(data)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", display(configPath), err)
-	}
-
-	if tokenFilePath != "" {
-		if len(cfg.Token) > 0 {
-			cfg.Wipe()
-			return nil, fmt.Errorf("%s: token is specified in both config file and --token-file", display(configPath))
-		}
-		tokData, err := readProtectedFile(tokenFilePath)
-		if err != nil {
-			cfg.Wipe()
-			return nil, err
-		}
-		tok := strings.TrimRight(string(tokData), "\r\n")
-		clear(tokData)
-		if err := validateToken(tok); err != nil {
-			cfg.Wipe()
-			return nil, fmt.Errorf("%s: %w", display(tokenFilePath), err)
-		}
-		cfg.Token = []byte(tok)
-	} else if len(cfg.Token) == 0 && !tokenOptional {
-		cfg.Wipe()
-		return nil, fmt.Errorf("%s: missing token (add 'token: <secret>' or pass --token-file)", display(configPath))
-	}
-
-	return cfg, nil
-}
-
-func parseServerConfigBytes(data []byte) (*serverConfig, error) {
-	return parseServerConfig(data, true)
-}
-
-// parseServerConfig reads `key: value` lines. With keysRequired false (managed mode) inbox_pub and k_auth may both
-// be missing: the server then only stores sealed uploads and cannot seal anything itself.
-func parseServerConfig(data []byte, keysRequired bool) (*serverConfig, error) {
-	if !utf8.Valid(data) {
-		return nil, errors.New("config is not valid UTF-8")
-	}
-	var cfg serverConfig
-	seen := map[string]bool{}
-	for line := range strings.SplitSeq(string(data), "\n") {
-		line = strings.TrimSuffix(line, "\r")
-		if strings.TrimSpace(line) == "" || strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
-		k, v, ok := strings.Cut(line, ":")
-		if !ok {
-			cfg.Wipe()
-			return nil, errors.New("malformed line (expected 'key: value')")
-		}
-		key := strings.TrimSpace(k)
-		val := strings.TrimSpace(v)
-		if seen[key] {
-			cfg.Wipe()
-			return nil, fmt.Errorf("duplicate key %q", key)
-		}
-		seen[key] = true
-		switch key {
-		case "inbox_pub":
-			if err := decodeKey32(&cfg.InboxPub, val, "inbox_pub"); err != nil {
-				cfg.Wipe()
-				return nil, err
-			}
-		case "k_auth":
-			if err := decodeKey32(&cfg.KAuth, val, "k_auth"); err != nil {
-				cfg.Wipe()
-				return nil, err
-			}
-		case "token":
-			if err := validateToken(val); err != nil {
-				cfg.Wipe()
-				return nil, err
-			}
-			cfg.Token = []byte(val)
-		default:
-			cfg.Wipe()
-			return nil, fmt.Errorf("unknown key %q", key)
-		}
-	}
-	if seen["inbox_pub"] != seen["k_auth"] || (keysRequired && !seen["inbox_pub"]) {
-		cfg.Wipe()
-		if seen["inbox_pub"] {
-			return nil, errors.New("missing k_auth")
-		}
-		return nil, errors.New("missing inbox_pub")
-	}
-	cfg.HasKeys = seen["inbox_pub"]
-	return &cfg, nil
-}
-
-func decodeKey32(dst *[core.KeySize]byte, s, name string) error {
-	b, err := strictB64.DecodeString(s)
-	if err != nil || len(b) != core.KeySize {
-		clear(b)
-		return fmt.Errorf("invalid %s (must be canonical base64 of 32 bytes)", name)
-	}
-	defer clear(b)
-	var zero [core.KeySize]byte
-	if subtle.ConstantTimeCompare(b, zero[:]) == 1 {
-		return fmt.Errorf("invalid %s (all-zero key)", name)
-	}
-	copy(dst[:], b)
-	return nil
-}
-
-func validateToken(s string) error {
-	if len(s) < minTokenLen {
-		return fmt.Errorf("token must be at least %d bytes", minTokenLen)
-	}
-	if len(s) > maxTokenLen {
-		return fmt.Errorf("token must be at most %d bytes", maxTokenLen)
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] <= 0x20 || s[i] >= 0x7f {
-			return errors.New("token must contain only printable ASCII characters without spaces")
-		}
-	}
-	return nil
-}
-
 // readTokensFile reads and parses a tokens file (mode 0600, SPEC 8). Nothing it returns or says holds a token.
 func readTokensFile(path string, allowEmpty bool) (*tokenSet, error) {
-	data, err := readProtectedFile(path)
+	data, err := readProtectedFileMax(path, maxTokensFileSize)
 	if err != nil {
 		return nil, err
 	}
@@ -218,34 +72,108 @@ func readTokensFile(path string, allowEmpty bool) (*tokenSet, error) {
 	return set, nil
 }
 
-// readLegacyTokenFile reads a file holding one plaintext token.
-func readLegacyTokenFile(path string) ([]byte, error) {
-	data, err := readProtectedFile(path)
-	if err != nil {
-		return nil, err
+// errOldServerConf is returned when <data>/server.conf exists. Older versions kept the vault's inbox_pub and
+// k_auth (server-side sealing) or a plaintext shared token there. This server never holds either (H1, L4), and
+// it does not start next to a file that might, so the owner deletes it knowingly.
+var errOldServerConf = errors.New("server.conf is from an older ndesd: it may hold the vault's k_auth or a plaintext " +
+	"shared token, which this server never holds. Delete it (devices connect by pairing) and start again")
+
+// ---- trusted proxies (L6, L8) ----
+
+// proxySet is the list of TCP peers whose forwarding headers are believed: a reverse proxy or tunnel
+// (tailscale serve, Caddy, cloudflared) in front of ndesd. Empty: no header is ever believed.
+type proxySet []netip.Prefix
+
+// parseProxySet reads a comma- or space-separated list of CIDRs or single addresses.
+func parseProxySet(s string) (proxySet, error) {
+	var out proxySet
+	for _, f := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' }) {
+		if !strings.Contains(f, "/") {
+			a, err := netip.ParseAddr(f)
+			if err != nil {
+				return nil, fmt.Errorf("trusted proxy %q is not an address or CIDR", f)
+			}
+			a = a.Unmap()
+			out = append(out, netip.PrefixFrom(a, a.BitLen()))
+			continue
+		}
+		p, err := netip.ParsePrefix(f)
+		if err != nil {
+			return nil, fmt.Errorf("trusted proxy %q is not an address or CIDR", f)
+		}
+		if p.Addr().Is4In6() {
+			if p.Bits() < 96 {
+				return nil, fmt.Errorf("trusted proxy %q is not an address or CIDR", f)
+			}
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		if p.Bits() == 0 {
+			return nil, fmt.Errorf("trusted proxy %q would trust every address", f)
+		}
+		out = append(out, p.Masked())
 	}
-	tok := strings.TrimRight(string(data), "\r\n")
-	clear(data)
-	if err := validateToken(tok); err != nil {
-		return nil, fmt.Errorf("%s: %w", display(path), err)
-	}
-	return []byte(tok), nil
+	return out, nil
 }
 
-// loadManagedConfig reads <data>/server.conf for managed mode. A missing file, or one without keys, is fine: the
-// server then holds no key material.
-func loadManagedConfig(path string) (*serverConfig, error) {
-	data, err := readProtectedFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return &serverConfig{}, nil
+func (ps proxySet) contains(a netip.Addr) bool {
+	a = a.Unmap()
+	for _, p := range ps {
+		if p.Contains(a) {
+			return true
+		}
 	}
+	return false
+}
+
+func (ps proxySet) String() string {
+	parts := make([]string, len(ps))
+	for i, p := range ps {
+		parts[i] = p.String()
+	}
+	return strings.Join(parts, ", ")
+}
+
+// realClient is the address a request comes from. Forwarding headers count only when the TCP peer is a
+// trusted proxy: then X-Forwarded-For is read from the right, skipping trusted proxies, so the first address
+// that is not one of them is the client (a client cannot forge what the proxies append after it). Without
+// X-Forwarded-For a single Cf-Connecting-Ip or X-Real-IP is used. Anything unparsable falls back to the peer.
+func realClient(r *http.Request, trusted proxySet) netip.Addr {
+	ap, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
-		return nil, err
+		if a, err := netip.ParseAddr(clientIP(r.RemoteAddr)); err == nil {
+			return a.Unmap()
+		}
+		return netip.Addr{}
 	}
-	defer clear(data)
-	cfg, err := parseServerConfig(data, false)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", display(path), err)
+	peer := ap.Addr().Unmap()
+	if len(trusted) == 0 || !trusted.contains(peer) {
+		return peer
 	}
-	return cfg, nil
+	if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
+		var hops []string
+		for _, v := range xff {
+			hops = append(hops, strings.Split(v, ",")...)
+		}
+		client := peer
+		for i := len(hops) - 1; i >= 0; i-- {
+			a, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+			if err != nil {
+				return client
+			}
+			client = a.Unmap()
+			if !trusted.contains(client) {
+				return client
+			}
+		}
+		return client
+	}
+	for _, h := range []string{"Cf-Connecting-Ip", "X-Real-Ip"} {
+		if vals := r.Header.Values(h); len(vals) == 1 {
+			if a, err := netip.ParseAddr(strings.TrimSpace(vals[0])); err == nil {
+				return a.Unmap()
+			}
+			return peer
+		}
+	}
+	return peer
 }

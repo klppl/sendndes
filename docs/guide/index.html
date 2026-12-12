@@ -148,16 +148,16 @@
 <pre id="c-docker"><code><span class="pr">$</span> curl -fsSLO https://raw.githubusercontent.com/klppl/sendndes/main/docker-compose.yml
 <span class="pr">$</span> docker compose up -d
 <span class="pr">$</span> tailscale serve --bg --https=443 http://127.0.0.1:8485
-<span class="pr">$</span> docker compose logs ndesd</code></pre>
+<span class="pr">$</span> docker compose exec ndesd /ndesd setup-code</code></pre>
         </div>
         <ul class="plain">
-          <li>The compose file runs the prebuilt image <code>ghcr.io/klppl/sendndes:latest</code> (amd64 and arm64). It uses one port, kept on this machine: <code>127.0.0.1:8485</code>. Devices connect to it and the admin page is at <code>/admin</code> on the same address.</li>
+          <li>The compose file runs the prebuilt image <code>ghcr.io/klppl/sendndes</code>, at the release tag the file names (amd64 and arm64). It uses one port, kept on this machine: <code>127.0.0.1:8485</code>. Devices connect to it and the admin page is at <code>/admin</code> on the same address.</li>
           <li><code>tailscale serve</code> publishes the sync port as <code>https://&lt;host&gt;.&lt;tailnet&gt;.ts.net</code>, with a certificate, to your tailnet only. That is the address your Mac and iPhone use. If Tailscale says HTTPS certificates are off, turn them on in its admin console under DNS. If it says access denied, run it with <code>sudo</code>.</li>
-          <li>The log shows a framed box with a one-time setup code and a link, <code>http://127.0.0.1:8485/admin/?code=…</code>, with the code already filled in.</li>
+          <li>The last command prints the one-time setup code. It is never written to the log or put in a link; it is also in <code>setup-code</code> (mode 0600) in the data folder.</li>
         </ul>
         <div class="callout tip">
           <span class="lab">Server on another machine?</span>
-          <p>On your tailnet, open <code>https://&lt;host&gt;.&lt;tailnet&gt;.ts.net/admin</code> and type the setup code from the log. Without Tailscale, open an SSH tunnel from your Mac first, then open the link from the log in your Mac's browser:</p>
+          <p>On your tailnet, open <code>https://&lt;host&gt;.&lt;tailnet&gt;.ts.net/admin</code> and type the setup code. Without Tailscale, open an SSH tunnel from your Mac first, then open <code>http://127.0.0.1:8485/admin</code> in your Mac's browser:</p>
           <p><code>ssh -L 8485:127.0.0.1:8485 your-server</code></p>
         </div>
       </section>
@@ -168,7 +168,7 @@
         <ol class="steps">
           <li>
             <span class="st">Claim the server</span>
-            <p>The setup code is filled in from the link. Choose an admin password. (The code is also saved as <code>setup-code</code> in the data folder.) Prefer to set the password yourself? Put <code>NDESD_ADMIN_PASSWORD</code> (10+ characters) in the compose file's <code>environment</code>: there is no setup code then, and you sign in with that password.</p>
+            <p>Type the setup code and choose an admin password. Prefer to set the password yourself? Put <code>NDESD_ADMIN_PASSWORD</code> (10+ characters) in the compose file's <code>environment</code>: there is no setup code then, and you sign in with that password.</p>
           </li>
           <li>
             <span class="st">Enter the address your devices use</span>
@@ -320,7 +320,7 @@
           <table class="doc-table">
             <thead><tr><th>You want</th><th>Where</th></tr></thead>
             <tbody>
-              <tr><td>A Cloudflare Tunnel instead of Tailscale</td><td><a href="https://github.com/klppl/sendndes/blob/main/cmd/ndesd/CLOUDFLARE.md">Cloudflare notes</a>. Bot protection can block the apps, so you need a WAF skip rule. The admin page (<code>/admin</code>) is refused through a public tunnel unless you add an Access policy for that path and set <code>NDESD_ADMIN_BEHIND_PROXY=1</code>.</td></tr>
+              <tr><td>A Cloudflare Tunnel instead of Tailscale</td><td><a href="https://github.com/klppl/sendndes/blob/main/cmd/ndesd/CLOUDFLARE.md">Cloudflare notes</a>. Bot protection can block the apps, so you need a WAF skip rule. The admin page (<code>/admin</code>) is refused through a public tunnel unless you add an Access policy for that path and set <code>NDESD_ADMIN_BEHIND_PROXY=1</code>. Pulling and approving devices are refused through it too: keep the Mac on Tailscale.</td></tr>
               <tr><td>Caddy or another HTTPS reverse proxy</td><td>Point it at the sync port (<code>127.0.0.1:8485</code>) and enter its <code>https://</code> address on the setup page. See the <a href="https://github.com/klppl/sendndes/blob/main/cmd/ndesd/DEPLOY.md">server reference</a> for the rate-limit and client-IP caveats.</td></tr>
               <tr><td>The Linux binary with systemd, no Docker</td><td><code>scripts/build-linux.sh</code>, then the hardened unit in the <a href="https://github.com/klppl/sendndes/blob/main/cmd/ndesd/DEPLOY.md">server reference</a>.</td></tr>
               <tr><td>Classic mode: flags and a tokens file, no web page</td><td>The <a href="https://github.com/klppl/sendndes/blob/main/cmd/ndesd/DEPLOY.md">server reference</a>.</td></tr>

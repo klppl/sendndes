@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -62,7 +63,7 @@ func TestOnePortRouting(t *testing.T) {
 	const local = "127.0.0.1:5000"
 	html := map[string]string{"Accept": "text/html,application/xhtml+xml"}
 
-	for path, want := range map[string]string{"/admin": "/admin/", "/admin?code=AB-CD": "/admin/?code=AB-CD"} {
+	for path, want := range map[string]string{"/admin": "/admin/", "/admin?x=1": "/admin/?x=1"} {
 		w := e.do("GET", path, local, nil, "")
 		if w.Code != http.StatusFound || w.Header().Get("Location") != want {
 			t.Errorf("GET %s: %d %q, want redirect to %s", path, w.Code, w.Header().Get("Location"), want)
@@ -78,8 +79,8 @@ func TestOnePortRouting(t *testing.T) {
 	if w := e.do("GET", "/admin/api/state", local, nil, ""); w.Code != 200 || !strings.Contains(w.Body.String(), "setup_needed") {
 		t.Fatalf("GET /admin/api/state: %d %s", w.Code, w.Body.String())
 	}
-	// A browser opening the server's address gets the GUI (the code in the old /?code= link survives).
-	if w := e.do("GET", "/?code=AB-CD", local, html, ""); w.Code != http.StatusFound || w.Header().Get("Location") != "/admin/?code=AB-CD" {
+	// A browser opening the server's address gets the GUI.
+	if w := e.do("GET", "/?x=1", local, html, ""); w.Code != http.StatusFound || w.Header().Get("Location") != "/admin/?x=1" {
 		t.Fatalf("browser GET /: %d %q", w.Code, w.Header().Get("Location"))
 	}
 	// ...but not a browser the GUI refuses, and never a device.
@@ -171,9 +172,27 @@ func TestOnePortAdminAccess(t *testing.T) {
 	}
 }
 
+// L6: the admin rate limits count the TCP peer. A forwarding header counts only from a configured trusted proxy
+// (NDESD_TRUSTED_PROXIES or the GUI's setting), so no LAN or tailnet peer picks a fresh bucket per attempt.
 func TestOnePortRateLimitKey(t *testing.T) {
 	e := newOnePortEnv(t)
 	r := httptest.NewRequest("GET", "/api/state", nil)
+	r.RemoteAddr = "127.0.0.1:1"
+	r.Header.Set("X-Forwarded-For", "8.8.8.8, 100.100.1.2")
+	if k := e.adm.clientKey(r); k != "127.0.0.1" {
+		t.Errorf("a header from an untrusted peer picked the key: %q", k)
+	}
+	r.RemoteAddr = "192.168.1.9:1"
+	for i := 0; i < 3; i++ {
+		r.Header.Set("X-Forwarded-For", fmt.Sprintf("10.0.0.%d", i))
+		if k := e.adm.clientKey(r); k != "192.168.1.9" {
+			t.Errorf("a LAN peer rotated its key: %q", k)
+		}
+	}
+	// With the proxy trusted, its report counts (read from the right).
+	e.m.mu.Lock()
+	e.m.state.Sync.TrustedProxies = "127.0.0.1"
+	e.m.mu.Unlock()
 	r.RemoteAddr = "127.0.0.1:1"
 	r.Header.Set("X-Forwarded-For", "8.8.8.8, 100.100.1.2")
 	if k := e.adm.clientKey(r); k != "100.100.1.2" {
@@ -187,6 +206,35 @@ func TestOnePortRateLimitKey(t *testing.T) {
 	r.Header.Set("X-Forwarded-For", "100.100.1.2")
 	if k := e.adm.clientKey(r); k != "8.8.8.8" {
 		t.Errorf("a public peer's header must not pick the key: %q", k)
+	}
+	// The environment overrides the setting.
+	e.m.envTrustedSet, e.m.envTrusted = true, nil
+	r.RemoteAddr = "127.0.0.1:1"
+	if k := e.adm.clientKey(r); k != "127.0.0.1" {
+		t.Errorf("an empty NDESD_TRUSTED_PROXIES must trust nobody: %q", k)
+	}
+}
+
+// L6: setup and login also share a global limit, so many addresses do not buy more guesses.
+func TestAdminGlobalAuthLimit(t *testing.T) {
+	e := newOnePortEnv(t)
+	if _, err := e.m.ensureSetupCode(); err != nil {
+		t.Fatal(err)
+	}
+	limited := false
+	for i := 0; i < globalAuthBurst+5; i++ {
+		peer := fmt.Sprintf("10.%d.%d.1:1", i/250, i%250) // a fresh address every time
+		w := e.do("POST", "/admin/api/setup", peer, map[string]string{"X-Ndes-Admin": "1"}, `{"code":"WRONG-WRONG","password":"correct horse battery"}`)
+		if w.Code == http.StatusTooManyRequests {
+			limited = true
+			break
+		}
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("attempt %d: %d %s", i, w.Code, w.Body.String())
+		}
+	}
+	if !limited {
+		t.Fatal("rotating addresses escaped every limit")
 	}
 }
 
