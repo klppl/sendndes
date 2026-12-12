@@ -9,7 +9,8 @@ var (
 	// ErrMalformed: the file does not have a valid structure (bad magic or
 	// kind, bad lengths, failed structural check, truncated read).
 	ErrMalformed = errors.New("ndes: malformed or incomplete file")
-	// ErrUnsupported: a version or KDF parameter v1 does not accept.
+	// ErrUnsupported: a version, or KDF parameters outside what that
+	// vault.json version accepts (SPEC 4.2).
 	ErrUnsupported = errors.New("ndes: unsupported version or parameters")
 	// ErrAuth: an AEAD authentication check failed.
 	ErrAuth = errors.New("ndes: authentication failed")

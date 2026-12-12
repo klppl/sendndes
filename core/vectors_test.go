@@ -34,10 +34,13 @@ func TestVectorVault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vv.T != kdfT || vv.MKiB != kdfMKiB || vv.P != kdfP || !bytes.Equal(vv.PassphraseHex, []byte(vv.Passphrase)) {
+	if vv.T != kdfV1T || vv.MKiB != kdfV1MKiB || vv.P != kdfP || !bytes.Equal(vv.PassphraseHex, []byte(vv.Passphrase)) {
 		t.Fatal("vector parameters")
 	}
-	kek := deriveKEK(vv.PassphraseHex, &c.Salt)
+	if c.V != 1 || c.KDF != v1KDF {
+		t.Fatalf("parsed v%d %+v", c.V, c.KDF)
+	}
+	kek := deriveKEK(vv.PassphraseHex, &c.Salt, c.KDF)
 	keys, err := Unlock(c, vv.Passphrase)
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +54,7 @@ func TestVectorVault(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if k := deriveKEK(p, &c.Salt); !bytes.Equal(k[:], pn.KEK) || !bytes.Equal(p, pn.NFC) {
+		if k := deriveKEK(p, &c.Salt, c.KDF); !bytes.Equal(k[:], pn.KEK) || !bytes.Equal(p, pn.NFC) {
 			t.Errorf("passphrase %x: KEK %x, want %x", in, k, pn.KEK)
 		}
 	}
@@ -64,7 +67,7 @@ func TestVectorVault(t *testing.T) {
 		{"kek", kek[:], vv.KEK},
 		{"vk", keys.VK[:], vv.VK},
 		{"wrap_nonce", c.WrappedVK[:NonceSize], vv.WrapNonce},
-		{"config_aad", configAAD(&c.Salt, &c.InboxPub), vv.ConfigAAD},
+		{"config_aad", c.configAAD(), vv.ConfigAAD},
 		{"wrapped_vk", c.WrappedVK[:], vv.WrappedVK},
 		{"k_wrap", keys.Wrap[:], vv.KWrap},
 		{"k_auth", keys.InboxAuth[:], vv.KAuth},
@@ -84,9 +87,58 @@ func TestVectorVault(t *testing.T) {
 	if got := EncodeRecoveryKey(keys.VK); got != vv.RecoveryKey {
 		t.Errorf("recovery key: got %s, want %s", got, vv.RecoveryKey)
 	}
-	rebuilt := newConfig(vv.PassphraseHex, &keys.VK, vv.Salt, vv.WrapNonce, &keys.InboxPub).Marshal()
-	if !bytes.Equal(rebuilt, data) {
+	rebuilt, _ := newConfig(1, v1KDF, vv.PassphraseHex, &keys.VK, vv.Salt, vv.WrapNonce, &keys.InboxPub)
+	if !bytes.Equal(rebuilt.Marshal(), data) {
 		t.Error("re-encrypting vault.json gives different bytes")
+	}
+}
+
+func TestVectorVaultV2(t *testing.T) {
+	v := loadVectors(t)
+	vv := v.VaultV2
+	data := readVectorFile(t, vv.File)
+	if !bytes.Equal(data, vv.VaultJSONHex) {
+		t.Fatal("vault_v2.json differs from vault_json_hex")
+	}
+	c, err := ParseConfig(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := KDFParams{T: uint32(vv.T), MKiB: uint32(vv.MKiB)}
+	if c.V != 2 || c.KDF != want || vv.P != kdfP || c.KDF == v1KDF {
+		t.Fatalf("parsed v%d %+v, vector t=%d m_kib=%d p=%d", c.V, c.KDF, vv.T, vv.MKiB, vv.P)
+	}
+	kek := deriveKEK([]byte(vv.Passphrase), &c.Salt, c.KDF)
+	keys, err := Unlock(c, vv.Passphrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer keys.Wipe()
+	aad := c.configAAD()
+	for _, ch := range []struct {
+		name      string
+		got, want []byte
+	}{
+		{"salt", c.Salt[:], vv.Salt},
+		{"kek", kek[:], vv.KEK},
+		{"vk", keys.VK[:], vv.VK},
+		{"vk (same as v1)", keys.VK[:], v.Vault.VK},
+		{"wrap_nonce", c.WrappedVK[:NonceSize], vv.WrapNonce},
+		{"config_aad", aad, vv.ConfigAAD},
+		{"config_aad label", aad[:14], []byte("ndes-config-v2")},
+		{"wrapped_vk", c.WrappedVK[:], vv.WrappedVK},
+		{"inbox_pub", keys.InboxPub[:], vv.InboxPub},
+	} {
+		if !bytes.Equal(ch.got, ch.want) {
+			t.Errorf("%s: got %x, want %x", ch.name, ch.got, ch.want)
+		}
+	}
+	if len(aad) != 83 {
+		t.Errorf("config_aad is %d bytes", len(aad))
+	}
+	rebuilt, _ := newConfig(2, c.KDF, []byte(vv.Passphrase), &keys.VK, vv.Salt, vv.WrapNonce, &keys.InboxPub)
+	if !bytes.Equal(rebuilt.Marshal(), data) {
+		t.Error("re-encrypting vault_v2.json gives different bytes")
 	}
 }
 
