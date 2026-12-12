@@ -121,6 +121,7 @@ struct LockScreen: View {
     @State private var passphrase = ""
     @State private var shakes: CGFloat = 0
     @State private var confirmForget = false
+    @State private var showRecovery = false
     @FocusState private var fieldFocused: Bool
 
     private var unlocking: Bool { model.lockState == .unlocking }
@@ -143,6 +144,8 @@ struct LockScreen: View {
                         .buttonStyle(.chunkyQuietSmall).disabled(unlocking)
                 }
                 if let m = model.vaultMessage { Banner(kind: .error, text: m).frame(maxWidth: 400) }
+                Button("Use Recovery Key…") { showRecovery = true }
+                    .buttonStyle(.link).disabled(unlocking)
             }
             .modifier(Shake(shakes: shakes))
             .padding(28)
@@ -165,6 +168,7 @@ struct LockScreen: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             if !TouchIDPrompt.inFlight { TouchIDPrompt.armed = true }
         }
+        .sheet(isPresented: $showRecovery) { RecoveryUnlockSheet(model: model) { showRecovery = false } }
         .onChange(of: model.vaultMessage) { _, new in
             if new != nil && model.lockState == .locked { withAnimation(.linear(duration: 0.45)) { shakes += 3 } }
         }

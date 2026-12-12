@@ -141,6 +141,9 @@ struct ContentView: View {
                                     set: { _ in })) {
             KDFUpgradeView(model: model)
         }
+        .sheet(isPresented: Binding(get: { model.newPassphraseOffered && model.recoveryKey == nil }, set: { _ in })) {
+            NewPassphraseSheet(model: model)
+        }
         .onAppear { RecentVaults.note(model.vaultPath) }
         .onChange(of: model.vaultPath) { _, new in RecentVaults.note(new) }
     }

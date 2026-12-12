@@ -26,6 +26,8 @@ struct RawRecord: Decodable {
     var key: String?
     var kdf_upgrade_available: Bool?
     var upgraded: Bool?
+    var bound: Bool?
+    var changed: Bool?
 }
 
 func decodeRaw(_ line: Data) -> RawRecord? {
@@ -177,6 +179,28 @@ public final class InitAccumulator {
         case "recovery-key":
             if let k = r.key, Self.plausibleKey(k) { recoveryKey = k }
             kdfUpgradeAvailable = r.kdf_upgrade_available ?? false
+        case "end": endSeen = true
+        case "error": errorCode = r.code ?? "other"
+        default: break
+        }
+        return true
+    }
+}
+
+/// Collects `ndes bind --json` and `ndes unbind --json` output: success needs the `bind` record and `end`.
+public final class BindAccumulator {
+    public private(set) var bound: Bool?
+    public private(set) var endSeen = false
+    public private(set) var errorCode: String?
+    private let lock = NSLock()
+    public init() {}
+    public var succeeded: Bool { bound != nil && endSeen && errorCode == nil }
+
+    public func feed(_ line: Data) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let r = decodeRaw(line) else { return true }
+        switch r.type {
+        case "bind": bound = r.bound
         case "end": endSeen = true
         case "error": errorCode = r.code ?? "other"
         default: break

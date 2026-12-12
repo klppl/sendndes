@@ -145,6 +145,7 @@ private struct SecurityTab: View {
                 Text("How much work it takes to try one passphrase against a copy of vault.json (Argon2id memory). Strong is about 20 times slower to guess and takes about 3 seconds to unlock.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            BindSection(model: model)
             Section {
                 ChangePassphrase(model: model)
             } header: {
@@ -235,6 +236,9 @@ struct ChangePassphrase: View {
         VStack(alignment: .leading, spacing: 8) {
             if model.lockState != .unlocked {
                 Text("Unlock the vault to change its passphrase.").foregroundStyle(.secondary)
+            } else if model.sessionFromRecoveryKey {
+                Text("You opened the vault with the recovery key.").foregroundStyle(.secondary)
+                Button("Set a new passphrase…") { model.offerNewPassphrase() }
             } else {
                 SecureField("Current passphrase", text: $current)
                 NewPassphraseFields(draft: $draft, submit: change)

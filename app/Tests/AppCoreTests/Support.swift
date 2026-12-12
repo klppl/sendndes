@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
 import CryptoKit
+import Security
 @testable import AppCore
 
 final class MemorySecrets: SecretStoring {
@@ -19,6 +20,18 @@ final class MemoryBiometric: BiometricUnlocking {
     func save(passphrase: String, vault: String) throws { saved[vault] = passphrase }
     func load(vault: String, reason: String) async -> String? { saved[vault] }
     func remove(vault: String) { saved[vault] = nil }
+}
+
+/// Device keys in memory (the Keychain store has its own smoke test).
+final class MemoryDeviceKeys: DeviceKeyStoring {
+    var items: [[UInt8]: Data] = [:]
+    var failSave = false
+    func save(_ secret: DeviceSecretBox, kid: [UInt8]) throws {
+        if failSave { throw KeychainError(status: errSecIO) }
+        items[kid] = secret.withBytes { Data($0) }
+    }
+    func load(kid: [UInt8]) -> DeviceSecretBox? { items[kid].flatMap { DeviceSecretBox.copying($0) } }
+    func remove(kid: [UInt8]) { items[kid] = nil }
 }
 
 struct ToolResult { var status: Int32; var out: Data; var err: Data }
@@ -102,6 +115,7 @@ final class Env {
     var server: Process?
     let secrets = MemorySecrets()
     let biometric = MemoryBiometric()
+    let deviceKeys = MemoryDeviceKeys()
     let runner: HelperRunner
     let model: AppModel
     /// An absolute path, so CFPreferences keeps the suite in `<tmp>/defaults.plist` instead of
@@ -136,7 +150,7 @@ final class Env {
         suite.set(false, forKey: AppModel.autoPullKey)
         secrets.value = goodToken
         secrets.server = "http://127.0.0.1:\(port)"
-        model = AppModel(defaults: suite, secrets: secrets, runner: runner, biometric: biometric, tempBase: tokenBase)
+        model = AppModel(defaults: suite, secrets: secrets, runner: runner, biometric: biometric, deviceKeys: deviceKeys, tempBase: tokenBase)
         if startServer { try startServerProcess(maxUploadBytes: maxUploadBytes, extraArgs: serverArgs) }
     }
 
