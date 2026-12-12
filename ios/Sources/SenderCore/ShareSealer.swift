@@ -194,7 +194,8 @@ public struct ShareSealer: Sendable {
         var cleanup = true
         defer { if cleanup { try? out.close(); try? FileManager.default.removeItem(at: tmp) } }
 
-        let sealer = InboxSealer(inboxPub: pairing.inboxPub, kAuthBytes: pairing.kAuth)
+        // Sealed as this phone's device: the header carries its device_id, and FK binds it with K_auth_d (SPEC 6.2).
+        let sealer = pairing.makeSealer()
         let fileID: FileID
         do {
             fileID = try sealer.seal(plaintext: input, metadata: meta, to: FileOutput(out))

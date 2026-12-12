@@ -35,7 +35,7 @@ struct ScannerScreen: View {
     }
 }
 
-/// "Paste pairing code": the text the Mac encodes in its QR code (`ndes-sender2:…`). Collapsed until tapped.
+/// "Paste pairing code": the text the Mac encodes in its QR code (`ndes-sender3:…`). Collapsed until tapped.
 private struct PasteCodeField: View {
     @Bindable var model: SenderModel
     var startOpen = false
@@ -50,7 +50,7 @@ private struct PasteCodeField: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Paste the pairing code").font(.footnote).foregroundStyle(Theme.ink)
                     HStack(spacing: 8) {
-                        TextField("ndes-sender2:…", text: $text)
+                        TextField("ndes-sender3:…", text: $text)
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                             .submitLabel(.go).onSubmit { if !code.isEmpty { model.scanned(code) } }
                             .font(.footnote.monospaced())

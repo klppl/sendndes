@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import NdesCore
 @testable import SenderCore
 
 func tempDir(_ name: String = "t") -> URL {
@@ -12,33 +13,41 @@ func b64url(_ d: Data) -> String {
     d.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
 }
 
-func fingerprint(_ pub: [UInt8]) -> String {
-    SHA256.hash(data: Data(pub)).prefix(4).map { String(format: "%02x", $0) }.joined()
-}
+/// An upload token as the server hands one out after approval (43 base64url characters).
+let testToken = b64url(Data((0..<32).map { UInt8($0 * 7 + 3) }))
 
+/// A pairing code (`ndes-sender3:`, SPEC 6.4) written out independently of NdesCore, so tests can damage any part.
 struct Fixture {
     var url = "https://inbox.example.com"
     var pub: [UInt8] = (0..<32).map { UInt8($0 + 1) }
+    var device: [UInt8] = (0..<16).map { UInt8(0xA0 + $0) }
     var auth: [UInt8] = (0..<32).map { UInt8(200 - $0) }
-    var token = b64url(Data((0..<32).map { UInt8($0 * 7 + 3) }))
     var label = "iphone-1"
-    var version = 1
+    var version = 3
+    var prefix = "ndes-sender3:"
     var fp: String?
     var extra = ""
-    /// A pairing code (version 2): no token inside, the phone asks the server for one.
-    var pairing = false
+
+    var deviceID: DeviceID { try! DeviceID(rawBytes: device) }
+    var deviceHex: String { device.map { String(format: "%02x", $0) }.joined() }
+
+    /// SPEC 6.4: the first 8 bytes of SHA-256( u16be len(url) | url | inbox_pub | device_id | k_auth | u16be len(label) | label ).
+    var fingerprint: String {
+        var d = Data()
+        func field(_ s: String) { let b = Array(s.utf8); d.append(contentsOf: [UInt8(b.count >> 8), UInt8(b.count & 0xFF)]); d.append(contentsOf: b) }
+        field(url); d.append(contentsOf: pub); d.append(contentsOf: device); d.append(contentsOf: auth); field(label)
+        return SHA256.hash(data: d).prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
 
     func json() -> String {
-        let f = fp ?? fingerprint(pub)
-        let tok = pairing ? "" : #""token":"\#(token)","#
-        return #"{"v":\#(pairing ? 2 : version),"url":"\#(url)","inbox_pub":"\#(Data(pub).base64EncodedString())","k_auth":"\#(Data(auth).base64EncodedString())",\#(tok)"label":"\#(label)","fp":"\#(f)"\#(extra)}"#
+        #"{"v":\#(version),"url":"\#(url)","inbox_pub":"\#(Data(pub).base64EncodedString())","device_id":"\#(deviceHex)","k_auth":"\#(Data(auth).base64EncodedString())","label":"\#(label)","fp":"\#(fp ?? fingerprint)"\#(extra)}"#
     }
-    func payload() -> String { (pairing ? SenderPayload.pairPrefix : SenderPayload.prefix) + b64url(Data(json().utf8)) }
+    func payload() -> String { prefix + b64url(Data(json().utf8)) }
 }
 
 func pairing(_ f: Fixture = Fixture()) throws -> Pairing {
     let p = try SenderPayload.parse(f.payload())
-    return Pairing(server: p.server, label: p.label, fingerprint: p.fingerprint, inboxPub: p.inboxPub, kAuth: p.kAuth, token: p.token!)
+    return Pairing(server: p.server, label: p.label, fingerprint: p.fingerprint, deviceID: p.deviceID, inboxPub: p.inboxPub, kAuth: p.kAuth, token: testToken)
 }
 
 /// Pseudo-random bytes, repeatable.

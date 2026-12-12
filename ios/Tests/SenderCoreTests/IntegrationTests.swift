@@ -17,7 +17,6 @@ final class Env: @unchecked Sendable {
     let uploadToken: String
     let pullTokenFile: URL
     var ownerToken: String { (try? String(contentsOf: pullTokenFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
-    let tokensLine: String
 
     init?(pairing wantsPairing: Bool = false) throws {
         guard let b = ProcessInfo.processInfo.environment["NDES_TEST_BIN"] else { return nil }
@@ -28,15 +27,14 @@ final class Env: @unchecked Sendable {
         try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         port = Int.random(in: 20000..<40000)
         try Self.run(b + "/ndes", ["init", vault.path, "--passphrase-stdin", "--allow-weak-passphrase"], stdin: pass + "\n").ok()
-        let sc = try Self.run(b + "/ndes", ["sender-config", "--vault", vault.path, "--passphrase-stdin", "--server", "https://inbox.example.com", "--label", "iphone-1"], stdin: pass + "\n").ok()
-        var fields: [String: String] = [:]
-        for l in sc.out.split(separator: "\n") { let p = l.split(separator: ":", maxSplits: 1); if p.count == 2 { fields[String(p[0])] = p[1].trimmingCharacters(in: .whitespaces) } }
-        let payload = try SenderPayload.parse(fields["payload"]!)
-        // The same keys and token, but pointed at the loopback server (https is not available here).
+        // The Mac pairs the phone as a device (SPEC 6.4): a device record in the vault and an ndes-sender3: code.
+        let payload = try Self.deviceAdd(bin: b, vault: vault, pass: pass, label: "iphone-1")
+        // The phone's upload token, as the server would install it after approval.
+        uploadToken = b64url(Data((0..<32).map { _ in UInt8.random(in: 0...255) }))
+        let upHash = SHA256.hash(data: Data(uploadToken.utf8)).map { String(format: "%02x", $0) }.joined()
+        // The same device and keys, but pointed at the loopback server (https is not available here).
         pairing = Pairing(server: try ServerURL.parseForTests("http://127.0.0.1:\(port)"), label: payload.label, fingerprint: payload.fingerprint,
-                          inboxPub: payload.inboxPub, kAuth: payload.kAuth, token: payload.token!)
-        uploadToken = payload.token!
-        tokensLine = fields["token-line"]!
+                          deviceID: payload.deviceID, inboxPub: payload.inboxPub, kAuth: payload.kAuth, token: uploadToken)
         // A pull token for the Mac side.
         let mac = b64url(Data((0..<32).map { _ in UInt8.random(in: 0...255) }))
         pullTokenFile = dir.appendingPathComponent("mac.token")
@@ -44,7 +42,7 @@ final class Env: @unchecked Sendable {
         chmod(pullTokenFile.path, 0o600)
         let macHash = SHA256.hash(data: Data(mac.utf8)).map { String(format: "%02x", $0) }.joined()
         let tokensFile = dir.appendingPathComponent("tokens")
-        try Data((tokensLine + "\nboth mac " + macHash + "\n").utf8).write(to: tokensFile)
+        try Data(("upload iphone-1 " + upHash + "\nboth mac " + macHash + "\n").utf8).write(to: tokensFile)
         chmod(tokensFile.path, 0o600)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: b + "/ndesd")
@@ -59,7 +57,30 @@ final class Env: @unchecked Sendable {
         }
     }
 
-    deinit { server?.terminate(); server?.waitUntilExit(); try? FileManager.default.removeItem(at: dir) }
+    /// `ndes device add --json`: the phone's pairing code, parsed as the app parses a scanned one.
+    static func deviceAdd(bin: String, vault: URL, pass: String, label: String) throws -> SenderPayload {
+        let r = try run(bin + "/ndes", ["device", "add", "--vault", vault.path, "--passphrase-stdin", "--server", "https://inbox.example.com",
+                                        "--label", label, "--json"], stdin: pass + "\n").ok()
+        for line in r.out.split(separator: "\n") {
+            guard let o = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], o["type"] as? String == "payload" || o["payload"] != nil,
+                  let code = o["payload"] as? String else { continue }
+            let p = try SenderPayload.parse(code)
+            #expect(p.fingerprint == o["fp"] as? String && p.deviceID.hex == o["device_id"] as? String && p.label == label)
+            return p
+        }
+        throw NSError(domain: "device add", code: 1, userInfo: [NSLocalizedDescriptionKey: r.out + r.err])
+    }
+
+    deinit {
+        // A bounded wait: waitUntilExit() once hung a whole parallel test run here (a blocked cooperative thread).
+        if let s = server {
+            s.terminate()
+            let deadline = Date().addingTimeInterval(5)
+            while s.isRunning && Date() < deadline { usleep(20_000) }
+            if s.isRunning { kill(s.processIdentifier, SIGKILL) }
+        }
+        try? FileManager.default.removeItem(at: dir)
+    }
 
     static func connect(_ port: Int) throws -> Int32 {
         let s = socket(AF_INET, SOCK_STREAM, 0)
@@ -101,14 +122,13 @@ final class Env: @unchecked Sendable {
 }
 
 @Suite(.serialized) struct IntegrationTests {
-    /// A phone pairs by approval: a code on the phone, the same code for the owner, approve, token arrives once.
+    /// A phone pairs: the Mac's `ndes device add` code (device_id and sender key, no token), then the server's
+    /// approval flow (a code on the phone, the same code for the owner, approve, the upload token arrives once),
+    /// then the phone seals as that device, uploads, and the Mac's `ndes pull` ingests it under the device's label.
     @Test func aPhonePairsByApprovalAgainstARealServer() async throws {
         guard let env = try Env(pairing: true) else { return }
-        // The Mac makes a pairing code (no token inside).
-        let sc = try Env.run(env.bin + "/ndes", ["sender-config", "--pair", "--vault", env.vault.path, "--passphrase-stdin", "--server", "https://inbox.example.com", "--label", "iphone-x"], stdin: env.pass + "\n").ok()
-        let payloadLine = try #require(sc.out.split(separator: "\n").first { $0.hasPrefix("payload: ") }).dropFirst(9)
-        let payload = try SenderPayload.parse(String(payloadLine))
-        #expect(payload.token == nil && payload.label == "iphone-x")
+        let payload = try Env.deviceAdd(bin: env.bin, vault: env.vault, pass: env.pass, label: "iphone-x")
+        #expect(payload.label == "iphone-x" && payload.server.canonical == "https://inbox.example.com")
         let server = env.pairing.server   // the loopback address stands in for the https one
         guard case .success(let req) = await PairClient.request(server: server, label: payload.label) else { Issue.record("request refused"); return }
         #expect(req.code.count == 6)
@@ -134,10 +154,34 @@ final class Env: @unchecked Sendable {
         list.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         #expect(((try await URLSession.shared.data(for: list)).1 as! HTTPURLResponse).statusCode == 403)
         if case .success = await PairClient.status(server: server, request: req) { Issue.record("the token was released twice") }
-        // Save it like the app does, and the phone can seal and upload.
+        // Save it like the app does, and the phone can seal and upload as its own device.
         let store = PairingStore(directory: env.dir.appendingPathComponent("cfg"), secrets: MemorySecrets())
-        try store.save(payload.withToken(token))
-        #expect(store.load()?.token == token)
+        try store.save(payload, token: token)
+        let saved = try #require(store.load())
+        #expect(saved.token == token && saved.deviceID == payload.deviceID && saved.fingerprint == payload.fingerprint)
+        let outbox = try Outbox(directory: env.dir.appendingPathComponent("outbox"))
+        let item = try ShareSealer(pairing: saved, outbox: outbox, folder: "iPhone").seal(data: Data("paired by approval".utf8), suggestedName: "hello.txt")
+        let sealed = try Data(contentsOf: outbox.sealedURL(item.id))
+        #expect([UInt8](sealed[22..<38]) == payload.deviceID.rawBytes)
+        #expect(try await env.upload(item, outbox: outbox, token: token) == 201)
+        try Env.run(env.bin + "/ndes", ["pull", "--vault", env.vault.path, "--passphrase-stdin", "--server", server.canonical,
+                                         "--token-file", env.pullTokenFile.path], stdin: env.pass + "\n").ok()
+        let out = env.dir.appendingPathComponent("hello-out")
+        try env.ndes(["get", "Inbox/iphone-x/iPhone/hello.txt", "-o", out.path]).ok()
+        #expect(try Data(contentsOf: out) == Data("paired by approval".utf8))
+    }
+
+    /// A revoked device's files are refused by ingest and stay on the server.
+    @Test func aRevokedPhonesFilesAreNotIngested() async throws {
+        guard let env = try Env() else { return }
+        let outbox = try Outbox(directory: env.dir.appendingPathComponent("outbox"))
+        let item = try ShareSealer(pairing: env.pairing, outbox: outbox, folder: "iPhone").seal(data: Data("x".utf8), suggestedName: "x.txt")
+        #expect(try await env.upload(item, outbox: outbox) == 201)
+        try env.ndes(["device", "revoke", "iphone-1"]).ok()
+        _ = try Env.run(env.bin + "/ndes", ["pull", "--vault", env.vault.path, "--passphrase-stdin", "--server", "http://127.0.0.1:\(env.port)",
+                                             "--token-file", env.pullTokenFile.path], stdin: env.pass + "\n")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: env.inbox.path) == [item.id + ".inb"])
+        #expect(try env.ndes(["get", "Inbox/iphone-1/iPhone/x.txt", "-o", env.dir.appendingPathComponent("x-out").path]).status != 0)
     }
 
     @Test func swiftSealedFilesArePulledAndReadBackByteIdentical() async throws {
@@ -150,7 +194,7 @@ final class Env: @unchecked Sendable {
             let data = pattern(n, seed: UInt8(n % 251))
             try data.write(to: src)
             let item = try sealer.seal(fileAt: src, suggestedName: "f-\(n).bin")
-            expected["iPhone/f-\(n).bin"] = data
+            expected["Inbox/iphone-1/iPhone/f-\(n).bin"] = data
             let status = try await env.upload(item, outbox: outbox)
             #expect(status == 201, "size \(n)")
             #expect(outbox.item(item.id) == nil, "stored items leave the outbox")
@@ -163,7 +207,7 @@ final class Env: @unchecked Sendable {
         try pattern(777).write(to: src)
         let item = try sealer.seal(fileAt: src, suggestedName: "again.bin")
         #expect(try await env.upload(item, outbox: outbox) == 201)
-        expected["iPhone/again.bin"] = pattern(777)
+        expected["Inbox/iphone-1/iPhone/again.bin"] = pattern(777)
 
         // The Mac side pulls, ingests, and returns every file byte for byte.
         let pull = try Env.run(env.bin + "/ndes", ["pull", "--vault", env.vault.path, "--passphrase-stdin", "--server", "http://127.0.0.1:\(env.port)",
@@ -234,7 +278,7 @@ final class Env: @unchecked Sendable {
         try Env.run(env.bin + "/ndes", ["pull", "--vault", env.vault.path, "--passphrase-stdin", "--server", "http://127.0.0.1:\(env.port)",
                                          "--token-file", env.pullTokenFile.path], stdin: env.pass + "\n").ok()
         let out = env.dir.appendingPathComponent("big-out")
-        try env.ndes(["get", "iPhone/big.bin", "-o", out.path]).ok()
+        try env.ndes(["get", "Inbox/iphone-1/iPhone/big.bin", "-o", out.path]).ok()
         let sum = try Env.run("/usr/bin/shasum", ["-a", "256", out.path]).ok().out.split(separator: " ").first.map(String.init)
         let want = try Env.run("/usr/bin/shasum", ["-a", "256", src.path]).ok().out.split(separator: " ").first.map(String.init)
         #expect(sum == want && sum != nil)

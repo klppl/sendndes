@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 import Testing
@@ -44,7 +45,7 @@ struct Rig {
         outbox = try Outbox(directory: dir.appendingPathComponent("outbox"), now: { c.now })
         secrets = MemorySecrets()
         store = PairingStore(directory: dir.appendingPathComponent("config"), secrets: secrets)
-        if paired { try store.save(SenderPayload.parse(Fixture().payload())) }
+        if paired { try store.save(SenderPayload.parse(Fixture().payload()), token: testToken) }
         transport = FakeTransport()
         coordinator = UploadCoordinator(outbox: outbox, pairings: store, transport: transport, maxParallel: maxParallel)
     }
@@ -358,12 +359,16 @@ struct Rig {
     @Test func pairingRoundTripsAndRemoves() throws {
         let rig = try Rig(paired: false)
         #expect(rig.store.load() == nil)
-        try rig.store.save(SenderPayload.parse(Fixture().payload()))
+        try rig.store.save(SenderPayload.parse(Fixture().payload()), token: testToken)
         let p = try #require(rig.store.load())
         #expect(p.label == "iphone-1" && p.server.canonical == "https://inbox.example.com" && p.kAuth == Fixture().auth)
-        // Only the address, label and fingerprint are in the shared file; no secret.
+        #expect(p.deviceID == Fixture().deviceID && p.token == testToken && p.fingerprint == Fixture().fingerprint)
+        #expect(try rig.secrets.read(.deviceID) == Data(Fixture().device))
+        // Only the address, label and fingerprint are in the shared file; no secret, no device_id.
         let pub = try String(contentsOf: rig.dir.appendingPathComponent("config/pairing.json"), encoding: .utf8)
         #expect(!pub.contains(p.token) && !pub.contains(Data(p.kAuth).base64EncodedString()) && !pub.contains(Data(p.inboxPub).base64EncodedString()))
+        #expect(!pub.contains(Fixture().deviceHex))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: rig.dir.appendingPathComponent("config").path) == ["pairing.json"])
         try rig.store.remove()
         #expect(rig.store.load() == nil && rig.secrets.isEmpty)
         #expect(rig.store.publicInfo() == nil)
@@ -371,10 +376,17 @@ struct Rig {
 
     @Test func aPartialPairingIsNeverReturned() throws {
         let rig = try Rig(paired: false)
-        try rig.store.save(SenderPayload.parse(Fixture().payload()))
+        try rig.store.save(SenderPayload.parse(Fixture().payload()), token: testToken)
         try rig.secrets.write(.kAuth, Data(repeating: 1, count: 31))   // damaged
         #expect(rig.store.load() == nil)
+        // The right length but another key: the check value covers K_auth_d, so it is not this pairing.
         try rig.secrets.write(.kAuth, Data(repeating: 1, count: 32))
+        #expect(rig.store.load() == nil)
+        try rig.secrets.write(.kAuth, Data(Fixture().auth))
+        #expect(rig.store.load() != nil)
+        try rig.secrets.write(.deviceID, Data(repeating: 7, count: 16))   // another device_id
+        #expect(rig.store.load() == nil)
+        try rig.secrets.write(.deviceID, Data(Fixture().device))
         #expect(rig.store.load() != nil)
         try FileManager.default.removeItem(at: rig.dir.appendingPathComponent("config/pairing.json"))
         #expect(rig.store.load() == nil)
@@ -395,17 +407,92 @@ struct Rig {
         let keys = LockedKeys()
         let store = PairingStore(directory: dir, secrets: keys)
         #expect(store.state() == .notPaired)
-        try store.save(SenderPayload.parse(Fixture().payload()))
+        try store.save(SenderPayload.parse(Fixture().payload()), token: testToken)
         keys.locked = true
         #expect(store.state() == .keychainLocked)
         #expect(store.load() == nil)
         let info = try #require(store.loadUploadInfo(), "uploading needs only the address and the token")
-        #expect(info.server.canonical == "https://inbox.example.com" && info.fingerprint == fingerprint(Fixture().pub))
+        #expect(info.server.canonical == "https://inbox.example.com" && info.fingerprint == Fixture().fingerprint)
         keys.locked = false
         if case .paired = store.state() {} else { Issue.record("not paired after unlock") }
         // A check value that does not belong to the key is not a pairing.
-        try Data(#"{"url":"https://inbox.example.com","label":"x","fp":"00000000"}"#.utf8).write(to: dir.appendingPathComponent("pairing.json"))
+        try Data(#"{"url":"https://inbox.example.com","label":"x","fp":"0000000000000000"}"#.utf8).write(to: dir.appendingPathComponent("pairing.json"))
         #expect(store.state() == .notPaired)
+        // A locked Keychain is never a reason to throw a pairing away.
+        try store.save(SenderPayload.parse(Fixture().payload()), token: testToken)
+        keys.locked = true
+        #expect(!store.discardUnusable() && store.publicInfo() != nil)
+        keys.locked = false
+        #expect(store.load() != nil)
+    }
+
+    /// Pairing again replaces the old identity completely: the old token, device_id and sender key are gone, and
+    /// nothing of the old pairing can be read back, even if the new save stops half way.
+    @Test func rePairingWipesTheOldIdentity() throws {
+        let rig = try Rig(paired: false)
+        try rig.store.save(SenderPayload.parse(Fixture().payload()), token: testToken)
+        let old = try #require(rig.store.load())
+        var g = Fixture(); g.url = "https://other.example.org"; g.label = "phone-b"
+        g.device = (0..<16).map { UInt8($0 + 1) }; g.auth = (0..<32).map { UInt8($0 + 100) }; g.pub = (0..<32).map { UInt8(90 - $0) }
+        let newToken = String(repeating: "N", count: 43)
+        try rig.store.save(SenderPayload.parse(g.payload()), token: newToken)
+        let p = try #require(rig.store.load())
+        #expect(p.deviceID == g.deviceID && p.kAuth == g.auth && p.inboxPub == g.pub && p.token == newToken)
+        #expect(p.server.canonical == "https://other.example.org" && p.label == "phone-b" && p.fingerprint == g.fingerprint)
+        for item in SecretItem.allCases {
+            let v = try #require(try rig.secrets.read(item))
+            #expect(v != Data(old.token.utf8) && v != Data(old.kAuth) && v != Data(old.deviceID.rawBytes) && v != Data(old.inboxPub), "\(item)")
+        }
+
+        // A save that fails half way (the Keychain refuses the sender key) leaves no pairing and no old secret.
+        final class FailingSecrets: SecretStoring, @unchecked Sendable {
+            let inner = MemorySecrets()
+            var failOn: SecretItem?
+            func read(_ item: SecretItem) throws -> Data? { try inner.read(item) }
+            func write(_ item: SecretItem, _ data: Data) throws {
+                if item == failOn { throw SecretStoreError(status: -1) }
+                try inner.write(item, data)
+            }
+            func deleteAll() throws { try inner.deleteAll() }
+        }
+        let keys = FailingSecrets()
+        let store = PairingStore(directory: tempDir("repair"), secrets: keys)
+        try store.save(SenderPayload.parse(Fixture().payload()), token: testToken)
+        keys.failOn = .kAuth
+        #expect(throws: SecretStoreError.self) { try store.save(SenderPayload.parse(g.payload()), token: newToken) }
+        #expect(store.load() == nil && store.publicInfo() == nil)
+        #expect(try keys.read(.kAuth) == nil && keys.read(.token) == Data(newToken.utf8))
+        #expect(try keys.read(.deviceID) == Data(g.device), "the old device_id is gone")
+    }
+
+    /// A pairing saved by an older app version (no device_id, the 8-character check value over inbox_pub only)
+    /// is not migrated: it is discarded and the person pairs again.
+    @Test func anOldStoredPairingIsDiscarded() throws {
+        let rig = try Rig(paired: false)
+        let cfg = rig.dir.appendingPathComponent("config")
+        try FileManager.default.createDirectory(at: cfg, withIntermediateDirectories: true)
+        let f = Fixture()
+        let oldFP = SHA256.hash(data: Data(f.pub)).prefix(4).map { String(format: "%02x", $0) }.joined()
+        try Data(#"{"url":"https://inbox.example.com","label":"iphone-1","fp":"\#(oldFP)"}"#.utf8).write(to: cfg.appendingPathComponent("pairing.json"))
+        try rig.secrets.write(.token, Data(testToken.utf8))
+        try rig.secrets.write(.kAuth, Data(f.auth))
+        try rig.secrets.write(.inboxPub, Data(f.pub))
+        #expect(rig.store.state() == .notPaired && rig.store.load() == nil && rig.store.loadUploadInfo() == nil)
+        #expect(rig.store.discardUnusable())
+        #expect(rig.secrets.isEmpty && rig.store.publicInfo() == nil)
+        #expect(!rig.store.discardUnusable(), "nothing left to discard")
+        // A good pairing is never discarded.
+        try rig.store.save(SenderPayload.parse(f.payload()), token: testToken)
+        #expect(!rig.store.discardUnusable() && rig.store.load() != nil)
+    }
+
+    /// Unpairing removes every secret, the device_id and the saved address.
+    @Test func unpairWipesEverything() throws {
+        let rig = try Rig(paired: false)
+        try rig.store.save(SenderPayload.parse(Fixture().payload()), token: testToken)
+        try rig.store.remove()
+        #expect(rig.secrets.isEmpty && rig.store.publicInfo() == nil && rig.store.loadUploadInfo() == nil)
+        #expect(SecretItem.allCases.allSatisfy { (try? rig.secrets.read($0)) == nil })
     }
 
     @Test func printingAPairingNeverShowsASecret() throws {
@@ -417,6 +504,7 @@ struct Rig {
     @Test func keychainAttributesAreAsDecided() {
         #expect(KeychainSecrets.accessibility(for: .token) == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly)
         #expect(KeychainSecrets.accessibility(for: .kAuth) == kSecAttrAccessibleWhenUnlockedThisDeviceOnly)
+        #expect(KeychainSecrets.accessibility(for: .deviceID) == kSecAttrAccessibleWhenUnlockedThisDeviceOnly)
         #expect(KeychainSecrets.accessibility(for: .inboxPub) == kSecAttrAccessibleWhenUnlockedThisDeviceOnly)
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import NdesCore
 import Testing
 @testable import SenderCore
 
@@ -8,100 +9,93 @@ import Testing
         let p = try SenderPayload.parse(f.payload())
         #expect(p.server.canonical == "https://inbox.example.com")
         #expect(p.label == "iphone-1")
-        #expect(p.fingerprint == fingerprint(f.pub))
-        #expect(p.inboxPub == f.pub && p.kAuth == f.auth && p.token == f.token)
-        #expect("\(p)".contains("iphone-1") && !"\(p)".contains(f.token))
+        #expect(p.fingerprint == f.fingerprint && p.fingerprint.count == 16)
+        #expect(p.spacedFingerprint.split(separator: " ").count == 4 && p.spacedFingerprint.replacingOccurrences(of: " ", with: "") == p.fingerprint)
+        #expect(p.deviceID == f.deviceID && p.inboxPub == f.pub && p.kAuth == f.auth)
+        // The same as NdesCore's own payload of these fields.
+        let core = try PairingPayload(url: f.url, inboxPub: f.pub, deviceID: f.deviceID, kAuth: f.auth, label: f.label)
+        #expect(core.serialized() == f.payload() && core.fingerprint == f.fingerprint)
+        // Printing it never shows the sender key.
+        let text = "\(p) \(String(reflecting: p))"
+        #expect(text.contains("iphone-1") && text.contains(f.deviceHex) && !text.contains(Data(f.auth).base64EncodedString()))
     }
 
-    @Test func pairingCodeHasNoToken() throws {
-        var f = Fixture(); f.pairing = true
-        let p = try SenderPayload.parse(f.payload())
-        #expect(p.token == nil && p.server.canonical == "https://inbox.example.com" && p.fingerprint == fingerprint(f.pub))
-        let withTok = p.withToken("t" + String(repeating: "x", count: 42))
-        #expect(withTok.token?.count == 43 && withTok.inboxPub == p.inboxPub)
-        // A version 2 code that smuggles a token, a version 1 code without one, and mismatched prefix and version.
-        var smuggled = f; smuggled.extra = #","token":"\#(f.token)""#
-        #expect(throws: SenderPayload.Failure.badJSON) { _ = try SenderPayload.parse(smuggled.payload()) }
-        let v1WithoutToken = SenderPayload.prefix + b64url(Data(f.json().replacingOccurrences(of: #""v":2"#, with: #""v":1"#).utf8))
-        #expect(throws: SenderPayload.Failure.badJSON) { _ = try SenderPayload.parse(v1WithoutToken) }
-        let v2Prefix1Json = SenderPayload.pairPrefix + b64url(Data(Fixture().json().utf8))
-        #expect(throws: SenderPayload.Failure.self) { _ = try SenderPayload.parse(v2Prefix1Json) }
-        // The same URL, address-check and fingerprint rules apply.
-        var bad = f; bad.url = "http://inbox.example.com"
-        #expect(throws: SenderPayload.Failure.badURL(.notHTTPS)) { _ = try SenderPayload.parse(bad.payload()) }
-        bad = f; bad.fp = "00000000"
-        #expect(throws: SenderPayload.Failure.fingerprintMismatch) { _ = try SenderPayload.parse(bad.payload()) }
-        // The store refuses to save a code that has no token yet.
-        let store = PairingStore(directory: tempDir("v2"), secrets: MemorySecrets())
-        #expect(throws: SecretStoreError.self) { try store.save(p) }
-        try store.save(withTok)
-        #expect(store.load()?.token == withTok.token)
-    }
-
-    @Test func rejectsWrongPrefixAndEncodings() {
-        let good = Fixture().payload()
-        for bad in ["", "ndes-sender2:" + good.dropFirst(13), "NDES-SENDER1:" + good.dropFirst(13), " " + good, good + "\n", good + "=",
-                    "ndes-sender1:", "ndes-sender1:!!!!", "ndes-sender1:abcde", String(good.dropLast())] {
-            #expect(throws: SenderPayload.Failure.self, "\(bad.prefix(30))") { _ = try SenderPayload.parse(bad) }
+    /// Only `ndes-sender3:` is a pairing code. The old codes (with a token from the Mac, or without a device key)
+    /// are refused, whatever they hold.
+    @Test func wrongPrefixIsNotAPairingCode() throws {
+        let f = Fixture()
+        for prefix in ["ndes-sender1:", "ndes-sender2:", "ndes-sender:", "NDES-SENDER3:", "ndes-sender4:", " ndes-sender3:", ""] {
+            var g = f; g.prefix = prefix
+            #expect(throws: SenderPayload.Failure.notAPairingCode, "\(prefix)") { _ = try SenderPayload.parse(g.payload()) }
         }
-        // Standard base64 characters are not base64url.
-        let std = SenderPayload.prefix + Data(Fixture().json().utf8).base64EncodedString()
-        if std.contains("+") || std.contains("/") || std.contains("=") {
-            #expect(throws: SenderPayload.Failure.self) { _ = try SenderPayload.parse(std) }
-        }
+        // An old version 2 code, as the previous app accepted it.
+        let v2 = #"{"v":2,"url":"https://inbox.example.com","inbox_pub":"\#(Data(f.pub).base64EncodedString())","k_auth":"\#(Data(f.auth).base64EncodedString())","label":"iphone-1","fp":"00000000"}"#
+        #expect(throws: SenderPayload.Failure.notAPairingCode) { _ = try SenderPayload.parse("ndes-sender2:" + b64url(Data(v2.utf8))) }
+        #expect(throws: SenderPayload.Failure.damaged) { _ = try SenderPayload.parse("ndes-sender3:" + b64url(Data(v2.utf8))) }
+        var g = f; g.version = 2
+        #expect(throws: SenderPayload.Failure.unsupportedVersion) { _ = try SenderPayload.parse(g.payload()) }
     }
 
-    @Test func rejectsOversized() {
-        let big = SenderPayload.prefix + String(repeating: "A", count: SenderLimits.maxPayloadCharacters)
-        #expect(throws: SenderPayload.Failure.tooLarge) { _ = try SenderPayload.parse(big) }
-        var f = Fixture(); f.label = String(repeating: "x", count: 5000)
-        #expect(throws: SenderPayload.Failure.self) { _ = try SenderPayload.parse(f.payload()) }
+    @Test func fingerprintMismatchIsRefused() {
+        var f = Fixture(); f.fp = String(repeating: "0", count: 16)
+        #expect(throws: SenderPayload.Failure.fingerprintMismatch) { _ = try SenderPayload.parse(f.payload()) }
+        // A changed field under the original fingerprint: every field is covered.
+        let fp = Fixture().fingerprint
+        var g = Fixture(); g.fp = fp; g.device[0] ^= 1
+        #expect(throws: SenderPayload.Failure.fingerprintMismatch) { _ = try SenderPayload.parse(g.payload()) }
+        g = Fixture(); g.fp = fp; g.auth[31] ^= 1
+        #expect(throws: SenderPayload.Failure.fingerprintMismatch) { _ = try SenderPayload.parse(g.payload()) }
+        g = Fixture(); g.fp = fp; g.url = "https://evil.example.com"
+        #expect(throws: SenderPayload.Failure.fingerprintMismatch) { _ = try SenderPayload.parse(g.payload()) }
+        g = Fixture(); g.fp = fp; g.label = "iphone-2"
+        #expect(throws: SenderPayload.Failure.fingerprintMismatch) { _ = try SenderPayload.parse(g.payload()) }
+        g = Fixture(); g.fp = "ABCDEF0123456789"
+        #expect(throws: SenderPayload.Failure.damaged) { _ = try SenderPayload.parse(g.payload()) }
+        g = Fixture(); g.fp = String(fp.prefix(8))   // the old 32-bit check value
+        #expect(throws: SenderPayload.Failure.damaged) { _ = try SenderPayload.parse(g.payload()) }
     }
 
-    @Test func rejectsBadFields() {
-        func fails(_ f: Fixture, _ expect: SenderPayload.Failure? = nil, _ line: Int = #line) {
-            do { _ = try SenderPayload.parse(f.payload()); Issue.record("accepted at line \(line)") }
-            catch let e as SenderPayload.Failure { if let expect { #expect(e == expect, "line \(line)") } }
+    @Test func serverAddressRules() {
+        func fails(_ url: String, _ expect: SenderPayload.Failure, _ line: Int = #line) {
+            var f = Fixture(); f.url = url
+            do { _ = try SenderPayload.parse(f.payload()); Issue.record("accepted \(url) at line \(line)") }
+            catch let e as SenderPayload.Failure { #expect(e == expect, "\(url): \(e)") }
             catch { Issue.record("wrong error \(error)") }
         }
-        var f = Fixture(); f.version = 2; fails(f, .unsupportedVersion)
-        f = Fixture(); f.version = 0; fails(f, .unsupportedVersion)
-        f = Fixture(); f.url = "http://inbox.example.com"; fails(f, .badURL(.notHTTPS))
-        f = Fixture(); f.url = "https://u:p@inbox.example.com"; fails(f, .badURL(.hasUserInfo))
-        f = Fixture(); f.url = "https://192.168.1.5"; fails(f, .badURL(.ipLiteral))
-        f = Fixture(); f.fp = "00000000"; fails(f, .fingerprintMismatch)
-        f = Fixture(); f.fp = "ABCDEF01"; fails(f, .badField("fp"))
-        f = Fixture(); f.fp = "abc"; fails(f, .badField("fp"))
-        f = Fixture(); f.pub = [UInt8](repeating: 0, count: 32); fails(f, .badField("inbox_pub"))
-        f = Fixture(); f.auth = [UInt8](repeating: 0, count: 32); fails(f, .badField("k_auth"))
-        f = Fixture(); f.token = "short"; fails(f, .badField("token"))
-        f = Fixture(); f.token = String(repeating: "a", count: 42); fails(f, .badField("token"))
-        f = Fixture(); f.token = String(repeating: "a", count: 42) + "+"; fails(f, .badField("token"))
-        f = Fixture(); f.label = ""; fails(f, .badField("label"))
-        f = Fixture(); f.label = "has space"; fails(f, .badField("label"))
-        f = Fixture(); f.label = String(repeating: "l", count: 33); fails(f, .badField("label"))
-        f = Fixture(); f.extra = #","extra":"x""#; fails(f, .badJSON)
+        fails("http://inbox.example.com", .badURL(.notHTTPS))
+        fails("http://127.0.0.1:8485", .badURL(.notHTTPS))
+        fails("https://u:p@inbox.example.com", .badURL(.hasUserInfo))
+        fails("https://192.168.1.5", .badURL(.ipLiteral))
+        fails("https://inbox.example.com/api", .badURL(.hasPathQueryOrFragment))
+        // Not the canonical form the Mac writes, though the phone would read the address the same way.
+        fails("https://Inbox.Example.com", .badURL(.malformed))
+        fails("https://inbox.example.com/", .badURL(.malformed))
+        // A code made without --server gives the phone nowhere to send to.
+        fails("", .noServer)
+        // Loopback http only through the test-only door.
+        var f = Fixture(); f.url = "http://127.0.0.1:8485"
+        #expect(throws: SenderPayload.Failure.badURL(.notHTTPS)) { _ = try SenderPayload.parse(f.payload()) }
+        #expect((try? SenderPayload.parseForTests(f.payload()))?.server.canonical == "http://127.0.0.1:8485")
     }
 
-    @Test func rejectsStructuralJSONProblems() {
-        func enc(_ json: String) -> String { SenderPayload.prefix + b64url(Data(json.utf8)) }
-        let f = Fixture()
-        let j = f.json()
-        // A duplicate key (the last one would win in a lenient parser).
-        #expect(throws: SenderPayload.Failure.badJSON) { _ = try SenderPayload.parse(enc(String(j.dropLast()) + #","token":"another""# + "}")) }
-        for (n, bad) in ["", "{}", "[]", "null", j + " ", " " + j, j + "x", String(j.dropLast()), j.replacingOccurrences(of: #""v":1"#, with: #""v":"1""#),
-                    j.replacingOccurrences(of: #""v":1"#, with: #""v":1.0"#), j.replacingOccurrences(of: #""v":1"#, with: #""v":01"#),
-                    j.replacingOccurrences(of: "iphone-1", with: "iph" + String(UnicodeScalar(92)) + "u006fne-1"),
-                    j.replacingOccurrences(of: #""v":1"#, with: #""v":1e0"#), j.replacingOccurrences(of: #"{"#, with: #"{ "#)].enumerated().map({ ($0.offset, $0.element) }) {
-            #expect(throws: SenderPayload.Failure.self, "case \(n)") { _ = try SenderPayload.parse(enc(bad)) }
+    @Test func rejectsDamagedCodes() {
+        let good = Fixture().payload()
+        for bad in [" " + good, good + "\n", good + "=", "ndes-sender3:", "ndes-sender3:!!!!", "ndes-sender3:abcde", String(good.dropLast())] {
+            #expect(throws: SenderPayload.Failure.self, "\(bad.prefix(30))") { _ = try SenderPayload.parse(bad) }
         }
-        // Invalid UTF-8 inside a string.
-        var raw = Array(j.utf8)
-        if let i = raw.firstIndex(of: UInt8(ascii: "i")) { raw[i] = 0xFF }
-        #expect(throws: SenderPayload.Failure.self) { _ = try SenderPayload.parse(SenderPayload.prefix + b64url(Data(raw))) }
+        let big = PairingPayload.prefix + String(repeating: "A", count: PairingPayload.maxCharacters)
+        #expect(throws: SenderPayload.Failure.tooLarge) { _ = try SenderPayload.parse(big) }
+        var f = Fixture(); f.extra = #","token":"\#(testToken)""#
+        #expect(throws: SenderPayload.Failure.damaged) { _ = try SenderPayload.parse(f.payload()) }
+        f = Fixture(); f.label = "has space"
+        #expect(throws: SenderPayload.Failure.damaged) { _ = try SenderPayload.parse(f.payload()) }
+        f = Fixture(); f.auth = [UInt8](repeating: 0, count: 32)
+        #expect(throws: SenderPayload.Failure.damaged) { _ = try SenderPayload.parse(f.payload()) }
+        f = Fixture(); f.device = [UInt8](repeating: 1, count: 15)
+        #expect(throws: SenderPayload.Failure.damaged) { _ = try SenderPayload.parse(f.payload()) }
     }
 
-    /// Mutations of a valid payload never crash, and anything accepted is one of the fields' valid forms.
+    /// Mutations of a valid code never crash, and anything accepted is a complete, verified code.
     @Test func fuzz() {
         let good = Array(Fixture().payload().utf8)
         var rng = SystemRandomNumberGenerator()
@@ -117,7 +111,7 @@ import Testing
             }
             if let s = String(bytes: m, encoding: .utf8), let p = try? SenderPayload.parse(s) {
                 accepted += 1
-                #expect(p.server.canonical.hasPrefix("https://") && (p.token?.count ?? 0) >= 43 && p.fingerprint.count == 8)
+                #expect(p.server.canonical.hasPrefix("https://") && p.fingerprint.count == 16)
             }
         }
         #expect(accepted < 20_000)

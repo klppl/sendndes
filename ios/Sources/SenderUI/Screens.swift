@@ -82,10 +82,10 @@ struct ConfirmView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     row("Server", payload.server.canonical.replacingOccurrences(of: "https://", with: ""))
                     row("Device name", payload.label)
-                    row("Check value", payload.fingerprint, mono: true)
+                    row("Check value", payload.spacedFingerprint, mono: true)
                 }
                 .padding(16).frame(maxWidth: .infinity, alignment: .leading).sticker(radius: 16, shadow: 3)
-                Note(text: "The check value must be the same as the one on your Mac's screen. If it is not, or you did not just scan your own code, cancel.")
+                Note(text: "The check value must be the same as the one on your Mac's screen. If it is not, or you did not just scan your own code, cancel. Pairing replaces anything this phone was paired with before.")
                 HStack(spacing: 12) {
                     Button("Cancel") { model.cancelPairing() }.buttonStyle(.chunky)
                     Button("Pair") { model.confirm(payload) }.buttonStyle(.chunkyPrimary)
@@ -170,7 +170,7 @@ struct HomeView: View {
             HStack {
                 Text("Connection").label(.headline, weight: .bold).foregroundStyle(Theme.ink)
                 Spacer()
-                if let p = model.pairedInfo { Pill(text: "check " + p.fp, icon: "checkmark.seal.fill", tint: Theme.mint) }
+                if let p = model.pairedInfo { Pill(text: "check " + SenderPayload.spaced(p.fp), icon: "checkmark.seal.fill", tint: Theme.mint) }
             }
             if model.keychainLocked { Banner(kind: .info, text: "Unlock your phone to use the keys. Files already waiting keep sending.") }
             if let r = model.pingResult { Banner(kind: r.ok ? .success : .error, text: r.text) }
@@ -294,7 +294,7 @@ struct SettingsView: View {
                     if let p = model.pairedInfo {
                         LabeledContent("Server", value: p.url.replacingOccurrences(of: "https://", with: ""))
                         LabeledContent("Device name", value: p.label)
-                        LabeledContent("Check value", value: p.fp)
+                        LabeledContent("Check value", value: SenderPayload.spaced(p.fp))
                     }
                     Button("Pair again…") { dismiss(); model.beginScanning() }
                     Button("Remove configuration", role: .destructive) { confirmRemove = true }

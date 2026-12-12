@@ -6,8 +6,9 @@
 #   scripts/build-ios.sh install    builds, signs with your team and installs on a connected iPhone; needs Xcode, not Go
 #
 # test:
-#   1. builds ndes and ndesd into build/test-bin and runs the SenderCore tests on macOS (`swift test`), including the
-#      tests that seal on the "phone", upload to a real ndesd on loopback and read the files back with ndes;
+#   1. builds ndes (test KDF cost) and ndesd into build/test-bin and runs the SenderCore tests on macOS (`swift test`),
+#      including the tests that pair with `ndes device add` and the server's approval flow, seal on the "phone" as
+#      that device, upload to a real ndesd on loopback and read the files back with ndes;
 #   2. builds the app and the share extension entry points for the generic iOS Simulator and the generic iOS device
 #      with CODE_SIGNING_ALLOWED=NO (Swift package targets: no XcodeGen needed);
 #   3. if XcodeGen is installed, also generates the Xcode project and builds it unsigned.
@@ -24,7 +25,7 @@ LOGS="$ROOT/build/ios-logs"
 mkdir -p "$LOGS"
 
 usage() {
-	sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() { # message, then the fix
@@ -62,7 +63,9 @@ cmd_test() {
 	need_xcode
 	export GOTOOLCHAIN=local CGO_ENABLED=0
 	mkdir -p build/test-bin
-	go build -trimpath -o build/test-bin/ndes ./cmd/ndes
+	# ndes_testkdf: the test vaults use the cheapest Argon2id cost the test floor allows (64 MiB), not 1 GiB per
+	# unlock. This ndes is only for the tests; release builds never set the tag.
+	go build -trimpath -tags ndes_testkdf -o build/test-bin/ndes ./cmd/ndes
 	go build -trimpath -o build/test-bin/ndesd ./cmd/ndesd
 
 	echo "== SenderCore tests (macOS)"

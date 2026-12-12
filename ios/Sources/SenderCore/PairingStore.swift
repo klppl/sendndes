@@ -1,17 +1,26 @@
 import CryptoKit
 import Foundation
+import NdesCore
 
 /// The paired configuration: what is not secret (address, label, fingerprint) lives in the shared container,
-/// the secrets in the Keychain. Both the app and the share extension read it; only the app writes it.
+/// the secrets and this phone's device_id in the Keychain. Both the app and the share extension read it; only the
+/// app writes it.
 public struct Pairing: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
-    public var description: String { "Pairing(\(server.host), \(label), check \(fingerprint))" }
+    public var description: String { "Pairing(\(server.host), \(label), device \(deviceID.hex), check \(fingerprint))" }
     public var debugDescription: String { description }
     public let server: ServerURL
     public let label: String
+    /// The pairing code's fingerprint (16 hex), over the address, inbox_pub, device_id, K_auth_d and label.
     public let fingerprint: String
+    /// This phone's device_id: every file it seals carries it, and the vault knows the device by it.
+    public let deviceID: DeviceID
     public let inboxPub: [UInt8]
+    /// This phone's own sender key K_auth_d.
     public let kAuth: [UInt8]
     public let token: String
+
+    /// The sealer for this phone: it seals every file as this device.
+    public func makeSealer() -> InboxSealer { InboxSealer(inboxPub: inboxPub, deviceID: deviceID, kAuthBytes: kAuth) }
 }
 
 public struct PublicPairing: Codable, Equatable, Sendable {
@@ -34,15 +43,19 @@ public final class PairingStore: @unchecked Sendable {
 
     private var publicURL: URL { directory.appendingPathComponent(Self.fileName) }
 
-    public func save(_ p: SenderPayload) throws {
-        guard let token = p.token else { throw SecretStoreError(status: -50) }   // a pairing code has no token yet
+    /// Saves a pairing with the upload token the server gave this phone. It replaces whatever was paired before
+    /// completely: the old token, device_id and sender key are deleted first, so nothing of the old identity is left.
+    public func save(_ p: SenderPayload, token: String) throws {
+        guard !token.isEmpty else { throw SecretStoreError(status: -50) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // Class C (afterFirstUnlock): background URLSession uploads must traverse config/ to read pairing.json while locked.
         try files.protect(directory, level: .afterFirstUnlock)
-        // The saved address and check value go last: a failure half way leaves a pairing `state()` rejects
-        // (the check value must match the key), never new keys with an old address.
+        // The saved address and check value go first out and last in: a failure half way leaves a pairing `state()`
+        // rejects (the check value must match every saved field), never new keys with an old address.
         try? FileManager.default.removeItem(at: publicURL)
+        try secrets.deleteAll()
         try secrets.write(.token, Data(token.utf8))
+        try secrets.write(.deviceID, Data(p.deviceID.rawBytes))
         try secrets.write(.kAuth, Data(p.kAuth))
         try secrets.write(.inboxPub, Data(p.inboxPub))
         let pub = PublicPairing(url: p.server.canonical, label: p.label, fp: p.fingerprint)
@@ -57,26 +70,41 @@ public final class PairingStore: @unchecked Sendable {
         case paired(Pairing)
     }
 
-    /// The pairing state. A partial or damaged pairing counts as not paired; a locked Keychain is told apart.
+    /// The pairing state. A partial, damaged or old-format pairing counts as not paired; a locked Keychain is told apart.
     public func state() -> State {
         guard let data = try? files.read(from: publicURL, level: .afterFirstUnlock), let pub = try? JSONDecoder().decode(PublicPairing.self, from: data),
-              let server = try? ServerURL.parse(pub.url) else { return .notPaired }
+              let server = try? ServerURL.parse(pub.url), server.canonical == pub.url else { return .notPaired }
         func read(_ i: SecretItem) -> (Data?, locked: Bool) {
             do { return (try secrets.read(i), false) }
             catch let e as SecretStoreError { return (nil, e.status == -25308 || e.status == -25293 || e.status == -25295) }
             catch { return (nil, false) }
         }
-        let (t, l1) = read(.token), (a, l2) = read(.kAuth), (k, l3) = read(.inboxPub)
-        if l1 || l2 || l3 { return .keychainLocked }
-        guard let t, let token = String(data: t, encoding: .utf8), let a, a.count == 32, let k, k.count == 32 else { return .notPaired }
-        // The saved check value must belong to the saved key.
-        guard PairingStore.fingerprint(of: [UInt8](k)) == pub.fp else { return .notPaired }
-        return .paired(Pairing(server: server, label: pub.label, fingerprint: pub.fp, inboxPub: [UInt8](k), kAuth: [UInt8](a), token: token))
+        let (t, l1) = read(.token), (d, l2) = read(.deviceID), (a, l3) = read(.kAuth), (k, l4) = read(.inboxPub)
+        if l1 || l2 || l3 || l4 { return .keychainLocked }
+        guard let t, let token = String(data: t, encoding: .utf8), !token.isEmpty, let d, let device = try? DeviceID(rawBytes: [UInt8](d)),
+              let a, a.count == 32, let k, k.count == 32 else { return .notPaired }
+        // The saved check value must belong to every saved field (SPEC 6.4): an old pairing, or keys from another
+        // pairing, never pass.
+        let fp = PairingStore.fingerprint(url: pub.url, inboxPub: [UInt8](k), deviceID: device, kAuth: [UInt8](a), label: pub.label)
+        guard fp == pub.fp else { return .notPaired }
+        return .paired(Pairing(server: server, label: pub.label, fingerprint: pub.fp, deviceID: device, inboxPub: [UInt8](k), kAuth: [UInt8](a), token: token))
     }
 
     public func load() -> Pairing? {
         if case .paired(let p) = state() { return p }
         return nil
+    }
+
+    /// Something is saved that `state()` does not accept (a pairing from an older version of the app, or one left
+    /// half written): it is deleted, and the person pairs again. A locked Keychain is not a reason. Returns whether
+    /// anything was discarded.
+    @discardableResult
+    public func discardUnusable() -> Bool {
+        guard state() == .notPaired else { return false }
+        let leftover = FileManager.default.fileExists(atPath: publicURL.path) || SecretItem.allCases.contains { (try? secrets.read($0)) != nil }
+        guard leftover else { return false }
+        try? remove()
+        return true
     }
 
     /// What an upload needs: the address, the token (readable after the first unlock) and the check value. Not the
@@ -85,13 +113,26 @@ public final class PairingStore: @unchecked Sendable {
 
     public func loadUploadInfo() -> UploadInfo? {
         guard let data = try? files.read(from: publicURL, level: .afterFirstUnlock), let pub = try? JSONDecoder().decode(PublicPairing.self, from: data),
-              let server = try? ServerURL.parse(pub.url),
-              let t = try? secrets.read(.token), let token = String(data: t, encoding: .utf8) else { return nil }
+              pub.fp.utf8.count == 16, let server = try? ServerURL.parse(pub.url), server.canonical == pub.url,
+              let t = try? secrets.read(.token), let token = String(data: t, encoding: .utf8), !token.isEmpty else { return nil }
         return UploadInfo(server: server, token: token, fingerprint: pub.fp)
     }
 
-    static func fingerprint(of pub: [UInt8]) -> String {
-        SHA256.hash(data: Data(pub)).prefix(4).map { String(format: "%02x", $0) }.joined()
+    /// SPEC 6.4: the first 8 bytes of SHA-256( u16be len(url) | url | inbox_pub | device_id | k_auth | u16be len(label) | label ),
+    /// lowercase hex. The same value as `PairingPayload.fingerprint`.
+    static func fingerprint(url: String, inboxPub: [UInt8], deviceID: DeviceID, kAuth: [UInt8], label: String) -> String {
+        var h = SHA256()
+        func field(_ s: String) {
+            let b = Array(s.utf8)
+            h.update(data: [UInt8(truncatingIfNeeded: b.count >> 8), UInt8(truncatingIfNeeded: b.count)])
+            h.update(data: b)
+        }
+        field(url)
+        h.update(data: inboxPub)
+        h.update(data: deviceID.rawBytes)
+        h.update(data: kAuth)
+        field(label)
+        return h.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
     public func publicInfo() -> PublicPairing? {
@@ -99,7 +140,7 @@ public final class PairingStore: @unchecked Sendable {
         return try? JSONDecoder().decode(PublicPairing.self, from: data)
     }
 
-    /// Removes the secrets and the saved address. The caller also clears the outbox and the history.
+    /// Removes the secrets, the device_id and the saved address. The caller also clears the outbox and the history.
     public func remove() throws {
         try secrets.deleteAll()
         try? FileManager.default.removeItem(at: publicURL)

@@ -50,6 +50,8 @@ public final class SenderModel {
 
     /// Reads the pairing again. A phone that is still locked (a background launch) is not "not paired".
     func reloadPairing() {
+        // A pairing saved by an older version, or left half written, is deleted: the person pairs again.
+        store.discardUnusable()
         pairedInfo = store.publicInfo()
         switch store.state() {
         case .paired(let p): pairing = p; keychainLocked = false
@@ -140,8 +142,10 @@ public final class SenderModel {
     private var pairTask: Task<Void, Never>?
     var pairPollInterval: TimeInterval = 2
 
-    /// A pairing code without a token: ask the server to connect this phone. The owner compares the code shown here
-    /// with the one on the Mac and approves; the token then arrives here and goes straight into the Keychain.
+    /// The code holds this phone's device_id and sender key but no server token: ask the server to connect this phone
+    /// as an upload-only device. The owner compares the six digits shown here with the ones on the Mac and approves;
+    /// the token then arrives here and goes straight into the Keychain with the rest of the pairing, replacing the
+    /// old one completely.
     func beginServerPairing(_ p: SenderPayload) {
         guard pairTask == nil else { return }
         screen = .waiting(code: "", host: p.server.host)
@@ -165,12 +169,17 @@ public final class SenderModel {
                 case .success(.approved(let token)):
                     guard let self else { return }
                     do {
-                        try self.store.save(p.withToken(token))
+                        try self.store.save(p, token: token)
                         self.reloadPairing()
                         self.pingResult = nil
                         self.screen = .home
                         self.startUploads()
-                    } catch { fail("The pairing could not be saved on this phone.") }
+                    } catch {
+                        // The old pairing was deleted before the new one was written: show what is left (nothing).
+                        try? self.store.remove()
+                        self.reloadPairing()
+                        fail("The pairing could not be saved on this phone. Scan the QR code again.")
+                    }
                     return
                 case .failure(let f):
                     if f == .unreachable || f == .busy { failures += 1; if failures < 5 { continue } }
@@ -187,26 +196,14 @@ public final class SenderModel {
         screen = pairedInfo == nil ? .welcome : .home
     }
 
-    public func confirm(_ p: SenderPayload) {
-        if p.token == nil { beginServerPairing(p); return }
-        do {
-            try store.save(p)
-            reloadPairing()
-            pingResult = nil
-            screen = .home
-            startUploads()
-        } catch {
-            pairingError = "The pairing could not be saved on this phone."
-            screen = .welcome
-        }
-    }
+    public func confirm(_ p: SenderPayload) { beginServerPairing(p) }
 
     static func message(for f: SenderPayload.Failure) -> String {
         switch f {
         case .notAPairingCode: return "That is not a send n*des pairing code."
-        case .tooLarge, .badEncoding, .badJSON: return "That pairing code is damaged. Make a new one on your Mac."
-        case .unsupportedVersion: return "This pairing code is from a newer version. Update send n*des."
-        case .badField, .fingerprintMismatch: return "That pairing code is damaged. Make a new one on your Mac."
+        case .tooLarge, .damaged, .fingerprintMismatch: return "That pairing code is damaged. Make a new one on your Mac."
+        case .unsupportedVersion: return "This pairing code is from another version. Update send n*des on the phone and the Mac."
+        case .noServer: return "That pairing code has no server address. On your Mac, set up the server first, then show the QR code again."
         case .badURL(let u):
             switch u {
             case .notHTTPS: return "The server address must start with https://. Set up https first (see the Cloudflare guide)."
