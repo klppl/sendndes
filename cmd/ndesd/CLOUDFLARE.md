@@ -1,5 +1,7 @@
 # ndesd behind a Cloudflare tunnel (phone uploads over https)
 
+**The recommended setup is Tailscale only** (`tailscale serve`, see [DEPLOY.md](DEPLOY.md#reaching-the-server-tailscale-first)): nothing is on the public internet. Use a tunnel only if phones must upload from outside the tailnet. Even then, ndesd refuses the owner endpoints (list, fetch, delete, wait, pairing approval, devices) to anything that comes through the tunnel, so your Mac keeps using Tailscale. Those paths open through the tunnel only with `NDESD_OWNER_VIA_PROXY=1`, and only do that behind Cloudflare Access with mTLS or a service token on them.
+
 Status: written 2026-10-22 from the code and from Cloudflare's published limits. **Not tested on a real tunnel, a real WAF or a real phone.** Everything marked "check" is something to confirm the first time you set it up.
 
 The picture: the phone seals a file on the device and uploads the ciphertext with `PUT https://inbox.example.com/inbox/<id>`. Cloudflare terminates TLS and forwards the request through `cloudflared` to `ndesd`, which listens only on loopback.
@@ -7,20 +9,20 @@ The picture: the phone seals a file on the device and uploads the ciphertext wit
 ## 1. What Cloudflare can and cannot see
 
 - Can see: the bearer token (it is in the `Authorization` header and TLS ends at Cloudflare), the file id in the URL, sizes, timing, and the phone's IP address.
-- Cannot see: names, folders, types or contents. Uploads from the app and the Mac app are sealed on the device, so the body is ciphertext; the metadata is inside it. Do not use the old server-side sealing endpoint (`PUT /inbox` with headers) through a proxy: there the plaintext would pass through Cloudflare.
-- Consequence: treat **every token that crosses Cloudflare as observable by Cloudflare**, including the Mac's `both` token if the Mac pulls or sends through the same hostname. Prefer to pull over Tailscale or loopback, or give the Mac its own hostname. Treat the **upload token as observable by Cloudflare**. That is why phones get `upload`-only tokens (they cannot read or delete anything) and why revoking a token is a one-line delete plus `systemctl reload ndesd`.
-- A leaked `k_auth` (it is in the QR payload, so only the phone has it) lets anyone who also has a token upload files that ingest accepts. It cannot be rotated in v1; see `SPEC.md` section 7.
+- Cannot see: names, folders, types or contents. Every upload is sealed on the device, so the body is ciphertext; the metadata is inside it. ndesd has no endpoint that takes a plain file.
+- Consequence: treat **every token that crosses Cloudflare as observable by Cloudflare**. That is why phones get `upload`-only tokens (they cannot read or delete anything), why the Mac's `both` token is refused through the tunnel by default, and why revoking a token is one click (or a one-line delete plus `systemctl reload ndesd`).
+- A phone's own `k_auth` (in its QR payload, never on the server) lets anyone who also has a token upload files that ingest accepts as from that phone. Revoke the device in the vault (Mac app) and on the server; see `SPEC.md` section 7.
 
 ## 2. Set it up
 
-1. Run `ndesd` bound to loopback in sealed-only mode (no key material on the server, see [DEPLOY.md](DEPLOY.md)):
+1. Run `ndesd` bound to loopback (no key material on the server, see [DEPLOY.md](DEPLOY.md)):
 
    ```
    ndesd --tokens-file /etc/ndesd/tokens --inbox /var/lib/ndesd/inbox \
-         --listen 127.0.0.1:8485 --client-ip-header CF-Connecting-IP
+         --listen 127.0.0.1:8485 --trusted-proxies 127.0.0.1,::1
    ```
 
-   `--client-ip-header` (in managed mode, `NDESD_CLIENT_IP_HEADER`) is honoured only when the TCP peer is loopback (that is `cloudflared` on the same host) and the header holds exactly one IP address. Without it every request arrives from 127.0.0.1, so all wrong-token attempts share one bucket (a valid token is never blocked by it, but you lose per-client limiting). **It does not work** when `cloudflared` runs in another container, on another host, or reaches `ndesd` through Docker port mapping: the peer `ndesd` sees is then not loopback, and the header is ignored on purpose. `X-Forwarded-For` is never used. Leave the flag off if you do not run a proxy on the same host.
+   `--trusted-proxies` (`NDESD_TRUSTED_PROXIES`) names the proxies whose forwarding headers ndesd believes: for a request from one of them it reads `X-Forwarded-For` right to left, skipping the listed proxies, or else `Cf-Connecting-Ip`, to find the client for the rate limits. List exactly the address `cloudflared` connects from: loopback on the same host, the Docker network (`172.16.0.0/12`) for a container, or its host's address. Without it every request counts as coming from the proxy, so all wrong-token attempts share one bucket (a valid token is never blocked by it, but you lose per-client limiting). A header from any other peer is ignored.
 2. Point a tunnel at it, in `cloudflared`'s config: `ingress: - hostname: inbox.example.com, service: http://127.0.0.1:8485` and a final `service: http_status:404`. Do not expose `ndesd` on a public port; the tunnel is the only way in.
 3. Pair a phone (Mac app, Settings > Devices, or `ndes sender-config --server https://inbox.example.com --label iphone-1`), add the printed line to `/etc/ndesd/tokens`, run `sudo systemctl reload ndesd`.
 4. Tokens must be random and at least 32 bytes. `sender-config` makes them with the system's secure random generator. Never reuse one token on two devices: you could not revoke one without the other.
@@ -31,7 +33,8 @@ With the Docker image (managed mode, the `docker-compose.yml` from the guide) yo
 
 - Point the tunnel at the sync port: `service: http://127.0.0.1:8485` if `cloudflared` runs on the host, or `service: http://ndesd:8485` if it runs as a container on the same Compose network.
 - On the setup page enter `https://inbox.example.com` as the address your devices use. The WAF rule in section 4 must cover `/v1/pair/` or pairing is blocked.
-- Either way the container sees the connection come from a Docker address, not loopback, so `NDESD_CLIENT_IP_HEADER` has no effect and all failed attempts share one bucket. That is acceptable for one owner; a valid token is never blocked by it.
+- The container sees the connection come from a Docker address. Tick "public tunnel" under Settings > Reachability on the admin page (or set `NDESD_TRUSTED_PROXIES=172.16.0.0/12`) so the rate limits count each phone, not the tunnel.
+- Pair the Mac over Tailscale or the local network: approving devices and pulling are refused through the tunnel.
 - The admin page is at `/admin` on the same port, so the tunnel reaches it too, but ndesd refuses it to public clients: Cloudflare reports their address, and only private and Tailscale clients get in. To use the admin page through the tunnel, first add a Cloudflare Access application for the path `inbox.example.com/admin`, then set `NDESD_ADMIN_BEHIND_PROXY=1`. Otherwise open it over Tailscale or an SSH tunnel.
 
 ## 3. Cloudflare limits that matter (checked against Cloudflare's documentation on 2026-10-22)
@@ -45,8 +48,8 @@ With the Docker image (managed mode, the `docker-compose.yml` from the guide) yo
 - **Bot Fight Mode, Super Bot Fight Mode, "I'm Under Attack", Managed Challenge rules and Browser Integrity Check can block or challenge the app** (it is a non-browser client that cannot solve a challenge). A challenged request shows up in the app as an unexpected non-2xx and the item stays "failed, retry later". Add a WAF custom rule that skips these for the upload paths only:
   - If: hostname equals `inbox.example.com` and ((method equals `PUT` and URI path starts with `/inbox/`) or (method equals `GET` and URI path equals `/v1/ping`) or (URI path starts with `/v1/pair/`))
   - Then: Skip, the managed rules, Super Bot Fight Mode and Browser Integrity Check.
-  `GET /inbox`, `GET /inbox/{id}` and `DELETE` stay under all your normal protections; they are for your Mac only.
-- **Cloudflare Access** in front of the whole hostname would block the phone unless you use an Access **service token** (two headers the app does not send). Not required and not supported by the app; put Access on the `/admin` path only.
+  `GET /inbox`, `GET /inbox/{id}`, `DELETE` and the owner's `/v1/` paths stay under all your normal protections; ndesd refuses them through the tunnel anyway unless `NDESD_OWNER_VIA_PROXY=1`.
+- **Cloudflare Access** in front of the whole hostname would block the phone unless you use an Access **service token** (two headers the app does not send). Put Access on `/admin`, and, if you set `NDESD_OWNER_VIA_PROXY=1`, on the owner paths (`/inbox` for GET and DELETE, `/v1/inbox/wait`, `/v1/devices`, `/v1/pair/open`, `/v1/pair/close`, `/v1/pair/pending`, `/v1/pair/*/approve`, `/v1/pair/*/deny`) with mTLS or a service token.
 - **Caching:** set a rule to bypass cache for the hostname. `ndesd` sends no cache headers on upload responses, and nothing here should ever be cached.
 - **Rate limiting at Cloudflare** is optional. If you add it, count by `CF-Connecting-IP` and leave generous room: a share of 20 files is 20 uploads.
 - **Do not turn on "Rocket Loader", "Auto Minify", HTML rewriting or "Email Obfuscation"** for this hostname; they rewrite responses. Response bodies here are tiny JSON.
@@ -57,10 +60,11 @@ With the Docker image (managed mode, the `docker-compose.yml` from the guide) yo
 
 - Add a phone: pair it, add its line, reload. Remove one: delete its line, reload. `journalctl -u ndesd` shows "tokens reloaded" or "reload failed, keeping the previous tokens: ..." (the message never contains a token or hash).
 - `curl -fsS -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $TOKEN" https://inbox.example.com/v1/ping` prints 204 for a valid token (any role) and 401 otherwise. The phone's "Test connection" does the same.
-- Pull on the Mac as before (`ndes pull`, or Check inbox in the app) with a token that has the role `pull` or `both`.
+- Pull on the Mac over Tailscale (`ndes pull`, or Check inbox in the app) with a token that has the role `pull` or `both`. Through the tunnel the pull gets 403 by design.
+- A file nobody pulls is deleted after 30 days (`NDESD_MAX_INBOX_AGE_DAYS`).
 - The inbox directory should only ever hold `.inb` files. `ndesd` writes nothing else besides `.ndes-*.part` files while an upload is in flight.
 
 ## 6. Not tested
 
-- A real `cloudflared` tunnel, a real WAF skip rule, a challenge page, a 524, a real 90 MiB upload through Cloudflare, and the behaviour of `CF-Connecting-IP` with a real tunnel (the code path is tested with synthetic requests only).
+- A real `cloudflared` tunnel, a real WAF skip rule, a challenge page, a 524, a real 90 MiB upload through Cloudflare, and the behaviour of `CF-Connecting-IP` and the owner-endpoint refusal with a real tunnel (the code paths are tested with synthetic requests only).
 - The 100 MB cap against a real sealed 90 MiB file (the numbers above come from reading the documentation and the padding rule, not from an upload).
