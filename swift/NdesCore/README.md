@@ -39,11 +39,11 @@ re-encrypt vectors from fixed values are compiled out.
 ## API outline
 
 - `VaultConfig.parse(_:)`, `serialized()`: strict vault.json, version 1 or 2
-  (`version`, `kdf`); `upgradeTarget(_:)` says whether a passphrase unlock
-  should rewrite it (SPEC 4.6).
+  (`version`, `kdf`); `upgradeTarget(_:)` says whether `upgrade-kdf` would
+  raise it (SPEC 4.6; never done without the user's say-so).
 - `Vault.unlock(vaultJSON:passphrase:)` / `(vaultJSON:passphraseUTF8:)`: runs
   Argon2id at the file's cost. `Vault.create(passphrase:kdf:)` and
-  `makeVaultJSON(passphrase:kdf:)` (passwd, recover, upgrade) also run it and
+  `makeVaultJSON(passphrase:kdf:)` (recover, upgrade) also run it and
   write version 2 (default `KDFParams.default`, t = 3, 1 GiB). Nothing else
   does.
 - `Vault(vk:vaultJSON:)`: raw VK, no Argon2 (File Provider via Keychain,
