@@ -82,15 +82,40 @@ public struct ShareSealer: Sendable {
         return (o1 || o2) ? nil : b
     }
 
-    public func seal(fileAt url: URL, suggestedName: String?, mime: String? = nil) throws -> SealedItem {
+    public func seal(fileAt url: URL, suggestedName: String?, mime: String? = nil, type: UTType? = nil) throws -> SealedItem {
         guard FileNames.validateFolder(folder) != nil else { throw SealError.badFolder }
         let (fd, cand) = try Self.inspect(url)
-        return try sealOpened(fd: fd, candidate: cand, url: url, suggestedName: suggestedName, mime: mime)
+        return try sealOpened(fd: fd, candidate: cand, url: url, suggestedName: suggestedName, mime: mime, itemType: type)
+    }
+
+    /// Seals in-memory data (such as shared text or a web link) directly via `DataInput` without
+    /// staging a plaintext copy on disk.
+    public func seal(data: Data, suggestedName: String?, mime: String? = nil, type: UTType? = nil) throws -> SealedItem {
+        guard let dir = FileNames.validateFolder(folder) else { throw SealError.badFolder }
+        let size = Int64(data.count)
+        guard size <= SenderLimits.maxFileBytes else { throw SealError.tooLarge(size) }
+
+        let ext = suggestedName.map { ($0 as NSString).pathExtension } ?? ""
+        let name = FileNames.sanitize(suggestedName, fallback: FileNames.fallbackName(now: now(), ext: ext))
+        let mimeType = mime ?? (ext.isEmpty ? nil : UTType(filenameExtension: ext)?.preferredMIMEType) ?? ""
+        let mtime = Int64(now().timeIntervalSince1970 * 1_000_000_000)
+
+        let meta: Metadata
+        do { meta = try Metadata(name: name, dir: dir, mtime: mtime, mime: mimeType, rev: 1, size: size) }
+        catch { throw SealError.sealingFailed }
+
+        let kind = ItemKind.infer(type: type, mime: mimeType, filename: name)
+        return try writeSealed(input: DataInput(data), metadata: meta, kind: kind, plaintextSize: size)
     }
 
     public struct ShareResult: Sendable {
         public let item: SealedItem
         public let metadata: MetadataScrubber.Status
+
+        public init(item: SealedItem, metadata: MetadataScrubber.Status) {
+            self.item = item
+            self.metadata = metadata
+        }
     }
 
     /// Prepares a share before sealing. The caller owns the scratch directory and removes it
@@ -98,7 +123,7 @@ public struct ShareSealer: Sendable {
     public func sealShare(fileAt url: URL, suggestedName: String?, mime: String? = nil,
                           type: UTType? = nil, keepOriginalMetadata: Bool, scratch: URL) async throws -> ShareResult {
         if keepOriginalMetadata {
-            return ShareResult(item: try seal(fileAt: url, suggestedName: suggestedName, mime: mime), metadata: .kept)
+            return ShareResult(item: try seal(fileAt: url, suggestedName: suggestedName, mime: mime, type: type), metadata: .kept)
         }
         let (fd, original) = try Self.inspect(url)
         defer { close(fd) }
@@ -114,32 +139,55 @@ public struct ShareSealer: Sendable {
         guard let scrubbed else {
             let originalFD = dup(fd)
             guard originalFD >= 0 else { throw SealError.cannotRead }
-            let item = try sealOpened(fd: originalFD, candidate: original, url: url, suggestedName: suggestedName, mime: mime)
+            let item = try sealOpened(fd: originalFD, candidate: original, url: url, suggestedName: suggestedName,
+                                      mime: mime, itemType: fileType)
             return ShareResult(item: item, metadata: .unsupported)
         }
         let (outputFD, output) = try Self.inspect(scrubbed.url)
         // A camera file's filesystem timestamp can also expose its capture time.
         let sentAt = Int64(now().timeIntervalSince1970 * 1_000_000_000)
         let item = try sealOpened(fd: outputFD, candidate: output, url: url, suggestedName: suggestedName,
-                                  mime: mime, metadataMtime: sentAt)
-        return ShareResult(item: item, metadata: scrubbed.photoEffectsRemoved ? .removedWithPhotoEffects : .removed)
+                                  mime: mime, itemType: fileType, metadataMtime: sentAt)
+        let status: MetadataScrubber.Status
+        if scrubbed.isMediaContainer {
+            status = .removedFromMedia
+        } else if scrubbed.photoEffectsRemoved {
+            status = .removedWithPhotoEffects
+        } else {
+            status = .removed
+        }
+        return ShareResult(item: item, metadata: status)
     }
 
     /// The second half of `seal`, after the file is open and checked. Split out so tests can change the file in between.
     package func sealOpened(fd: Int32, candidate cand: Candidate, url: URL, suggestedName: String?, mime: String?,
-                            metadataMtime: Int64? = nil) throws -> SealedItem {
+                            itemType: UTType? = nil, metadataMtime: Int64? = nil) throws -> SealedItem {
         guard let dir = FileNames.validateFolder(folder) else { close(fd); throw SealError.badFolder }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
 
         let ext = url.pathExtension.isEmpty ? (suggestedName.map { ($0 as NSString).pathExtension } ?? "") : url.pathExtension
         let name = FileNames.sanitize(suggestedName, fallback: FileNames.fallbackName(now: now(), ext: ext))
-        let type = mime ?? (ext.isEmpty ? nil : UTType(filenameExtension: ext)?.preferredMIMEType) ?? ""
+        let mimeType = mime ?? (ext.isEmpty ? nil : UTType(filenameExtension: ext)?.preferredMIMEType) ?? ""
         let mtime = metadataMtime ?? cand.mtimeNanos ?? Int64(now().timeIntervalSince1970 * 1_000_000_000)
 
         let meta: Metadata
-        do { meta = try Metadata(name: name, dir: dir, mtime: mtime, mime: type, rev: 1, size: cand.size) }
+        do { meta = try Metadata(name: name, dir: dir, mtime: mtime, mime: mimeType, rev: 1, size: cand.size) }
         catch { throw SealError.sealingFailed }
 
+        let kind = ItemKind.infer(type: itemType, mime: mimeType, filename: name)
+        let input = GuardedInput(FileInput(handle), declared: cand.size, limit: SenderLimits.maxFileBytes)
+        return try writeSealed(input: input, metadata: meta, kind: kind, plaintextSize: cand.size) {
+            // The file must not have changed while it was read (the same check as the Mac app).
+            var after = stat()
+            guard fstat(handle.fileDescriptor, &after) == 0,
+                  Int64(after.st_size) == cand.size, UInt64(after.st_ino) == cand.inode, Self.nanos(after.st_mtimespec) == cand.mtimeNanos else {
+                throw SealError.fileChanged
+            }
+        }
+    }
+
+    private func writeSealed(input: NdesInput, metadata meta: Metadata, kind: ItemKind, plaintextSize: Int64,
+                             postCheck: () throws -> Void = {}) throws -> SealedItem {
         let tmp = outbox.newTempURL()
         guard FileManager.default.createFile(atPath: tmp.path, contents: nil, attributes: [.posixPermissions: 0o600]),
               let out = try? FileHandle(forWritingTo: tmp) else { throw SealError.sealingFailed }
@@ -149,7 +197,6 @@ public struct ShareSealer: Sendable {
         let sealer = InboxSealer(inboxPub: pairing.inboxPub, kAuthBytes: pairing.kAuth)
         let fileID: FileID
         do {
-            let input = GuardedInput(FileInput(handle), declared: cand.size, limit: SenderLimits.maxFileBytes)
             fileID = try sealer.seal(plaintext: input, metadata: meta, to: FileOutput(out))
             try out.synchronize()
             try out.close()
@@ -160,20 +207,17 @@ public struct ShareSealer: Sendable {
         } catch {
             throw SealError.sealingFailed
         }
-        // The file must not have changed while it was read (the same check as the Mac app).
-        var after = stat()
-        guard fstat(handle.fileDescriptor, &after) == 0,
-              Int64(after.st_size) == cand.size, UInt64(after.st_ino) == cand.inode, Self.nanos(after.st_mtimespec) == cand.mtimeNanos else {
-            throw SealError.fileChanged
-        }
+        try postCheck()
 
         let final = outbox.sealedURL(fileID.hex)
         do {
             try FileManager.default.moveItem(at: tmp, to: final)
             cleanup = false
-            try files.protect(final)
+            // Class C (afterFirstUnlock): background URLSession streams the Padmé-padded ciphertext while locked.
+            try files.protect(final, level: .afterFirstUnlock)
             let sealedSize = (try? FileManager.default.attributesOfItem(atPath: final.path)[.size] as? Int64) ?? 0
-            return try outbox.add(id: fileID.hex, displayName: name, size: cand.size, sealedSize: sealedSize, pairingFP: pairing.fingerprint)
+            return try outbox.add(id: fileID.hex, kind: kind, sizeClass: SizeClass(bytes: plaintextSize),
+                                  sealedSize: sealedSize, pairingFP: pairing.fingerprint)
         } catch {
             try? FileManager.default.removeItem(at: final)
             outbox.discardQuietly(fileID.hex)

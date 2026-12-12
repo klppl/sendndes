@@ -34,8 +34,15 @@ public enum PairPoll: Equatable, Sendable {
 }
 
 /// The two calls a new device makes before it has a token. https only (the server address was checked when the
-/// QR code was read), no redirects, a small answer.
+/// QR code was read), TLS 1.3 minimum, no redirects, non-server-trust auth challenges rejected, and a small
+/// response capped while receiving.
 public enum PairClient {
+    public static let responseLimit = 4096
+
+    public static func makeConfiguration() -> URLSessionConfiguration {
+        SessionSecurity.ephemeralConfiguration(timeout: 20)
+    }
+
     private static func call(_ server: ServerURL, _ method: String, _ path: String, secret: String? = nil, json: [String: String]? = nil) async -> Result<(Int, Data), PairFailure> {
         guard let url = URL(string: server.canonical + path) else { return .failure(.unexpected) }
         var r = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
@@ -46,14 +53,30 @@ public enum PairClient {
             r.httpBody = d
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.httpCookieStorage = nil
-        cfg.urlCache = nil
-        let session = URLSession(configuration: cfg, delegate: NoRedirects(), delegateQueue: nil)
+        let cfg = makeConfiguration()
+        let session = URLSession(configuration: cfg, delegate: StrictSessionDelegate(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         do {
-            let (data, resp) = try await session.data(for: r)
-            guard let h = resp as? HTTPURLResponse, data.count <= 4096 else { return .failure(.unexpected) }
+            let (bytes, resp) = try await session.bytes(for: r)
+            guard let h = resp as? HTTPURLResponse else {
+                bytes.task.cancel()
+                return .failure(.unexpected)
+            }
+            if h.expectedContentLength > Int64(responseLimit) {
+                bytes.task.cancel()
+                return .failure(.unexpected)
+            }
+            var data = Data()
+            if h.expectedContentLength > 0 {
+                data.reserveCapacity(min(responseLimit, Int(h.expectedContentLength)))
+            }
+            for try await byte in bytes {
+                if data.count >= responseLimit {
+                    bytes.task.cancel()
+                    return .failure(.unexpected)
+                }
+                data.append(byte)
+            }
             return .success((h.statusCode, data))
         } catch {
             return .failure(.unreachable)
@@ -62,8 +85,15 @@ public enum PairClient {
 
     /// Asks to be connected as an upload-only device.
     public static func request(server: ServerURL, label: String) async -> Result<PairRequest, PairFailure> {
-        var b = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, b.count, &b)
+        await request(server: server, label: label) { count in
+            var b = [UInt8](repeating: 0, count: count)
+            let status = SecRandomCopyBytes(kSecRandomDefault, b.count, &b)
+            return status == errSecSuccess ? b : nil
+        }
+    }
+
+    package static func request(server: ServerURL, label: String, randomBytes: (Int) -> [UInt8]?) async -> Result<PairRequest, PairFailure> {
+        guard let b = randomBytes(32), b.count == 32 else { return .failure(.unexpected) }
         let secret = Data(b).base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
         let hash = SHA256.hash(data: Data(secret.utf8)).map { String(format: "%02x", $0) }.joined()
         switch await call(server, "POST", "/v1/pair/request", json: ["label": label, "role": "upload", "secret_hash": hash]) {
@@ -71,7 +101,8 @@ public enum PairClient {
         case .success(let (status, data)):
             switch status {
             case 201:
-                guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let id = o["id"] as? String, id.count == 32,
+                guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let id = o["id"] as? String, Outbox.validID(id),
                       let code = o["code"] as? String, code.count == 6, code.allSatisfy(\.isNumber) else { return .failure(.unexpected) }
                 return .success(PairRequest(id: id, code: code, secret: secret))
             case 403: return .failure(.closed)
@@ -84,6 +115,7 @@ public enum PairClient {
     }
 
     public static func status(server: ServerURL, request: PairRequest) async -> Result<PairPoll, PairFailure> {
+        guard Outbox.validID(request.id) else { return .failure(.unexpected) }
         switch await call(server, "GET", "/v1/pair/status/" + request.id, secret: request.secret) {
         case .failure(let f): return .failure(f)
         case .success(let (status, data)):
@@ -102,9 +134,4 @@ public enum PairClient {
             }
         }
     }
-}
-
-final class NoRedirects: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }

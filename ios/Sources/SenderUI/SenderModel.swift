@@ -34,10 +34,15 @@ public final class SenderModel {
         self.secrets = sec
         outbox = try Outbox(directory: env.outboxDirectory, files: StandardFileProtection())
         store = PairingStore(directory: env.configDirectory, secrets: sec, files: StandardFileProtection())
-        let loaded = SenderSettings.load(env)
-        settings = loaded
+        let loaded = SenderSettings.loadIfReadable(env)
+        settings = loaded ?? SenderSettings()
         screen = .welcome
-        wifi.value = loaded.wifiOnly
+        if let loaded {
+            wifi.value = loaded.wifiOnly
+            outbox.setWifiOnly(loaded.wifiOnly)
+        } else {
+            wifi.value = outbox.wifiOnly()
+        }
         reloadPairing()
         screen = pairedInfo == nil ? .welcome : .home
         refresh()
@@ -215,6 +220,7 @@ public final class SenderModel {
     public func saveSettings() {
         settings.folder = FileNames.validateFolder(settings.folder) ?? SenderLimits.defaultFolder
         wifi.value = settings.wifiOnly
+        outbox.setWifiOnly(settings.wifiOnly)
         settings.save(env)
     }
 
@@ -260,9 +266,8 @@ public final class SenderModel {
         pinging = true
         pingResult = nil
         Task {
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = 15
-            let session = URLSession(configuration: cfg, delegate: NoRedirect(), delegateQueue: nil)
+            let cfg = SessionSecurity.ephemeralConfiguration(timeout: 15)
+            let session = URLSession(configuration: cfg, delegate: StrictSessionDelegate(), delegateQueue: nil)
             defer { session.finishTasksAndInvalidate() }
             var status: Int?
             // The answer is 204 with no body; anything bigger is not looked at.
@@ -282,17 +287,18 @@ public final class SenderModel {
     /// Called when the app comes to the front.
     public func didBecomeActive() {
         reloadPairing()
+        if let loaded = SenderSettings.loadIfReadable(env) {
+            settings = loaded
+            wifi.value = loaded.wifiOnly
+            outbox.setWifiOnly(loaded.wifiOnly)
+        }
+        outbox.reconcile()
         outbox.expireOldFailures()
         ShareScratch.sweep(env)
         ShareScratch.sweepLegacyTemporaries()
         if pairedInfo != nil { startUploads() }
         refresh()
     }
-}
-
-final class NoRedirect: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
 /// A flag that closures on other threads can read.

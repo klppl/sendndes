@@ -29,13 +29,27 @@ scripts/build-ios.sh test   # SenderCore tests on macOS + unsigned builds for th
 3. Mac: Settings > Devices > name the device > Show QR code (the server's pairing window opens by itself).
 4. iPhone: open send n*des > scan the QR code from your Mac > compare the check value with the Mac > Pair. The phone shows a code; your Mac's QR window shows the same code: press Approve there. Then Test connection.
 
-If the camera cannot read the screen, tap "Paste pairing code instead" under the camera and paste the code from **Copy pairing code** in the Mac's QR window (Universal Clipboard works); the check value and approval steps are the same.
+If the camera cannot read the screen, tap "Paste pairing code instead" under the camera and paste the code from **Copy pairing code** in the Mac's QR window; the check value and approval steps are the same.
 
 No token is typed, copied or saved anywhere by you. (The older way, `ndes sender-config` without `--pair` and a tokens-file line, still works.)
 
 ## Send
 
 Open a photo, PDF, note or web page, tap Share, choose send n*des. Items are locked and queued; the system uploads them in the background. The app lists what is waiting, what failed (with Retry and Discard), and a history ("Stored on server" means the server has the locked file, nothing more). Up to 20 items per share, 90 MiB per file. Failed items are kept 7 days.
+
+What the phone keeps about a file:
+- The queue and the history show a kind (Photo, Video, Text, ...) and a size class (such as "1 – 10 MB"), never the file name or the exact size. The history keeps at most 20 entries and nothing older than 7 days.
+- `history.json`, `settings.json` and each waiting item's `<id>.json` are protected with `FileProtectionType.complete` (readable only while the phone is unlocked); an item's `<id>.json` is deleted as soon as the server has the file.
+- Only what a background upload needs while the phone is locked is "until first unlock" (class C): the locked `<id>.inb` files, `queue.json` (random ids, padded sizes, retry state, no names), the outbox lock file, and the server address in `pairing.json`. Each is justified in a comment where it is written.
+- When the app is not in front, a cover hides it, so the app switcher's snapshot shows nothing.
+
+Metadata removal (on by default; Settings can keep the original):
+- Photos (HEIC, JPEG, PNG, TIFF, ...): location, dates, camera, lens and software tags, thumbnails, depth and other auxiliary images are removed. A custom colour profile is rebuilt with only its colour data (its name, copyright and header fields are replaced); standard profiles such as Display P3 and sRGB stay as they are.
+- Videos and `.m4a` audio: remuxed without re-encoding. Container and track metadata, timed metadata and timecode tracks are dropped, and H.264/HEVC SEI units (where drones and action cameras put GPS and device data) are stripped from every frame; the result is checked and the share fails if anything is left. Other metadata inside the compressed stream itself is not inspected.
+- Files are recognised by their content, not their name: a video renamed to `.bin`, or one that starts with `free`/`skip`/`wide`/`pnot` atoms, is still scrubbed. Media that cannot be scrubbed (WebP, AVI, Matroska, RAW, ...) is refused rather than sent with its metadata.
+- Other files and shared text are sealed straight from the source, with no plaintext copy on the phone.
+
+Network: TLS 1.3 minimum, no redirects, no cookies or cache, and any authentication challenge other than the normal server-certificate check is refused.
 
 ## Remove or revoke
 
@@ -59,7 +73,7 @@ A fresh AI reviewer attacked the app and found 3 High and 7 Medium problems; all
 
 Open owner question (the format is frozen, so I did not change anything): the check value shown on both screens is 8 hex characters (32 bits). Someone who can get a QR code scanned could, with hours of CPU, grind a key with the same check value. Showing more digits needs no format change (the phone can compute them from the key), but the Mac's `sender-config` and QR window would show the same longer value. Say if you want that.
 
-Also yours to decide: export-compliance (`ITSAppUsesNonExemptEncryption` is now `true` in `project.yml`, since the app's job is encryption; App Store Connect will ask the follow-up export questions at upload, and the answers are yours to give), and file names are kept in plaintext on the phone (outbox records and history, protected until first unlock, excluded from backup) until you clear them.
+Also yours to decide: export-compliance (`ITSAppUsesNonExemptEncryption` is now `true` in `project.yml`, since the app's job is encryption; App Store Connect will ask the follow-up export questions at upload, and the answers are yours to give), and what the phone keeps about files (see Send: no names, no exact sizes).
 
 ## Not tested
 

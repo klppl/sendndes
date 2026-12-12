@@ -37,6 +37,8 @@ public final class PairingStore: @unchecked Sendable {
     public func save(_ p: SenderPayload) throws {
         guard let token = p.token else { throw SecretStoreError(status: -50) }   // a pairing code has no token yet
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // Class C (afterFirstUnlock): background URLSession uploads must traverse config/ to read pairing.json while locked.
+        try files.protect(directory, level: .afterFirstUnlock)
         // The saved address and check value go last: a failure half way leaves a pairing `state()` rejects
         // (the check value must match the key), never new keys with an old address.
         try? FileManager.default.removeItem(at: publicURL)
@@ -44,8 +46,8 @@ public final class PairingStore: @unchecked Sendable {
         try secrets.write(.kAuth, Data(p.kAuth))
         try secrets.write(.inboxPub, Data(p.inboxPub))
         let pub = PublicPairing(url: p.server.canonical, label: p.label, fp: p.fingerprint)
-        try JSONEncoder().encode(pub).write(to: publicURL, options: .atomic)
-        try files.protect(publicURL)
+        // Class C (afterFirstUnlock): background uploads need the server address and pairing fingerprint while locked.
+        try files.write(try JSONEncoder().encode(pub), to: publicURL, level: .afterFirstUnlock)
     }
 
     public enum State: Equatable, Sendable {
@@ -57,7 +59,7 @@ public final class PairingStore: @unchecked Sendable {
 
     /// The pairing state. A partial or damaged pairing counts as not paired; a locked Keychain is told apart.
     public func state() -> State {
-        guard let data = try? Data(contentsOf: publicURL), let pub = try? JSONDecoder().decode(PublicPairing.self, from: data),
+        guard let data = try? files.read(from: publicURL, level: .afterFirstUnlock), let pub = try? JSONDecoder().decode(PublicPairing.self, from: data),
               let server = try? ServerURL.parse(pub.url) else { return .notPaired }
         func read(_ i: SecretItem) -> (Data?, locked: Bool) {
             do { return (try secrets.read(i), false) }
@@ -82,7 +84,7 @@ public final class PairingStore: @unchecked Sendable {
     public struct UploadInfo: Equatable, Sendable { public let server: ServerURL; public let token: String; public let fingerprint: String }
 
     public func loadUploadInfo() -> UploadInfo? {
-        guard let data = try? Data(contentsOf: publicURL), let pub = try? JSONDecoder().decode(PublicPairing.self, from: data),
+        guard let data = try? files.read(from: publicURL, level: .afterFirstUnlock), let pub = try? JSONDecoder().decode(PublicPairing.self, from: data),
               let server = try? ServerURL.parse(pub.url),
               let t = try? secrets.read(.token), let token = String(data: t, encoding: .utf8) else { return nil }
         return UploadInfo(server: server, token: token, fingerprint: pub.fp)
@@ -93,7 +95,7 @@ public final class PairingStore: @unchecked Sendable {
     }
 
     public func publicInfo() -> PublicPairing? {
-        guard let data = try? Data(contentsOf: publicURL) else { return nil }
+        guard let data = try? files.read(from: publicURL, level: .afterFirstUnlock) else { return nil }
         return try? JSONDecoder().decode(PublicPairing.self, from: data)
     }
 
@@ -104,26 +106,63 @@ public final class PairingStore: @unchecked Sendable {
     }
 }
 
-/// Applies the file protection and backup exclusion the owner asked for to files we write.
+/// iOS Data Protection level applied to files in the App Group container.
+public enum FileProtectionLevel: Equatable, Sendable {
+    /// Class A (`FileProtectionType.complete`): readable only while the phone is unlocked.
+    case complete
+    /// Class C (`FileProtectionType.completeUntilFirstUserAuthentication`): readable after first unlock.
+    /// Reserved exclusively for files that background uploads must access while the device is locked.
+    case afterFirstUnlock
+}
+
+/// Applies file protection and backup exclusion to files we write, and mediates protected I/O.
 public protocol FileProtecting: Sendable {
-    func protect(_ url: URL) throws
+    func protect(_ url: URL, level: FileProtectionLevel) throws
+    func write(_ data: Data, to url: URL, level: FileProtectionLevel) throws
+    func read(from url: URL, level: FileProtectionLevel) throws -> Data
+}
+
+public extension FileProtecting {
+    func protect(_ url: URL) throws { try protect(url, level: .complete) }
+
+    func write(_ data: Data, to url: URL, level: FileProtectionLevel) throws {
+        try data.write(to: url, options: .atomic)
+        try protect(url, level: level)
+    }
+
+    func read(from url: URL, level: FileProtectionLevel) throws -> Data {
+        try Data(contentsOf: url)
+    }
 }
 
 public struct NoProtection: FileProtecting {
     public init() {}
-    public func protect(_ url: URL) throws {}
+    public func protect(_ url: URL, level: FileProtectionLevel) throws {}
 }
 
-/// iOS: complete protection until first unlock, and never in a backup. (On macOS, for tests, only the backup flag.)
+/// iOS: applies the requested Data Protection class (Class A `.complete` or Class C `.afterFirstUnlock`)
+/// and excludes every file from device backups. (On macOS, for tests, sets only the backup flag.)
 public struct StandardFileProtection: FileProtecting {
     public init() {}
-    public func protect(_ url: URL) throws {
+
+    public func protect(_ url: URL, level: FileProtectionLevel) throws {
         var u = url
         var v = URLResourceValues()
         v.isExcludedFromBackup = true
         try u.setResourceValues(v)
         #if os(iOS)
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
+        let protection: FileProtectionType = level == .complete ? .complete : .completeUntilFirstUserAuthentication
+        try FileManager.default.setAttributes([.protectionKey: protection], ofItemAtPath: url.path)
         #endif
+    }
+
+    public func write(_ data: Data, to url: URL, level: FileProtectionLevel) throws {
+        #if os(iOS)
+        let protection: Data.WritingOptions = level == .complete ? .completeFileProtection : .completeFileProtectionUntilFirstUserAuthentication
+        try data.write(to: url, options: [.atomic, protection])
+        #else
+        try data.write(to: url, options: .atomic)
+        #endif
+        try protect(url, level: level)
     }
 }
