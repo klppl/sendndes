@@ -24,28 +24,44 @@ final class PassphraseBox: @unchecked Sendable {
 
 /// Holds the vault key (VK in recovery-key form) between unlock and lock: the session key that every helper
 /// job gets on stdin (`--vault-key-stdin`), so Argon2id runs once per unlock and not once per job (SPEC 4.6).
-/// Kept as bytes so lock can overwrite them; each job gets a short-lived String copy for the pipe.
+/// The bytes live in one fixed allocation that is overwritten in place with memset_s (not a Swift array,
+/// whose copy-on-write would zero a copy and free the original unwiped). Each job still gets a short-lived
+/// String copy for the pipe.
 final class VaultKeyBox: @unchecked Sendable {
+    static let capacity = 128  // a recovery key is about 70 bytes
     private let lock = NSLock()
-    private var bytes: [UInt8]?
+    private let ptr = UnsafeMutableRawPointer.allocate(byteCount: VaultKeyBox.capacity, alignment: 16)
+    private var length: Int?
+
+    init() { _ = memset_s(ptr, Self.capacity, 0, Self.capacity) }
+    deinit { _ = memset_s(ptr, Self.capacity, 0, Self.capacity); ptr.deallocate() }
+
     func get() -> String? {
         lock.lock(); defer { lock.unlock() }
-        return bytes.map { String(decoding: $0, as: UTF8.self) }
+        guard let n = length else { return nil }
+        return String(decoding: UnsafeRawBufferPointer(start: ptr, count: n), as: UTF8.self)
     }
+
+    /// Replaces the key (nil clears it). A key that does not fit is refused, leaving the box empty.
     func set(_ key: String?) {
         lock.lock(); defer { lock.unlock() }
-        wipe()
-        bytes = key.map { Array($0.utf8) }
-    }
-    private func wipe() {
-        guard var b = bytes else { return }
-        b.withUnsafeMutableBufferPointer { p in
-            guard let base = p.baseAddress else { return }
-            memset_s(base, p.count, 0, p.count)
+        _ = memset_s(ptr, Self.capacity, 0, Self.capacity)
+        length = nil
+        guard var k = key else { return }
+        k.withUTF8 { u in
+            guard u.count <= Self.capacity, let base = u.baseAddress else { return }
+            ptr.copyMemory(from: base, byteCount: u.count)
+            length = u.count
         }
-        bytes = nil
     }
-    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return bytes != nil }
+
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return length != nil }
+
+    /// Tests: the raw storage, to check that clearing overwrote it.
+    func withStorageForTests<R>(_ body: (UnsafeRawBufferPointer) -> R) -> R {
+        lock.lock(); defer { lock.unlock() }
+        return body(UnsafeRawBufferPointer(start: ptr, count: Self.capacity))
+    }
 }
 
 public enum LockState: Equatable { case noFolder, locked, unlocking, unlocked }
@@ -500,12 +516,13 @@ public final class AppModel {
     public func revealRecoveryKey(passphrase: String?) async -> String? {
         touchIDMessage = nil
         guard lockState == .unlocked, !vaultPath.isEmpty, let held = box.get() else { return nil }
+        let gen = generation  // a lock at any await below means: show nothing
         if let typed = passphrase {
             guard Self.sameSecret(typed, held) else { recoveryMessage = "Wrong passphrase."; return nil }
         } else {
             guard touchIDEnabled, let b = biometric,
                   let p = await b.load(vault: vaultPath, reason: "show your recovery key"),
-                  Self.sameSecret(p, held) else { return nil }
+                  gen == generation, Self.sameSecret(p, held) else { return nil }
         }
         let lines = LineCollector()
         do {
@@ -513,13 +530,17 @@ public final class AppModel {
                 args: ["recovery-key", "--vault-key-stdin", "--vault=\(vaultPath)"],
                 passphrase: { [keyBox] in keyBox.get() },
                 onLine: { lines.add($0) })
+            guard gen == generation, lockState == .unlocked else { return nil }
             guard !o.outputViolation, o.exitStatus == 0, lines.values.count == 1,
                   InitAccumulator.plausibleKey(lines.values[0]) else {
                 recoveryMessage = "Could not read the recovery key."; return nil
             }
             recoveryMessage = nil
             return lines.values[0]
-        } catch { recoveryMessage = Self.message(for: error); return nil }
+        } catch {
+            if gen == generation { recoveryMessage = Self.message(for: error) }
+            return nil
+        }
     }
 
     static func sameSecret(_ a: String, _ b: String) -> Bool {
@@ -773,7 +794,8 @@ public final class AppModel {
                 passphraseMessage = "The passphrase could not be changed. Nothing was written."; return false
             }
         } catch {
-            passphraseMessage = Self.message(for: error); return false
+            if gen == generation { passphraseMessage = Self.message(for: error) }
+            return false
         }
         box.set(new)
         if touchIDEnabled, let b = biometric {

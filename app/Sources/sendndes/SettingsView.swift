@@ -180,7 +180,7 @@ struct RecoveryReveal: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let key {
+            if let key, model.lockState == .unlocked {
                 Text(verbatim: key).font(.system(.body, design: .monospaced).bold()).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(10).frame(maxWidth: .infinity, alignment: .leading)
@@ -214,7 +214,7 @@ struct RecoveryReveal: View {
         Task {
             let k = await model.revealRecoveryKey(passphrase: p)
             working = false
-            guard let k else { return }
+            guard let k, model.lockState == .unlocked else { return }
             key = k
             hideTask = Task {
                 try? await Task.sleep(nanoseconds: 30_000_000_000)

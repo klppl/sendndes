@@ -241,7 +241,7 @@ public actor HelperRunner {
                 if n < 0 { if errno == EINTR { continue }; stateLock.lock(); stdinFailed = true; stateLock.unlock(); break }
                 off += n
             }
-            for i in bytes.indices { bytes[i] = 0 }
+            bytes.withUnsafeMutableBytes { _ = memset_s($0.baseAddress!, $0.count, 0, $0.count) }  // in place: `bytes` is unique here
             try? inP.fileHandleForWriting.close()
             group.leave()
         }

@@ -76,6 +76,49 @@ final class KDFSessionTests: XCTestCase {
         b.set(nil)
         XCTAssertNil(b.get())
         XCTAssertFalse(b.isSet)
+        // Clearing overwrites the one allocation in place (review: a Swift array's copy-on-write zeroed a copy).
+        let key = String(repeating: "ABCDEFGH-", count: 7)
+        b.set(key)
+        XCTAssertTrue(b.withStorageForTests { Array($0.prefix(key.utf8.count)) } == Array(key.utf8))
+        b.set(nil)
+        XCTAssertTrue(b.withStorageForTests { $0.allSatisfy { $0 == 0 } }, "storage not wiped")
+        b.set("SHORT")
+        XCTAssertTrue(b.withStorageForTests { $0.dropFirst(5).allSatisfy { $0 == 0 } }, "old key bytes left after a shorter one")
+        b.set(String(repeating: "X", count: VaultKeyBox.capacity + 1))
+        XCTAssertFalse(b.isSet, "an oversized key must be refused, not truncated")
+    }
+
+    /// Review: a lock while the helper job is pending must not show the recovery key (or a stale message).
+    func testLockDuringRecoveryRevealShowsNothing() async throws {
+        await env.unlock()
+        XCTAssertEqual(env.model.lockState, .unlocked)
+        let gate = DispatchSemaphore(value: 0)
+        let reached = expectation(description: "about to spawn")
+        env.runner.beforeSpawn = { reached.fulfill(); gate.wait() }
+        let model = env.model
+        let t = Task { await model.revealRecoveryKey(passphrase: passphrase) }
+        await fulfillment(of: [reached], timeout: 30)
+        env.model.lock()
+        gate.signal()
+        let key = await t.value
+        env.runner.beforeSpawn = nil
+        XCTAssertNil(key)
+        XCTAssertNil(env.model.recoveryMessage)
+
+        // Same for changing the passphrase: no message after the lock, nothing written.
+        await env.unlock()
+        let reached2 = expectation(description: "about to spawn passwd")
+        env.runner.beforeSpawn = { reached2.fulfill(); gate.wait() }
+        let before = try Data(contentsOf: URL(fileURLWithPath: env.vault + "/vault.json"))
+        let t2 = Task { await model.changePassphrase(current: passphrase, new: "vagabond-unshackle-emporium-acrobat", repeated: "vagabond-unshackle-emporium-acrobat") }
+        await fulfillment(of: [reached2], timeout: 30)
+        env.model.lock()
+        gate.signal()
+        let changed = await t2.value
+        env.runner.beforeSpawn = nil
+        XCTAssertFalse(changed)
+        XCTAssertNil(env.model.passphraseMessage)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: env.vault + "/vault.json")), before)
     }
 
     func makeV1Vault() throws -> (path: String, original: Data) {
