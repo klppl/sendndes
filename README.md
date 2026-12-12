@@ -69,6 +69,8 @@ The [guide](https://klppl.github.io/sendndes/guide/) covers each step with scree
 - **Visible to the host:** how many files there are, roughly how big (sizes are padded), and modification times.
 - **Not protected:** malware on an unlocked device, a weak passphrase, losing both passphrase and recovery key, or a host deleting files or rolling them back.
 
+- **Optional:** *Bind vault to this Mac* (Settings → Security) adds a secret from this Mac's Keychain to the passphrase, so a copy of the vault folder can't be attacked by guessing passphrases. Elsewhere, only the recovery key opens it. See [SECURITY.md](SECURITY.md).
+
 Argon2id for the passphrase, ChaCha20-Poly1305 for content, X25519 for inbox uploads. Full threat model: [SPEC.md §7](SPEC.md).
 
 ## Development
