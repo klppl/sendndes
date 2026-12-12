@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import NdesCore
 import Observation
@@ -391,6 +392,7 @@ public final class AppModel {
             switchVault(to: newVault)
         }
         restartInboxWatcher() // the address or token may have changed
+        requestPairingCleanup()
     }
 
     private func storeURL(_ url: String, for vault: String) {
@@ -639,6 +641,7 @@ public final class AppModel {
         if acc.errorCode == "config_changed" { store.remove(kid: kid) }
         // A cloud update or interrupted helper can hide the winning config. Retain the key if the result is uncertain.
         let nowBound = readVaultConfig(at: path)?.bindKID == kid
+        if nowBound { defaults.set(Data(kid), forKey: Self.bindingRecordKey(session)) }
         refreshBinding()
         guard gen == generation else { return nowBound }
         if helperSucceeded, acc.succeeded, acc.bound == true, nowBound {
@@ -657,7 +660,7 @@ public final class AppModel {
     @discardableResult
     public func unbindFromThisMac(passphrase: String) async -> Bool {
         bindMessage = nil
-        guard lockState == .unlocked, !bindBusy, !changingPassphrase, let store = deviceKeys, let held = box.get() else {
+        guard lockState == .unlocked, !bindBusy, !changingPassphrase, let store = deviceKeys, let held = box.get(), let session = keyBox.get() else {
             bindMessage = "Unlock the vault with its passphrase first."; return false
         }
         guard Self.sameSecret(passphrase, held) else { bindMessage = "The passphrase is wrong."; return false }
@@ -683,7 +686,10 @@ public final class AppModel {
         } catch { spawnError = error }
         let cfg = readVaultConfig(at: path)
         let unbound = helperSucceeded && acc.succeeded && acc.bound == false && cfg?.sha256Hex == acc.configSHA256
-        if unbound { store.remove(kid: kid) }
+        if unbound {
+            store.remove(kid: kid)
+            defaults.removeObject(forKey: Self.bindingRecordKey(session))
+        }
         refreshBinding()
         guard gen == generation else { return unbound }
         if unbound {
@@ -716,6 +722,20 @@ public final class AppModel {
         }
     }
 
+    private static func vaultIdentity(_ canonicalKey: String) -> String {
+        SHA256.hash(data: Data(("ndes/mac/vault-identity/" + canonicalKey).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func bindingRecordKey(_ canonicalKey: String) -> String {
+        "vaultBinding." + vaultIdentity(canonicalKey)
+    }
+
+    public var recoveryBindingMissing: Bool {
+        guard sessionFromRecoveryKey, let key = keyBox.get(), let config = pinnedConfig(), !config.isBound else { return false }
+        return defaults.data(forKey: Self.bindingRecordKey(key)) != nil
+    }
+
     /// Opens the "Set a new passphrase" sheet again (Settings, after a recovery-key unlock).
     public func offerNewPassphrase() {
         guard lockState == .unlocked, sessionFromRecoveryKey else { return }
@@ -726,34 +746,73 @@ public final class AppModel {
     /// "Later": the vault stays open with the recovery key; Settings can open the sheet again.
     public func dismissNewPassphrase() { newPassphraseOffered = false }
 
-    /// Keeps the binding when this Mac can provide the existing secret. Otherwise the helper removes
-    /// the binding to the other Mac, and the user can choose to bind to this Mac afterwards.
+    /// Replaces the wrapper once, preserving an available key or binding to a new one.
     @discardableResult
-    public func setPassphraseAfterRecovery(new: String, repeated: String, bindAgain: Bool, allowLoginKeychain: Bool = false) async -> Bool {
+    public func setPassphraseAfterRecovery(new: String, repeated: String, bindAgain: Bool,
+                                           allowLoginKeychain: Bool = false, confirmUnbound: Bool = false) async -> Bool {
         newPassphraseMessage = nil
-        guard lockState == .unlocked, sessionFromRecoveryKey, !changingPassphrase, !bindBusy, !busy, keyBox.isSet else { return false }
+        guard lockState == .unlocked, sessionFromRecoveryKey, !changingPassphrase, !bindBusy, !busy,
+              let key = keyBox.get() else { return false }
         guard new == repeated else { newPassphraseMessage = "The two passphrases are different."; return false }
         if let refusal = PassphrasePolicy.assess(new).refusal { newPassphraseMessage = refusal; return false }
         let path = vaultPath
         guard let config = pinnedConfig() else { newPassphraseMessage = Self.configChangedMessage; return false }
+        let recordKey = Self.bindingRecordKey(key)
         let oldKID = config.bindKID
-        let secret: DeviceSecretBox?
+        var secret: DeviceSecretBox?
+        var newKID: [UInt8]?
+        defer { secret?.wipe() }
+        var arguments = ["passwd", "--json", "--vault-key-stdin", "--expect-config-sha256=\(config.sha256Hex)", "--vault=\(path)"]
+
         if let oldKID, deviceKeys?.location(kid: oldKID) != nil {
             guard let local = deviceKeys?.load(kid: oldKID) else {
                 newPassphraseMessage = "Could not open this Mac's device key. Try again to keep the binding."
                 return false
             }
             secret = local
+            arguments.append("--device-secret-stdin")
+        } else if bindAgain {
+            guard let store = deviceKeys else {
+                newPassphraseMessage = "Device key storage is unavailable on this Mac."; return false
+            }
+            guard !store.needsLoginKeychain || allowLoginKeychain else {
+                newPassphraseMessage = "Confirm login-keychain storage before binding."; return false
+            }
+            guard let generated = DeviceSecretBox.random() else {
+                newPassphraseMessage = "No random bytes for the device key. Nothing was changed."; return false
+            }
+            secret = generated
+            let kid = generated.kid()
+            do { try store.save(generated, kid: kid, allowLoginKeychain: allowLoginKeychain) } catch {
+                store.remove(kid: kid)
+                newPassphraseMessage = "The device key could not be saved in the Keychain. Nothing was changed."; return false
+            }
+            guard let back = store.load(kid: kid), back.same(as: generated) else {
+                store.remove(kid: kid)
+                newPassphraseMessage = "The device key could not be read back from the Keychain. Nothing was changed."; return false
+            }
+            back.wipe()
+            newKID = kid
+            arguments += ["--bind-new", "--device-secret-stdin"]
         } else {
-            secret = nil
+            if oldKID == nil, defaults.data(forKey: recordKey) != nil, !confirmUnbound {
+                newPassphraseMessage = "This Mac previously bound the vault. Its binding is missing from vault.json. Confirm before saving an unbound vault."
+                return false
+            }
+            if oldKID != nil { arguments.append("--unbind") }
         }
-        defer { secret?.wipe() }
-        if bindAgain, secret == nil, bindingNeedsLoginKeychain, !allowLoginKeychain {
-            newPassphraseMessage = "Confirm login-keychain storage before binding."; return false
+        let expectedKID = secret?.kid()
+        let inputSecret = secret
+        var verifiedRewrite = false
+        defer {
+            if let newKID, !verifiedRewrite {
+                if readVaultConfig(at: path)?.bindKID == newKID {
+                    defaults.set(Data(newKID), forKey: recordKey)
+                } else {
+                    deviceKeys?.remove(kid: newKID)
+                }
+            }
         }
-        var arguments = ["passwd", "--json", "--vault-key-stdin", "--expect-config-sha256=\(config.sha256Hex)", "--vault=\(path)"]
-        if secret != nil { arguments.append("--device-secret-stdin") }
-        else if oldKID != nil { arguments.append("--unbind") }
         let gen = generation
         changingPassphrase = true
         defer { if gen == generation { changingPassphrase = false } }
@@ -761,15 +820,23 @@ public final class AppModel {
         do {
             let o = try await runner.run(
                 args: arguments,
-                passphrase: { [keyBox] in keyBox.get().map { Self.stdin(secret, "\($0)\n\(new)") } },
+                passphrase: { [keyBox] in keyBox.get().map { Self.stdin(inputSecret, "\($0)\n\(new)") } },
                 onLine: { acc.feed($0) })
             guard gen == generation else { return false }
-            guard !o.outputViolation, o.exitStatus == 0, acc.succeeded else {
+            guard !o.outputViolation, o.exitStatus == 0, acc.succeeded,
+                  acc.bound == (expectedKID != nil), let rewritten = readVaultConfig(at: path),
+                  rewritten.sha256Hex == acc.configSHA256, rewritten.bindKID == expectedKID else {
                 newPassphraseMessage = Self.message(forBindError: acc.errorCode); return false
             }
         } catch {
             if gen == generation { newPassphraseMessage = Self.message(for: error) }
             return false
+        }
+        verifiedRewrite = true
+        if let expectedKID {
+            defaults.set(Data(expectedKID), forKey: recordKey)
+        } else {
+            defaults.removeObject(forKey: recordKey)
         }
         configSHA256 = acc.configSHA256
         box.set(new)
@@ -780,10 +847,6 @@ public final class AppModel {
         }
         refreshBinding()
         passphraseMessage = "New passphrase set. The recovery key is the same."
-        changingPassphrase = false
-        if bindAgain, bindAvailable, secret == nil, let key = keyBox.get() {
-            await bindToThisMac(passphrase: new, recoveryKey: key, allowLoginKeychain: allowLoginKeychain)
-        }
         return true
     }
 
@@ -852,6 +915,10 @@ public final class AppModel {
         do { server = try URLPolicy.parseTyped(address) }
         catch let e as URLPolicyError { connectState = .failed(e.message); return }
         catch { connectState = .failed(URLPolicyError.invalid.message); return }
+        guard server.isPrivate else {
+            connectState = .failed(PairFailure.privatePairingRequired.message)
+            return
+        }
         // The server's address and this Mac's token are kept per vault.
         guard !vaultPath.isEmpty else { connectState = .failed("Create or open a vault first: the connection to your server is saved with the vault."); return }
         let path = vaultPath
@@ -979,6 +1046,7 @@ public final class AppModel {
         case .success(let list): deviceList = list
         case .failure(let failure): deviceList = []; deviceAccessMessage = failure.message
         }
+        await cleanUpPairings()
     }
 
     public func openPairingWindow(minutes: Int = 10) async {
@@ -1013,17 +1081,11 @@ public final class AppModel {
         let gen = generation
         revokingDevice = true
         defer { if gen == generation { revokingDevice = false } }
-        let lines = LineCollector()
         do {
-            let outcome = try await runner.run(
-                args: ["device", "revoke", "--json", "--vault-key-stdin", "--vault=\(vaultPath)", device.id],
-                passphrase: { [keyBox] in keyBox.get() }, onLine: { lines.add($0) })
+            try await revokeVaultSender(device.id)
             guard gen == generation else { return }
-            guard outcome.exitStatus == 0, !outcome.outputViolation else {
-                devicesMessage = "Could not revoke the vault sender."; return
-            }
         } catch {
-            if gen == generation { devicesMessage = Self.message(for: error) }
+            if gen == generation { devicesMessage = "Could not revoke the vault sender." }
             return
         }
         if device.label == macSenderLabel {
@@ -1064,17 +1126,88 @@ public final class AppModel {
         }
     }
 
+    private func revokeVaultSender(_ id: String) async throws {
+        let lines = LineCollector()
+        let outcome = try await runner.run(
+            args: ["device", "revoke", "--json", "--vault-key-stdin", "--vault=\(vaultPath)", id],
+            passphrase: { [keyBox] in keyBox.get() }, onLine: { lines.add($0) })
+        guard outcome.exitStatus == 0, !outcome.outputViolation,
+              lines.values.last.flatMap({ decodeRaw(Data($0.utf8))?.type }) == "end" else {
+            throw DeviceCommandError.failed
+        }
+    }
+
+    private var pairingCleanupRunning = false
+    private var pairingCleanupRequested = false
+
+    private struct PairingDraft: Codable {
+        let id: String
+        let label: String
+        let ownerServer: String
+    }
+
+    private func pairingDrafts(for storageKey: String) -> [PairingDraft] {
+        defaults.data(forKey: storageKey).flatMap { try? JSONDecoder().decode([PairingDraft].self, from: $0) } ?? []
+    }
+
+    private func updatePairingDrafts(for storageKey: String, _ change: (inout [PairingDraft]) -> Void) {
+        var drafts = pairingDrafts(for: storageKey)
+        change(&drafts)
+        if drafts.isEmpty { defaults.removeObject(forKey: storageKey) }
+        else { defaults.set(try? JSONEncoder().encode(drafts), forKey: storageKey) }
+    }
+
+    /// The server only lists a pairing token after collection. A draft can be cleared
+    /// after a lock or app exit, so the non-secret IDs survive until the next unlock.
+    func cleanUpPairings() async {
+        guard lockState == .unlocked, !pairingBusy, !pairingCleanupRunning,
+              let key = keyBox.get(), let (owner, token) = credentials() else { return }
+        let storageKey = "pairingDrafts." + Self.vaultIdentity(key)
+        let drafts = pairingDrafts(for: storageKey).filter { $0.ownerServer == owner.canonical }
+        guard !drafts.isEmpty else { return }
+
+        pairingCleanupRunning = true
+        defer {
+            pairingCleanupRunning = false
+            if pairingCleanupRequested { requestPairingCleanup() }
+        }
+        let gen = generation
+        let liveID = pairing?.deviceID
+        do {
+            let vaultDevices = try await readVaultDevices()
+            guard gen == generation,
+                  case .success(let serverDevices) = await PairClient.devices(server: owner, token: token, route: routeGuard),
+                  gen == generation, credentials()?.0 == owner, credentials()?.1 == token else { return }
+            for draft in drafts {
+                if serverDevices.contains(where: { $0.label == draft.label && $0.role == "upload" }) {
+                    updatePairingDrafts(for: storageKey) { $0.removeAll { $0.id == draft.id } }
+                    if pairing?.deviceID == draft.id { clearPairing() }
+                } else if liveID != draft.id {
+                    if vaultDevices.contains(where: { $0.id == draft.id && !$0.revoked }) {
+                        try await revokeVaultSender(draft.id)
+                        guard gen == generation else { return }
+                    }
+                    updatePairingDrafts(for: storageKey) { $0.removeAll { $0.id == draft.id } }
+                }
+            }
+        } catch {
+            if gen == generation { devicesMessage = "Could not revoke an unfinished vault pairing. The app will retry." }
+        }
+    }
+
     static func deviceAddArguments(vault: String, server: String, label: String) -> [String] {
         ["device", "add", "--json", "--vault-key-stdin", "--vault=\(vault)", "--server=\(server)", "--label=\(label)"]
     }
 
-    private func addVaultDevice(label: String, server: String) async throws -> DevicePairing {
+    private func addVaultDevice(label: String, server: String, deviceID: String? = nil) async throws -> DevicePairing {
         let acc = PairingAccumulator()
         let outcome = try await runner.run(
-            args: Self.deviceAddArguments(vault: vaultPath, server: server, label: label),
+            args: Self.deviceAddArguments(vault: vaultPath, server: server, label: label)
+                + (deviceID.map { ["--device-id=\($0)"] } ?? []),
             passphrase: { [keyBox] in keyBox.get() }, onLine: { acc.feed($0) })
         guard !outcome.outputViolation, outcome.exitStatus == 0,
-              let result = acc.result(label: label, server: server, expires: Date().addingTimeInterval(pairingLifetime))
+              let result = acc.result(label: label, server: server, expires: Date().addingTimeInterval(pairingLifetime)),
+              deviceID == nil || result.deviceID == deviceID
         else { throw DeviceCommandError.failed }
         return result
     }
@@ -1082,7 +1215,7 @@ public final class AppModel {
     @discardableResult
     public func createPairing(label: String, serverURL: String) async -> Bool {
         pairingMessage = nil
-        guard lockState == .unlocked, !pairingBusy, !vaultPath.isEmpty else { pairingMessage = "Unlock the vault first."; return false }
+        guard lockState == .unlocked, !pairingBusy, !vaultPath.isEmpty, let key = keyBox.get() else { pairingMessage = "Unlock the vault first."; return false }
         let label = label.trimmingCharacters(in: .whitespaces)
         guard label != macSenderLabel, !label.contains(".."), label.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$"#, options: .regularExpression) != nil else {
             pairingMessage = "Name the device with 1 to 32 characters, without spaces (letters, digits, - _ . are fine)."; return false
@@ -1093,20 +1226,40 @@ public final class AppModel {
         case .success(let s): server = s
         case .failure(let p): pairingMessage = p.message; return false
         }
-        clearPairing()
+        guard let (owner, token) = credentials() else {
+            pairingMessage = "Connect this Mac to the server first so it can check device labels."
+            return false
+        }
+        let storageKey = "pairingDrafts." + Self.vaultIdentity(key)
         let gen = generation
         pairingBusy = true
-        defer { if gen == generation { pairingBusy = false } }
+        defer {
+            pairingBusy = false
+            if pairing == nil || pairingCleanupRequested { requestPairingCleanup() }
+        }
         do {
-            let payload = try await addVaultDevice(label: label, server: server)
+            let vaultDevices = try await readVaultDevices()
+            let serverDevices = try await PairClient.devices(server: owner, token: token, route: routeGuard).get()
+            guard gen == generation, !Task.isCancelled, credentials()?.0 == owner, credentials()?.1 == token else { return false }
+            guard !vaultDevices.contains(where: { $0.label == label && !$0.revoked }),
+                  !serverDevices.contains(where: { $0.label == label }) else {
+                pairingMessage = PairFailure.labelInUse.message
+                return false
+            }
+            clearPairing()
+            let id = DeviceID.random().hex
+            updatePairingDrafts(for: storageKey) { $0.append(PairingDraft(id: id, label: label, ownerServer: owner.canonical)) }
+            let payload = try await addVaultDevice(label: label, server: server, deviceID: id)
             guard gen == generation, !Task.isCancelled else { return false }
             pairing = payload
         } catch {
-            if gen == generation { pairingMessage = "Could not create the pairing. Check whether the name is already in use in the device list." }
+            if gen == generation {
+                pairingMessage = (error as? PairFailure)?.message ?? "Could not create the pairing. Check whether the name is already in use in the device list."
+            }
             return false
         }
-        // The phone will ask the server to connect: open the server's window for it, if this Mac may.
-        if credentials() != nil { Task { await self.openPairingWindow(minutes: 10) } }
+        // Open the server’s window for the phone after the vault sender is registered.
+        Task { await self.openPairingWindow(minutes: 10) }
         pairingTask = Task { [weak self, lifetime = pairingLifetime] in
             try? await Task.sleep(nanoseconds: UInt64(lifetime * 1_000_000_000))
             if !Task.isCancelled { self?.clearPairing() }
@@ -1118,7 +1271,18 @@ public final class AppModel {
     public func clearPairing() {
         pairingTask?.cancel()
         pairingTask = nil
+        let hadPairing = pairing != nil
         pairing = nil
+        if hadPairing { requestPairingCleanup() }
+    }
+
+    private func requestPairingCleanup() {
+        if pairingBusy || pairingCleanupRunning {
+            pairingCleanupRequested = true
+        } else {
+            pairingCleanupRequested = false
+            Task { await self.cleanUpPairings() }
+        }
     }
 
     // MARK: Verify
@@ -1541,6 +1705,7 @@ public final class AppModel {
             apply(res)
             lockState = .unlocked
             refreshBinding()
+            await cleanUpPairings()
             if gen == generation { restartInboxWatcher() }
         case .success(let res):
             box.set(nil)
@@ -1575,6 +1740,9 @@ public final class AppModel {
             guard gen == generation else { return "Locked." } // never hold a key past a lock
             keyBox.set(key)
             configSHA256 = acc.configSHA256
+            if let kid = secret?.kid(), pinnedConfig()?.bindKID == kid {
+                defaults.set(Data(kid), forKey: Self.bindingRecordKey(key))
+            }
             return nil
         } catch { return Self.message(for: error) }
     }

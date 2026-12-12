@@ -182,6 +182,35 @@ func TestRecoveryOnAnotherMac(t *testing.T) {
 	}
 }
 
+// A recovery rebind replaces the old wrapper with a wrapper that needs the
+// new device secret. A stale (or missing) pin must leave the original intact.
+func TestRecoveryPasswdBindNew(t *testing.T) {
+	v, old := boundVault(t)
+	before := v.config()
+	vk := mustVK(t, v)
+	secret := core.NewDeviceSecret()
+	const next = "snowplow-canary-ivory-pancreas"
+	in := secretLine(secret) + v.recoveryKey + "\n" + next + "\n"
+	args := []string{"passwd", "--vault", v.dir, "--vault-key-stdin", "--device-secret-stdin", "--bind-new", "--json"}
+	fails(t, ndes(t, in, args...))
+	stale := fails(t, ndes(t, in, append(args, "--expect-config-sha256="+strings.Repeat("0", 64))...))
+	if !strings.Contains(stale.stdout, `"code":"config_changed"`) || !bytes.Equal(before, v.config()) {
+		t.Fatalf("refused rebind changed config: %s", stale.stdout)
+	}
+	pin := "--expect-config-sha256=" + configSHA256(before)
+	fails(t, ndes(t, in, append(args, pin, "--unbind")...))
+	r := ok(t, ndes(t, in, append(args, pin)...))
+	cfg := parseVault(t, v.dir)
+	if !cfg.Bound || cfg.KID != secret.KID() || cfg.KDF != testKDF ||
+		strings.Count(r.stdout, `"type":"passwd"`) != 1 || !strings.Contains(r.stdout, `"bound":true`) {
+		t.Fatalf("unexpected recovery rebind result: %s", r.stdout)
+	}
+	boundUnlocksTo(t, v.dir, next, secret, vk)
+	fails(t, ndes(t, next+"\n", "recovery-key", "--vault", v.dir, "--passphrase-stdin"))
+	fails(t, ndes(t, secretLine(old)+next+"\n", "recovery-key", "--vault", v.dir, "--device-secret-stdin", "--passphrase-stdin"))
+	noTemps(t, v.dir)
+}
+
 func TestUnbindAndRebind(t *testing.T) {
 	v, s := boundVault(t)
 	vk := mustVK(t, v)

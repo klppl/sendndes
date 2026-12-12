@@ -82,6 +82,10 @@ final class ConnectTests: XCTestCase {
         XCTAssertEqual(role, "upload"); XCTAssertEqual(label, "iphone-test"); XCTAssertEqual(token.count, 43)
         await m.refreshDevices()
         XCTAssertTrue(m.deviceList.contains { $0.label == "iphone-test" && $0.role == "upload" })
+        m.clearPairing()
+        await m.cleanUpPairings()
+        await m.refreshDevices()
+        XCTAssertEqual(m.vaultDevices.first { $0.label == "iphone-test" }?.revoked, false)
         // The phone's token works, only for sending.
         let up = await ping(token)
         XCTAssertEqual(up, 204)
@@ -165,6 +169,23 @@ final class ConnectTests: XCTestCase {
         XCTAssertEqual({ if case .failed = m.connectState { return true }; return false }(), true)
         m.connect(to: "http://127.0.0.1:1")   // nothing listens there
         await waitFor("unreachable") { if case .failed(let msg) = m.connectState { return msg == PairFailure.unreachable.message }; return false }
+    }
+
+    func testMacPairingRejectsPublicAddressBeforeStarting() {
+        env.model.connect(to: "https://inbox.example.com")
+        XCTAssertEqual(env.model.connectState, .failed(PairFailure.privatePairingRequired.message))
+    }
+
+    func testApprovalConflictExplainsExactLabelIsTaken() async throws {
+        let fake = FakeServer { fd, server in
+            server.write(fd, "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        }
+        defer { fake.shutdown() }
+        let url = try URLPolicy.parse("http://127.0.0.1:\(fake.port)")
+        let result = await PairClient.ownerAction(server: url, token: ownerToken, method: "POST",
+                                                   path: "/v1/pair/" + String(repeating: "a", count: 32) + "/approve")
+        guard case .failure(.labelInUse) = result else { return XCTFail("Expected a label conflict") }
+        XCTAssertTrue(PairFailure.labelInUse.message.contains("Revoke the old device or choose another label"))
     }
 
     func testPairingRejectsNonHexIDAndUntrustedRoute() async throws {

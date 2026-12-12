@@ -6,6 +6,7 @@ import NdesCore
 public struct DevicePairing: Equatable, Sendable {
     public let payload: String
     public let fingerprint: String
+    public let deviceID: String
     public let label: String
     public let server: String
     public let expires: Date
@@ -52,7 +53,7 @@ final class PairingAccumulator: @unchecked Sendable {
     func result(label: String, server: String, expires: Date) -> DevicePairing? {
         lock.lock(); defer { lock.unlock() }
         guard ended, errorCode == nil, let payload, let parsed, parsed.label == label, parsed.url == server else { return nil }
-        return DevicePairing(payload: payload, fingerprint: parsed.fingerprint, label: label, server: server, expires: expires)
+        return DevicePairing(payload: payload, fingerprint: parsed.fingerprint, deviceID: parsed.deviceID.hex, label: label, server: server, expires: expires)
     }
 }
 

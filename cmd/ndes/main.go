@@ -10,7 +10,7 @@
 //	ndes ingest --inbox <dir>
 //	ndes pull --server <url> (--token-file <file> | --token-stdin)
 //	ndes verify
-//	ndes passwd [--unbind]
+//	ndes passwd [--unbind | --bind-new]
 //	ndes bind --device-secret-stdin
 //	ndes unbind --device-secret-stdin
 //	ndes recover <vault-dir> [--force]
@@ -53,8 +53,10 @@ commands:
   pull --server <url> (--token-file <f> | --token-stdin)
                                          pull and ingest sealed files from a ndesd server
   verify                                 authenticate every file and state record
-  passwd [--unbind]                      change the passphrase (a bound vault stays bound when
+  passwd [--unbind | --bind-new]                      change the passphrase (a bound vault stays bound when
                                          the device key is given; --unbind only without it)
+                                         --bind-new takes a new --device-secret-stdin key
+                                         with --vault-key-stdin and the config pin
   recover <vault-dir> [--force] [--unverified-key]
                                          rebuild vault.json from the recovery key
   recovery-key                           print the recovery key (needs the passphrase)
@@ -86,7 +88,7 @@ common flags:
                             the file with this SHA-256; required by passwd, bind
                             and unbind under --vault-key-stdin
   --device-secret-stdin     the first stdin line is the device key (base64, 32 bytes)
-                            of a vault bound to this Mac (Mac app; SPEC 4.7)
+                            for a bound vault or a new binding (SPEC 4.7)
   --generate-passphrase     generate and show a new passphrase once (init, passwd, recover)
   --allow-weak-passphrase   bypass the strength check for a new passphrase (tests)
 

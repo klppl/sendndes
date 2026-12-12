@@ -70,7 +70,7 @@ The [guide](https://klppl.github.io/sendndes/guide/) covers each step with scree
 - **Format v4:** vaults made by 0.1.6 or earlier are not readable by this version; create a fresh vault.
 - **Not protected:** malware on an unlocked device, a weak passphrase, losing both passphrase and recovery key, or a host deleting files or rolling them back.
 
-- **Optional:** *Bind vault to this Mac* (Settings → Security) adds a secret from this Mac's Keychain to the passphrase, so a copy of the vault folder can't be attacked by guessing passphrases. Elsewhere, only the recovery key opens it. See [SECURITY.md](SECURITY.md).
+- **Optional:** *Bind vault to this Mac* (Settings → Security) adds a secret from this Mac's Keychain to the passphrase, so a copy of the vault folder can't be attacked by guessing passphrases. Elsewhere, only the recovery key opens it. When setting a new passphrase after recovery, you can bind it to this Mac in the same write. See [SECURITY.md](SECURITY.md).
 
 Argon2id for the passphrase, ChaCha20-Poly1305 for content, X25519 for inbox uploads. Full threat model: [SPEC.md §7](SPEC.md).
 

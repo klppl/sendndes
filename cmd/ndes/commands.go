@@ -985,10 +985,11 @@ func (a *app) cmdVerify(args []string) error {
 // that its kid names is supplied (R3-02), also after unlocking with
 // --vault-key-stdin; --unbind is only for when that secret is unavailable
 // (the vault was opened with the recovery key on another Mac), and writes
-// it unbound. Under --vault-key-stdin, --expect-config-sha256 is required
-// (R3-01).
+// it unbound. --bind-new wraps the key with a new secret in the same write.
+// Under --vault-key-stdin, --expect-config-sha256 is required (R3-01).
 func (a *app) cmdPasswd(args []string) (retErr error) {
 	fs := a.flags("passwd", true, true)
+	bindNew := fs.Bool("bind-new", false, "bind the new vault.json to a new device secret in the same write")
 	unbind := fs.Bool("unbind", false, "write the new vault.json unbound (a bound vault whose device key is not available)")
 	jsonFlag := fs.Bool("json", false, "one JSON object per line (for the Mac app)")
 	js := jsonLines{a.stdout}
@@ -999,6 +1000,9 @@ func (a *app) cmdPasswd(args []string) (retErr error) {
 	}()
 	if _, err := parse(fs, args, 0, 0); err != nil {
 		return err
+	}
+	if *bindNew && (!a.vaultKeyStdin || !a.deviceSecretStdin || *unbind) {
+		return errors.New("passwd: --bind-new requires --vault-key-stdin and --device-secret-stdin and cannot be combined with --unbind")
 	}
 	a.writesConfig = true
 	v, err := a.openVault(a.vaultDir())
@@ -1013,13 +1017,15 @@ func (a *app) cmdPasswd(args []string) (retErr error) {
 	defer keys.Wipe()
 	var secret *core.DeviceSecret
 	switch c := a.config; {
+	case *bindNew:
+		secret = a.deviceSecret
 	case c.Bound && c.SecretMatches(a.deviceSecret):
 		if *unbind {
 			return errors.New("passwd: --unbind is for a bound vault whose device key is not available; with the device key, use ndes unbind (passphrase not changed)")
 		}
 		secret = a.deviceSecret
 	case c.Bound && !*unbind:
-		return fmt.Errorf("%w; passphrase not changed (supply this Mac's device key with --device-secret-stdin, or pass --unbind to set a new passphrase that works without it)", core.ErrDeviceBound)
+		return fmt.Errorf("%w; passphrase not changed (supply this Mac's device key with --device-secret-stdin, use --bind-new with a new secret, or pass --unbind to set a new passphrase that works without it)", core.ErrDeviceBound)
 	}
 	pass, err := a.newPassphrase()
 	if err != nil {
@@ -1111,7 +1117,7 @@ func (a *app) cmdRecover(args []string) error {
 	if err != nil {
 		return err
 	}
-	samples := vaultSamples(v, s)
+	samples := recoverySamples(v, s)
 
 	// SPEC 4.5: check the key before asking for a passphrase.
 	rc, err := core.CheckRecoveryKey(rk, samples)
@@ -1176,22 +1182,6 @@ func (a *app) cmdRecover(args []string) error {
 		_, err = fmt.Fprintln(a.stdout, "Run `ndes ls`. If every file fails with an authentication error, the key was probably wrong: run recover again with the right key and --force. If only some files fail, those objects may be damaged: run `ndes verify`.")
 	}
 	return err
-}
-
-// readPrefix returns up to the first n bytes of a regular vault file and its
-// size, or nothing if it cannot be read.
-func readPrefix(v *dirHandle, rel string, n int) ([]byte, int64) {
-	r, size, err := v.openFileRel(rel)
-	if err != nil {
-		return nil, 0
-	}
-	defer r.Close()
-	b := make([]byte, min(int64(n), size)) // never more than the file has
-	k, err := io.ReadFull(r, b)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return nil, 0
-	}
-	return b[:k], size
 }
 
 // cmdRecoveryKey prints the recovery key of an unlocked vault. The key is VK in

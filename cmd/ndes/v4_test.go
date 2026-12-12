@@ -368,3 +368,44 @@ func TestVerifyChecksStateRecords(t *testing.T) {
 		t.Fatalf("verify: %s", r.stdout)
 	}
 }
+
+// Session-key proof uses the first authenticating record without opening any
+// object. This avoids hydrating placeholder files from the sync service.
+func TestSessionUnlockDoesNotOpenObjectsWhenARecordAuthenticates(t *testing.T) {
+	v := newVault(t)
+	src := filepath.Join(v.work, "example.txt")
+	if err := os.WriteFile(src, []byte("test data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ok(t, v.run("add", src))
+	d, err := openVaultDir(v.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	s, err := scanVault(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.objects) != 1 || len(s.records) == 0 {
+		t.Fatal("expected an object and at least one state record")
+	}
+	// A second reference to the valid record would still be a redundant open.
+	s.records = append(s.records[:1], s.records[0])
+	opens := 0
+	records, objects := vaultSamples(func(rel string) (*os.File, int64, error) {
+		opens++
+		if opens != 1 || rel != s.records[0].rel {
+			t.Fatalf("unexpected open: %s", rel)
+		}
+		return d.openFileRel(rel)
+	}, s)
+	keys, err := core.UnlockWithVaultKeySamples(v.recoveryKey, records, objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys.Wipe()
+	if opens != 1 {
+		t.Fatalf("expected one open, got %d", opens)
+	}
+}

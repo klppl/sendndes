@@ -168,6 +168,68 @@ final class BindTests: XCTestCase {
         XCTAssertEqual(model.lockState, .unlocked, model.vaultMessage ?? "nil")
     }
 
+    func testRecoveryRebindOnAnotherMacWritesOnlyABoundWrapper() async throws {
+        let rk = try await bind()
+        let oldKID = try config().bindKID
+        model.lock()
+        env.deviceKeys.items.removeAll()
+        await model.unlock(recoveryKey: rk)
+        let spawns = watchSpawns()
+        let next = "vagabond-unshackle-emporium-acrobat"
+        let set = await model.setPassphraseAfterRecovery(new: next, repeated: next, bindAgain: true)
+        XCTAssertTrue(set, model.newPassphraseMessage ?? "")
+        let rewrite = try XCTUnwrap(spawns.all.first)
+        XCTAssertEqual(spawns.all.count, 1, "the app must never run a second wrapper writer")
+        XCTAssertTrue(rewrite.contains("passwd") && rewrite.contains("--bind-new"))
+        XCTAssertFalse(rewrite.contains("--unbind"))
+        let kid = try XCTUnwrap(config().bindKID)
+        XCTAssertNotEqual(kid, oldKID)
+        XCTAssertNotNil(env.deviceKeys.items[kid])
+        let passphraseOnly = runTool(env.helper, ["recovery-key", "--vault=\(env.vault)", "--passphrase-stdin"], stdin: next + "\n")
+        XCTAssertNotEqual(passphraseOnly.status, 0)
+        model.lock()
+        await model.unlock(passphrase: next)
+        XCTAssertEqual(model.lockState, .unlocked)
+    }
+
+    func testRecoveryWithBindingRemovedRequiresConsentToWriteUnbound() async throws {
+        let rk = try await bind()
+        model.lock()
+        let altered = String(decoding: try vaultJSON(), as: UTF8.self)
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { !$0.hasPrefix("  \"bind\":") }
+            .joined(separator: "\n")
+        let bytes = Data(altered.utf8)
+        try bytes.write(to: URL(fileURLWithPath: env.vault + "/vault.json"))
+        await model.unlock(recoveryKey: rk)
+        XCTAssertTrue(model.recoveryBindingMissing)
+        let next = "vagabond-unshackle-emporium-acrobat"
+        let refused = await model.setPassphraseAfterRecovery(new: next, repeated: next, bindAgain: false)
+        XCTAssertFalse(refused)
+        XCTAssertEqual(try vaultJSON(), bytes)
+        XCTAssertTrue(model.newPassphraseMessage?.contains("binding is missing") == true)
+        let accepted = await model.setPassphraseAfterRecovery(new: next, repeated: next, bindAgain: false, confirmUnbound: true)
+        XCTAssertTrue(accepted, model.newPassphraseMessage ?? "")
+        XCTAssertNil(try config().bindKID)
+    }
+
+    func testRecoveryRebindDiscardsNewKeyWhenPinIsRejected() async throws {
+        let beforeBind = try vaultJSON()
+        let rk = try await bind()
+        model.lock()
+        env.deviceKeys.items.removeAll()
+        await model.unlock(recoveryKey: rk)
+        let configURL = URL(fileURLWithPath: env.vault + "/vault.json")
+        env.runner.beforeSpawn = { try? beforeBind.write(to: configURL, options: .atomic) }
+        defer { env.runner.beforeSpawn = nil }
+        let next = "vagabond-unshackle-emporium-acrobat"
+        let set = await model.setPassphraseAfterRecovery(new: next, repeated: next, bindAgain: true)
+        XCTAssertFalse(set)
+        XCTAssertTrue(env.deviceKeys.items.isEmpty)
+        XCTAssertEqual(model.newPassphraseMessage, "The vault settings changed on disk. Lock and unlock the vault again.")
+        XCTAssertEqual(try vaultJSON(), beforeBind)
+    }
+
     func testUnbind() async throws {
         _ = try await bind()
         var ok = await model.unbindFromThisMac(passphrase: "wrong")
