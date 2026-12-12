@@ -218,7 +218,7 @@ public struct ShareSealer: Sendable {
             try files.protect(final, level: .afterFirstUnlock)
             let sealedSize = (try? FileManager.default.attributesOfItem(atPath: final.path)[.size] as? Int64) ?? 0
             return try outbox.add(id: fileID.hex, kind: kind, sizeClass: SizeClass(bytes: plaintextSize),
-                                  sealedSize: sealedSize, pairingFP: pairing.fingerprint)
+                                  sealedSize: sealedSize, pairing: pairing.generation)
         } catch {
             try? FileManager.default.removeItem(at: final)
             outbox.discardQuietly(fileID.hex)

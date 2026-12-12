@@ -30,7 +30,8 @@ public struct PairRequest: Equatable, Sendable {
 
 public enum PairPoll: Equatable, Sendable {
     case pending
-    case approved(token: String)
+    /// `label` is the name the server gave this phone's token (the requested one, or with a `-2` suffix).
+    case approved(token: String, label: String)
 }
 
 /// The two calls a new device makes before it has a token. https only (the server address was checked when the
@@ -128,8 +129,9 @@ public enum PairClient {
             case "expired", "done": return .failure(.expired)
             case "approved":
                 guard let t = o["token"] as? String, (32...512).contains(t.utf8.count), t.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7F }),
-                      o["role"] as? String == "upload" else { return .failure(.unexpected) }
-                return .success(.approved(token: t))
+                      o["role"] as? String == "upload",
+                      let label = o["label"] as? String, PairingStore.validServerLabel(label) else { return .failure(.unexpected) }
+                return .success(.approved(token: t, label: label))
             default: return .failure(.unexpected)
             }
         }

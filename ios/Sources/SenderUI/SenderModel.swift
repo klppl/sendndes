@@ -166,10 +166,11 @@ public final class SenderModel {
                 if Task.isCancelled { return }
                 switch await PairClient.status(server: p.server, request: req) {
                 case .success(.pending): failures = 0
-                case .success(.approved(let token)):
+                case .success(.approved(let token, let serverLabel)):
                     guard let self else { return }
                     do {
-                        try self.store.save(p, token: token)
+                        // New secrets and the old identity's waiting files never exist side by side (R4-X-04).
+                        try self.replaceIdentity { try self.store.save(p, token: token, serverLabel: serverLabel) }
                         self.reloadPairing()
                         self.pingResult = nil
                         self.screen = .home
@@ -223,26 +224,35 @@ public final class SenderModel {
 
     public func folderIsValid(_ s: String) -> Bool { FileNames.validateFolder(s) != nil }
 
+    /// The pairing identity changes (pairing again, or removing it). In one step, under the outbox's cross-process
+    /// lock: every live upload is cancelled (both sessions, even ones this process has not opened, so nothing keeps
+    /// sending with the old token), the old identity's queue and sealed files are deleted, then `change` writes or
+    /// removes the pairing (R4-X-04). The upload session starts again afterwards for the new pairing.
+    func replaceIdentity(_ change: () throws -> Void) throws {
+        let running = [uploader].compactMap { $0 } + Array(extraUploaders.values)
+        uploader = nil; coordinator = nil; extraUploaders = [:]
+        let env = self.env
+        try outbox.replaceIdentity(cancelTransfers: {
+            for u in running { u.cancelAllAndInvalidate() }
+            for id in [env.uploadSessionIdentifier, env.uploadSessionIdentifier + ".share"] {
+                BackgroundUploader(identifier: id, groupIdentifier: env.appGroup) { _, _ in }.cancelAllAndInvalidate()
+            }
+        }, change: change)
+    }
+
     /// "Remove configuration": the Keychain items, the saved address, every sealed file, the history.
     public func removeConfiguration() {
-        // Stop every upload first (both sessions, even ones this process has not opened), so nothing keeps sending
-        // with the token that is about to be deleted.
-        uploader?.cancelAllAndInvalidate(); uploader = nil; coordinator = nil
-        for (_, u) in extraUploaders { u.cancelAllAndInvalidate() }
-        extraUploaders = [:]
-        for id in [env.uploadSessionIdentifier, env.uploadSessionIdentifier + ".share"] {
-            BackgroundUploader(identifier: id, groupIdentifier: env.appGroup) { _, _ in }.cancelAllAndInvalidate()
-        }
         ShareScratch.sweep(env, includingActive: true)
-        outbox.wipeAll()
         ShareScratch.sweepLegacyTemporaries()
         try? FileManager.default.removeItem(at: env.settingsURL)
         settings = SenderSettings()
         wifi.value = false
         pingResult = nil
         do {
-            try store.remove()
+            try replaceIdentity { try store.remove() }
+            outbox.wipeAll()
         } catch {
+            outbox.wipeAll()
             pairingError = "The keys could not be deleted from the Keychain. Remove the app's data in Settings, or delete the app."
             reloadPairing()
             refresh()

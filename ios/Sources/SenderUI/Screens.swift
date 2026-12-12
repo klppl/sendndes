@@ -294,12 +294,13 @@ struct SettingsView: View {
                     if let p = model.pairedInfo {
                         LabeledContent("Server", value: p.url.replacingOccurrences(of: "https://", with: ""))
                         LabeledContent("Device name", value: p.label)
+                        LabeledContent("Name on server", value: p.serverLabel)
                         LabeledContent("Check value", value: SenderPayload.spaced(p.fp))
                     }
                     Button("Pair again…") { dismiss(); model.beginScanning() }
                     Button("Remove configuration", role: .destructive) { confirmRemove = true }
                 } header: { Text("This phone") } footer: {
-                    Text("Removing deletes the keys, the saved address, waiting files and the history from this phone. To stop this phone from sending at all, also delete its line on the server and reload it.")
+                    Text("Pairing again stops every upload and deletes the files still waiting to send. Removing also deletes the keys, the saved address and the history from this phone. To stop this phone from sending at all, also remove the device named \"Name on server\" on the server.")
                 }
                 Section {
                     Text("send n*des is made by AI for one person and has had no human security audit. This phone can't read or delete anything on your server. Nothing here talks to anyone but your own server: no analytics, no third-party code.")

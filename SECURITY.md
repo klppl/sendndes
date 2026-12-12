@@ -34,6 +34,8 @@ The Mac app runs that KDF once per unlock. It then keeps the vault key in memory
 
 Each sender (a phone, the Mac itself) gets its own key from `ndes device add`, which prints a pairing payload once; treat it like a password. The inbox server holds no key and cannot read or create a file that the vault accepts. If a phone is lost, revoke it (`ndes device revoke <label>`): the vault then refuses everything it sealed, including files already waiting on the server. Ingested files are re-encrypted, so a sender cannot read them back from the vault.
 
+The iPhone app keeps what a background upload needs readable after the first unlock (iOS class C) so it can send while the phone is locked: the locked files, and a queue of their random ids, padded sizes and retry state, with the server address in `pairing.json`. Someone who holds the phone after its first unlock can therefore match a file still waiting to send with the same file on the server. They cannot read it, and sent files leave no id on the phone. Pairing again or removing the configuration cancels running uploads and deletes the waiting files in the same step ([ios/README.md](ios/README.md)).
+
 `ndes rm <id>` deletes a file and records a tombstone, so a replayed upload of it is refused. A sync service's trash, version history and backups still hold copies of the encrypted file, and a host that deletes the tombstone can bring it back (rollback is not protected, SPEC §7).
 
 ## Binding the vault to a Mac (optional)

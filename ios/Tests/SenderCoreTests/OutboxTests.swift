@@ -50,12 +50,19 @@ struct Rig {
         coordinator = UploadCoordinator(outbox: outbox, pairings: store, transport: transport, maxParallel: maxParallel)
     }
 
+    func generationIn(_ pairingJSON: String) -> String? {
+        (try? JSONSerialization.jsonObject(with: Data(pairingJSON.utf8)) as? [String: Any])?["gen"] as? String
+    }
+
+    /// The current pairing's generation (a made-up one when not paired).
+    var generation: String { store.loadUploadInfo()?.generation ?? "00000000000000aa" }
+
     /// A sealed file in the outbox with the given content bytes (not a real sealed file: the state machine does not care).
     @discardableResult
     func addItem(_ i: Int, bytes: Int = 100, kind: ItemKind = .file) throws -> SealedItem {
         let id = String(format: "%032x", i + 1)
         try pattern(bytes, seed: UInt8(i + 1)).write(to: outbox.sealedURL(id))
-        return try outbox.add(id: id, kind: kind, sizeClass: SizeClass(bytes: Int64(bytes)), sealedSize: Int64(bytes))
+        return try outbox.add(id: id, kind: kind, sizeClass: SizeClass(bytes: Int64(bytes)), sealedSize: Int64(bytes), pairing: generation)
     }
 }
 
@@ -124,14 +131,69 @@ struct Rig {
         #expect(waits.allSatisfy { $0 <= 3600 })
     }
 
-    @Test func aFileIsOnlySentToTheServerItWasLockedFor() throws {
+    /// R4-X-04: a file sealed under another pairing (a share extension that loaded the old pairing before the phone
+    /// paired again) is purged, never sent with the new token.
+    @Test func aFileLockedUnderAnotherPairingIsPurgedNotSent() throws {
         let rig = try Rig()
         let id = String(format: "%032x", 99)
         try pattern(100).write(to: rig.outbox.sealedURL(id))
-        _ = try rig.outbox.add(id: id, kind: .file, sizeClass: .under100KB, sealedSize: 100, pairingFP: "deadbeef")
+        _ = try rig.outbox.add(id: id, kind: .file, sizeClass: .under100KB, sealedSize: 100, pairing: "deadbeefdeadbeef")
         #expect(rig.coordinator.startPending().isEmpty)
-        #expect(rig.outbox.item(id)?.failure == .pairedElsewhere)
         #expect(rig.transport.count == 0, "nothing was sent to the new server")
+        #expect(rig.outbox.item(id) == nil && rig.outbox.pendingUploads().ready.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: rig.outbox.sealedURL(id).path))
+        #expect(rig.outbox.history().map(\.status) == [.discarded])
+    }
+
+    /// R4-X-04: pairing again cancels live uploads and purges the old queue in the same locked step as the new
+    /// secrets are written: inside `change` nothing of the old queue is left, and cancelling came first.
+    @Test func rePairingPurgesTheOldQueueAndCancelsTransfersInOneStep() throws {
+        let rig = try Rig()
+        let oldGen = rig.generation
+        let a = try rig.addItem(0), b = try rig.addItem(1), c = try rig.addItem(2)
+        rig.coordinator.startPending()                                  // a and b uploading
+        rig.coordinator.handle(taskID: a.id, result: .response(status: 403, body: Data()))   // a failed
+        #expect(rig.outbox.item(b.id)?.state == .uploading && rig.outbox.item(c.id)?.state == .sealed)
+        try Data().write(to: rig.outbox.newTempURL())                    // a seal half way
+        let outboxDir = rig.dir.appendingPathComponent("outbox")
+        var steps: [String] = []
+        var g = Fixture(); g.url = "https://other.example.org"; g.device = (0..<16).map { UInt8($0 + 1) }
+        try rig.outbox.replaceIdentity(cancelTransfers: { steps.append("cancel") }) {
+            steps.append("change")
+            let left = try FileManager.default.contentsOfDirectory(atPath: outboxDir.path).filter { $0 != ".lock" }
+            #expect(left.allSatisfy { $0 == "queue.json" || $0 == "history.json" }, "\(left)")
+            let q = try String(contentsOf: outboxDir.appendingPathComponent("queue.json"), encoding: .utf8)
+            #expect(!q.contains(a.id) && !q.contains(b.id) && !q.contains(c.id) && !q.contains(oldGen))
+            try rig.store.save(SenderPayload.parse(g.payload()), token: String(repeating: "N", count: 43))
+        }
+        #expect(steps == ["cancel", "change"])
+        #expect(rig.outbox.items().isEmpty && rig.outbox.pendingUploads().ready.isEmpty && rig.outbox.pendingUploads().running == 0)
+        #expect(Set(rig.outbox.history().map(\.status)) == [.discarded] && rig.outbox.history().count == 3)
+        #expect(rig.generation != oldGen, "a new pairing gets a new generation")
+        // A late result from the cancelled session changes nothing.
+        rig.coordinator.handle(taskID: b.id, result: .cancelled)
+        #expect(rig.outbox.items().isEmpty)
+        // Without the purge the new token would have been used for the old files.
+        #expect(rig.coordinator.startPending().isEmpty && rig.transport.count == 2)
+        // Removing the pairing goes the same way, and a failing change still leaves the queue purged.
+        let d = try rig.addItem(3)
+        struct Boom: Error {}
+        #expect(throws: Boom.self) { try rig.outbox.replaceIdentity(cancelTransfers: {}) { throw Boom() } }
+        #expect(rig.outbox.item(d.id) == nil && !FileManager.default.fileExists(atPath: rig.outbox.sealedURL(d.id).path))
+    }
+
+    /// R4-X-04: the Class C queue holds what the background scheduler needs and no fingerprint, no key-derived value,
+    /// no creation time.
+    @Test func theClassCQueueHoldsNoFingerprintOrCreationTime() throws {
+        let rig = try Rig()
+        let it = try rig.addItem(0, bytes: 1234)
+        let q = try String(contentsOf: rig.dir.appendingPathComponent("outbox/queue.json"), encoding: .utf8)
+        let p = try #require(rig.store.load())
+        #expect(q.contains(it.id) && q.contains(p.generation))
+        #expect(!q.contains(p.fingerprint) && !q.contains("pairingFP") && !q.contains("createdAt"))
+        #expect(!q.contains(p.deviceID.hex) && !q.contains(p.label))
+        let entry = try #require((try JSONSerialization.jsonObject(with: Data(q.utf8)) as? [String: Any])?["entries"] as? [[String: Any]]).first
+        #expect(Set(entry?.keys.map { $0 } ?? []) == ["id", "localID", "sealedSize", "pairing", "state", "attempts", "updatedAt"])
     }
 
     @Test func recoverLeavesTheOtherSessionsUploadsAlone() async throws {
@@ -327,7 +389,7 @@ struct Rig {
 
     @Test func idsAreValidatedEverywhere() throws {
         let rig = try Rig()
-        #expect(throws: OutboxError.badID) { try rig.outbox.add(id: "../../x", kind: .file, sizeClass: .under100KB, sealedSize: 1) }
+        #expect(throws: OutboxError.badID) { try rig.outbox.add(id: "../../x", kind: .file, sizeClass: .under100KB, sealedSize: 1, pairing: rig.generation) }
         #expect(rig.outbox.item("../../etc/passwd") == nil)
         rig.outbox.discard("../../etc/passwd")   // must not delete or crash
         #expect(!rig.outbox.markUploading("nothing"))
@@ -363,6 +425,7 @@ struct Rig {
         let p = try #require(rig.store.load())
         #expect(p.label == "iphone-1" && p.server.canonical == "https://inbox.example.com" && p.kAuth == Fixture().auth)
         #expect(p.deviceID == Fixture().deviceID && p.token == testToken && p.fingerprint == Fixture().fingerprint)
+        #expect(p.serverLabel == "iphone-1" && PairingStore.validGeneration(p.generation))
         #expect(try rig.secrets.read(.deviceID) == Data(Fixture().device))
         // Only the address, label and fingerprint are in the shared file; no secret, no device_id.
         let pub = try String(contentsOf: rig.dir.appendingPathComponent("config/pairing.json"), encoding: .utf8)
@@ -412,7 +475,7 @@ struct Rig {
         #expect(store.state() == .keychainLocked)
         #expect(store.load() == nil)
         let info = try #require(store.loadUploadInfo(), "uploading needs only the address and the token")
-        #expect(info.server.canonical == "https://inbox.example.com" && info.fingerprint == Fixture().fingerprint)
+        #expect(info.server.canonical == "https://inbox.example.com" && info.generation == store.publicInfo()?.gen)
         keys.locked = false
         if case .paired = store.state() {} else { Issue.record("not paired after unlock") }
         // A check value that does not belong to the key is not a pairing.
@@ -484,6 +547,28 @@ struct Rig {
         // A good pairing is never discarded.
         try rig.store.save(SenderPayload.parse(f.payload()), token: testToken)
         #expect(!rig.store.discardUnusable() && rig.store.load() != nil)
+    }
+
+    /// The phone keeps the name the server gave its token (it may differ from the requested one) and shows it.
+    @Test func theServerLabelIsKeptAndChecked() throws {
+        let rig = try Rig(paired: false)
+        try rig.store.save(SenderPayload.parse(Fixture().payload()), token: testToken, serverLabel: "iphone-1-2")
+        #expect(rig.store.load()?.serverLabel == "iphone-1-2" && rig.store.load()?.label == "iphone-1")
+        #expect(rig.store.publicInfo()?.serverLabel == "iphone-1-2")
+        for bad in ["", "-x", "a..b", "a b", String(repeating: "a", count: 33), "ü"] {
+            #expect(!PairingStore.validServerLabel(bad), "\(bad)")
+            #expect(throws: SecretStoreError.self) { try rig.store.save(SenderPayload.parse(Fixture().payload()), token: testToken, serverLabel: bad) }
+        }
+        for good in ["a", "iphone-1-2", "A.b_c-9", String(repeating: "z", count: 32)] { #expect(PairingStore.validServerLabel(good), "\(good)") }
+        // A pairing.json with a bad server label or generation is not a pairing.
+        try rig.store.save(SenderPayload.parse(Fixture().payload()), token: testToken)
+        let url = rig.dir.appendingPathComponent("config/pairing.json")
+        let good = try String(contentsOf: url, encoding: .utf8)
+        try good.replacingOccurrences(of: #""serverLabel":"iphone-1""#, with: #""serverLabel":"..""#).write(to: url, atomically: true, encoding: .utf8)
+        #expect(rig.store.load() == nil && rig.store.loadUploadInfo() == nil)
+        let gen = try #require(rig.generationIn(good))
+        try good.replacingOccurrences(of: gen, with: "XYZ").write(to: url, atomically: true, encoding: .utf8)
+        #expect(rig.store.load() == nil && rig.store.loadUploadInfo() == nil)
     }
 
     /// Unpairing removes every secret, the device_id and the saved address.
