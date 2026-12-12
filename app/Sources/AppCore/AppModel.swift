@@ -827,7 +827,8 @@ public final class AppModel {
         let gen = generation
         decrypting = true
         defer { if gen == generation { decrypting = false } }
-        let buf = SecureBuffer(expected: Int(e.size), limit: Int(viewLimit))
+        // The cap is what is still free under both limits, so a file larger than its listing can't pass either.
+        let buf = SecureBuffer(expected: Int(e.size), limit: Int(min(viewLimit, openLimit - held)))
         let outcome: HelperOutcome
         do {
             outcome = try await runner.capture(
@@ -942,8 +943,8 @@ public final class AppModel {
         lastActivity = Date()
         generation += 1
         box.set(nil)
-        runner.terminateNow()
-        Task { await runner.terminateAll() }
+        let stopEpoch = runner.terminateNow()
+        Task { await runner.terminateAll(upTo: stopEpoch) }
         TokenFile.removeAll()
         PrivateDir.removeAll()
         openFiles.forEach { $0.close() }

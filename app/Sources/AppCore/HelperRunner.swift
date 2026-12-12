@@ -20,16 +20,32 @@ public struct HelperOutcome {
 private final class Running: @unchecked Sendable {
     let lock = NSLock()
     var process: Process?
+    /// The epoch the running process was started under.
+    var processEpoch = 0
     var killed = false
-    /// Bumped by `terminate(cancelPending: true)` (the synchronous stop `lock()` calls). A job notes it before it
-    /// starts and is not spawned if it changed meanwhile, so a lock that comes while the helper is being checked
-    /// or started still stops it. The later async `terminateAll()` does not bump it: it would cancel jobs
-    /// started after the lock.
+    /// Bumped by `terminateNow()` (the synchronous stop `lock()` calls). A job notes it before it joins the
+    /// queue and is not spawned if it changed meanwhile, so a lock while the job waits, is checked or is being
+    /// started still stops it. Jobs from after the lock carry the new epoch and are left alone by the
+    /// lock's later async `terminateAll(upTo:)`.
     var epoch = 0
     func currentEpoch() -> Int { lock.lock(); defer { lock.unlock() }; return epoch }
-    func terminate(cancelPending: Bool = false) {
+    /// Bumps the epoch and stops the running process. Returns the new epoch.
+    func cancelAll() -> Int {
         lock.lock(); defer { lock.unlock() }
-        if cancelPending { epoch += 1 }
+        epoch += 1
+        killLocked()
+        return epoch
+    }
+    /// Stops the running process only if it was started before `epoch`.
+    func terminate(startedBefore epoch: Int) {
+        lock.lock(); defer { lock.unlock() }
+        if processEpoch < epoch { killLocked() }
+    }
+    func terminate() {
+        lock.lock(); defer { lock.unlock() }
+        killLocked()
+    }
+    private func killLocked() {
         guard let p = process, p.isRunning else { return }
         killed = true
         let pid = p.processIdentifier
@@ -53,7 +69,7 @@ public actor HelperRunner {
     private let helperPath: String
     private let expectedSHA256: String?
     private var busy = false
-    private var waiters: [(id: Int, cont: CheckedContinuation<Void, Error>)] = []
+    private var waiters: [(id: Int, epoch: Int, cont: CheckedContinuation<Void, Error>)] = []
     private var nextWaiter = 0
     private let running = Running()
 
@@ -70,11 +86,11 @@ public actor HelperRunner {
 
     // MARK: queue
 
-    private func acquire() async throws {
+    private func acquire(epoch: Int) async throws {
         if !busy { busy = true; return }
         let id = nextWaiter; nextWaiter += 1
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            waiters.append((id, c))
+            waiters.append((id, epoch, c))
         }
     }
 
@@ -82,15 +98,21 @@ public actor HelperRunner {
         if waiters.isEmpty { busy = false } else { waiters.removeFirst().cont.resume() } // busy stays true
     }
 
-    /// Synchronous stop of the running helper (quit and signal handlers cannot await).
-    /// Also cancels a job that is past the queue but not yet spawned.
-    public nonisolated func terminateNow() { running.terminate(cancelPending: true) }
+    /// Synchronous stop of the running helper (quit and signal handlers cannot await). Every job made before
+    /// this call (queued, being checked, or about to start) is cancelled too. Returns the epoch to hand to
+    /// `terminateAll(upTo:)`.
+    @discardableResult
+    public nonisolated func terminateNow() -> Int { running.cancelAll() }
 
-    /// Lock, sleep, quit: drop queued jobs and stop the running one (SIGTERM, then SIGKILL after 5 s).
-    public func terminateAll() {
-        let w = waiters; waiters = []
-        w.forEach { $0.cont.resume(throwing: HelperError.cancelled) }
-        running.terminate()
+    /// Lock, sleep, quit: drop queued jobs and stop the running one (SIGTERM, then SIGKILL after 5 s). With
+    /// `upTo` (from `terminateNow()`), only jobs made before that stop: this call can run late, after an unlock
+    /// has queued new work, and must not cut that off.
+    public func terminateAll(upTo epoch: Int? = nil) {
+        let keep = epoch.map { e in waiters.filter { $0.epoch >= e } } ?? []
+        let drop = waiters.filter { w in !keep.contains { $0.id == w.id } }
+        waiters = keep
+        drop.forEach { $0.cont.resume(throwing: HelperError.cancelled) }
+        if let epoch { running.terminate(startedBefore: epoch) } else { running.terminate() }
     }
 
     // MARK: run
@@ -113,10 +135,11 @@ public actor HelperRunner {
     }
 
     private func spawn(args: [String], passphrase: @escaping @Sendable () -> String?, output: Output) async throws -> HelperOutcome {
-        try await acquire()
-        defer { release() }
         let running = self.running
         let epoch = running.currentEpoch()
+        try await acquire(epoch: epoch)
+        defer { release() }
+        guard running.currentEpoch() == epoch else { throw HelperError.cancelled } // a lock while it waited
         guard let pass = passphrase() else { throw HelperError.locked }
         try verifyHelper()
         let path = helperPath
@@ -190,6 +213,7 @@ public actor HelperRunner {
         running.killed = false
         do { try p.run() } catch { running.lock.unlock(); throw HelperError.spawnFailed }
         running.process = p
+        running.processEpoch = epoch
         running.lock.unlock()
         defer { running.lock.lock(); running.process = nil; running.lock.unlock() }
 
