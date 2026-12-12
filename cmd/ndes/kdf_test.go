@@ -314,17 +314,17 @@ func TestVaultKeyStdin(t *testing.T) {
 	}
 
 	// passwd from the session key: the current passphrase is not needed again.
-	ok(t, ndes(t, rk+"\nanother long passphrase\n", "passwd", "--vault", dir, "--vault-key-stdin"))
-	unlocksTo(t, dir, "another long passphrase", vectorVK(t))
+	ok(t, ndes(t, rk+"\nvagabond-unshackle-emporium-acrobat\n", "passwd", "--vault", dir, "--vault-key-stdin"))
+	unlocksTo(t, dir, "vagabond-unshackle-emporium-acrobat", vectorVK(t))
 }
 
 // TestPasswdRaisesTheCost: passwd on a v1 vault writes v2 at the target.
 func TestPasswdRaisesTheCost(t *testing.T) {
 	dir, _ := v1Vault(t)
-	ok(t, ndes(t, vectorPass+"\nanother long passphrase\n", "passwd", "--vault", dir, "--passphrase-stdin"))
+	ok(t, ndes(t, vectorPass+"\nvagabond-unshackle-emporium-acrobat\n", "passwd", "--vault", dir, "--passphrase-stdin"))
 	if c := parseVault(t, dir); c.V != 2 || c.KDF != testKDF {
 		t.Fatalf("passwd wrote v%d %+v", c.V, c.KDF)
 	}
-	unlocksTo(t, dir, "another long passphrase", vectorVK(t))
+	unlocksTo(t, dir, "vagabond-unshackle-emporium-acrobat", vectorVK(t))
 	noTemps(t, dir)
 }
