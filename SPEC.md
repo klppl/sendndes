@@ -138,7 +138,7 @@ Failing is the default. Rebuilding vault.json from the recovery key is a separat
 
 ### 4.4 Changing the passphrase
 
-The new passphrase follows the policy in section 3. The current passphrase is used to unlock the vault.
+The new passphrase follows the policy in section 3. The current passphrase is used to unlock the vault (a client holding a session key, section 4.6, may unlock with that instead after checking the current passphrase itself).
 
 Every passphrase change generates a fresh random 16-byte salt and a fresh random wrap nonce. The new file is version 2; its `t` and `m_kib` are the old file's, each raised to at least the writer's current cost (section 4.6), never lowered. `config_aad` is recomputed (it includes the new salt). VK and all objects are unchanged.
 
