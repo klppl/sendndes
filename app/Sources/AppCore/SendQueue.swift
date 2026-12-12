@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import NdesCore
 
 public enum SendState: Equatable {
     case waiting, sending, sent, failed(String)
@@ -24,13 +25,13 @@ public final class SendQueue {
     public private(set) var running = false
 
     private let client: ServerClient
-    public var credentials: () -> (ServerURL, String, ServerKeys?)?
+    public var credentials: () async -> (ServerURL, String, InboxSealer)?
     public var credentialsProblem: () -> String = { "Set the server address and token in Settings first." }
     private var activity: NSObjectProtocol?
     private var loopTask: Task<Void, Never>?
     public var canQueue: () -> Bool = { true }
 
-    public init(client: ServerClient = ServerClient(), credentials: @escaping () -> (ServerURL, String, ServerKeys?)?) {
+    public init(client: ServerClient = ServerClient(), credentials: @escaping () async -> (ServerURL, String, InboxSealer)?) {
         self.client = client
         self.credentials = credentials
     }
@@ -94,14 +95,17 @@ public final class SendQueue {
             start()
         }
         while !Task.isCancelled, pausedReason == nil, let i = items.firstIndex(where: { $0.state == .waiting }) {
-            guard let (server, token, keys) = credentials() else {
+            let credentials = await credentials()
+            guard !Task.isCancelled else { return }
+            guard let (server, token, sealer) = credentials else {
                 pausedReason = credentialsProblem()
                 return
             }
+            guard items.indices.contains(i) else { return }
             items[i].state = .sending
             let id = items[i].id
             let spec = items[i].spec
-            let result = await client.upload(file: spec.url, name: spec.name, dir: spec.dir, server: server, token: token, keys: keys)
+            let result = await client.upload(file: spec.url, name: spec.name, dir: spec.dir, server: server, token: token, sealer: sealer)
             guard !Task.isCancelled, let j = items.firstIndex(where: { $0.id == id }) else { return }
             switch result {
             case .success:

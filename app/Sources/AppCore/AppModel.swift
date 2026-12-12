@@ -4,17 +4,6 @@ import Observation
 
 /// Holds the passphrase between unlock and lock. A Swift String cannot be wiped; dropping the
 /// reference is the most that can be done.
-/// Where the "Upgrade vault protection" sheet is.
-public enum KDFUpgradeState: Equatable, Sendable {
-    case hidden
-    case offered
-    case running
-    case succeeded
-    case failed(String)
-
-    public var isFailed: Bool { if case .failed = self { true } else { false } }
-}
-
 final class PassphraseBox: @unchecked Sendable {
     private let lock = NSLock()
     private var value: String?
@@ -87,6 +76,7 @@ public final class AppModel {
     // Pull
     public private(set) var pullRunning = false
     public private(set) var pullItems: [PullItem] = []
+    public private(set) var arrivedIDs: Set<String> = []
     public private(set) var pullSummary: String?
     public private(set) var pullMessage: String?
 
@@ -149,16 +139,8 @@ public final class AppModel {
     public var verifyMessage: String?
     public private(set) var changingPassphrase = false
 
-    /// vault.json is below the current Argon2id cost (64 MiB instead of 1 GiB): `ndes upgrade-kdf` would raise
-    /// it. Read at each unlock; Settings shows it as "standard" protection.
-    public private(set) var kdfUpgradeAvailable = false
-    /// The "Upgrade vault protection" sheet (SPEC 4.6): offered after an unlock that finds a vault below the
-    /// current cost (unless the user said not to ask again for this vault), or from Settings.
-    public private(set) var kdfUpgrade: KDFUpgradeState = .hidden
-    /// The sheet was opened from Settings (so it shows over the Settings window, not the main one).
-    public private(set) var kdfUpgradeFromSettings = false
-    public static let kdfUpgradeDeclinedKey = "kdfUpgradeDeclinedByVault"
     public var passphraseMessage: String?
+    private var configSHA256: String?
 
     // Connect this Mac to the server by approval, and approve phones
     public enum ConnectState: Equatable { case idle, asking, waitingForWindow, waiting(code: String), failed(String), connected }
@@ -166,6 +148,7 @@ public final class AppModel {
     public private(set) var phonePairing: PairingState?
     public private(set) var deviceList: [DeviceEntry] = []
     public var devicesMessage: String?
+    public private(set) var deviceAccessMessage: String?
     var pairPollInterval: TimeInterval = 2
     /// How often to ask again while the server's pairing window is closed. The server lets one address ask
     /// five times, then once every 20 s; a 429 while waiting just means "ask later".
@@ -182,7 +165,7 @@ public final class AppModel {
     private var pairingTask: Task<Void, Never>?
 
     // Bind the vault to this Mac (SPEC 4.7)
-    /// vault.json is bound to a device key (version 3): read from the file, so it is known while locked too.
+    /// vault.json is bound to a device key: read from the file, so it is known while locked too.
     /// nil: no vault, or vault.json could not be read.
     public private(set) var vaultBound: Bool?
     /// This Mac's Keychain has the device key the bound vault.json names.
@@ -233,7 +216,7 @@ public final class AppModel {
     let routeGuard: RouteGuard
     /// Legacy server preference, removed when path storage is disabled.
     public static let urlKey = "serverURL"
-    /// Server address per vault path. The token and server keys are scoped per vault in the secret store.
+    /// Server address per vault path. The token is scoped per vault in the secret store.
     public static let urlsKey = "serverURLByVault"
     public static let vaultKey = "vaultPath"
     nonisolated public static let recentVaultsKey = "recentVaults"
@@ -252,7 +235,7 @@ public final class AppModel {
     }
 
     private static func clearVaultPreferences(_ defaults: UserDefaults) {
-        for key in [vaultKey, urlsKey, urlKey, recentVaultsKey, kdfUpgradeDeclinedKey] {
+        for key in [vaultKey, urlsKey, urlKey, recentVaultsKey] {
             defaults.removeObject(forKey: key)
         }
     }
@@ -284,7 +267,7 @@ public final class AppModel {
         routeGuard = RouteGuard(extraInterfaces: { RouteGuard.parseInterfaceList(defs.string(forKey: RouteGuard.defaultsKey) ?? "") })
         sendQueue = SendQueue(client: ServerClient(route: routeGuard), credentials: { nil })
         sendQueue.canQueue = { [weak self] in self?.lockState == .unlocked }
-        sendQueue.credentials = { [weak self] in self?.sendCredentials() }
+        sendQueue.credentials = { [weak self] in await self?.sendCredentials() }
         sendQueue.credentialsProblem = { [weak self] in self?.credentialsProblem() ?? "Set the server address and token in Settings first." }
         refreshTokenState()
         refreshTouchID()
@@ -306,24 +289,65 @@ public final class AppModel {
         return (u, c.token)
     }
 
-    /// Sending requires an unlocked vault and sealing keys associated with this server.
-    func sendCredentials() -> (ServerURL, String, ServerKeys?)? {
-        guard let u = try? URLPolicy.parse(serverURLText), let c = secrets.credential() else { return nil }
-        guard c.server == u.canonical else { refreshTokenState(); return nil }
-        guard lockState == .unlocked, let keys = c.serverKeys else { return nil }
-        return (u, c.token, keys)
+    private var macSealer: InboxSealer?
+    private var macSenderMessage: String?
+    private var macSenderReapproved = false
+    public private(set) var vaultDevices: [VaultDevice] = []
+    public private(set) var revokingDevice = false
+
+    /// A non-secret installation label links this Mac's vault device to its server approval.
+    private var macSenderLabel: String {
+        let key = "macSenderLabel"
+        if let label = defaults.string(forKey: key) { return label }
+        let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(12)
+        let label = String(Self.deviceLabel().prefix(19)) + "-" + suffix
+        defaults.set(label, forKey: key)
+        return label
     }
 
-    public var hasServerKeys: Bool {
-        guard let credential = secrets.credential(), let url = try? URLPolicy.parse(serverURLText) else { return false }
-        return credential.server == url.canonical && credential.serverKeys != nil
+    /// Register on first send; in later sessions derive the sender key from VK and the vault record.
+    func sendCredentials() async -> (ServerURL, String, InboxSealer)? {
+        guard lockState == .unlocked, !revokingDevice, let (server, token) = credentials() else { return nil }
+        if let macSealer { return (server, token, macSealer) }
+
+        let gen = generation
+        let label = macSenderLabel
+        do {
+            let entries = try await readVaultDevices()
+            guard gen == generation, !Task.isCancelled else { return nil }
+            let deviceID: DeviceID
+            if let device = entries.first(where: { $0.label == label && !$0.revoked }) {
+                deviceID = try DeviceID(hex: device.id)
+            } else {
+                guard macSenderReapproved || !entries.contains(where: { $0.label == label }) else {
+                    macSenderMessage = "This Mac’s sender was revoked. Reconnect in Settings to register it again."
+                    return nil
+                }
+                // device add requires an HTTPS DNS name even though this payload stays on this Mac.
+                // The URL is never used for a request or shown as a QR code.
+                let local = "https://mac.invalid"
+                let payload = try await addVaultDevice(label: label, server: local)
+                deviceID = try PairingPayload.parse(payload.payload).deviceID
+                if gen == generation { macSenderReapproved = false }
+            }
+            guard gen == generation, !Task.isCancelled, !revokingDevice,
+                  let key = keyBox.get(), let (currentServer, currentToken) = credentials(),
+                  currentServer == server, currentToken == token else { return nil }
+            let sealer = try Vault(recoveryKey: key).makeInboxSealer(deviceID: deviceID)
+            macSealer = sealer
+            macSenderMessage = nil
+            return (server, token, sealer)
+        } catch {
+            if gen == generation { macSenderMessage = "Could not register this Mac as a vault sender. Try again." }
+            return nil
+        }
     }
 
     /// Why the send queue needs to pause.
     func credentialsProblem() -> String {
         refreshTokenState()
         if lockState != .unlocked { return "Unlock the vault to send files." }
-        if credentials() != nil && !hasServerKeys { return "Unlock again to load the vault’s sealing keys before sending." }
+        if credentials() != nil, let macSenderMessage { return macSenderMessage }
         return tokenNeedsReentry
             ? "The server address no longer matches the one the token was saved for. Enter the token again in Settings."
             : "Set the server address and token in Settings first."
@@ -344,7 +368,7 @@ public final class AppModel {
     }
 
     /// A nil token keeps the stored one. Changing the server requires re-entering the token.
-    public func saveSettings(serverURL: String, token: String?, serverKeys: ServerKeys? = nil, vaultPath newVault: String) throws {
+    public func saveSettings(serverURL: String, token: String?, vaultPath newVault: String) throws {
         let parsed: ServerURL
         do { parsed = try URLPolicy.parseTyped(serverURL) } catch let e as URLPolicyError { throw SettingsError.badURL(e.message) }
         if let t = token, !t.isEmpty {
@@ -357,9 +381,8 @@ public final class AppModel {
         let stored = secrets.credential()
         if let stored, stored.server != parsed.canonical, (token ?? "").isEmpty { throw SettingsError.tokenRequiredForNewHost }
         let effectiveToken = (token != nil && !token!.isEmpty) ? token! : stored?.token
-        let effectiveKeys = serverKeys ?? (stored?.server == parsed.canonical ? stored?.serverKeys : nil)
         if let t = effectiveToken {
-            do { try secrets.setCredential(token: t, server: parsed.canonical, serverKeys: effectiveKeys) } catch { throw SettingsError.keychain }
+            do { try secrets.setCredential(token: t, server: parsed.canonical) } catch { throw SettingsError.keychain }
         }
         serverURLText = parsed.canonical
         storeURL(parsed.canonical, for: scopeVault)
@@ -368,8 +391,6 @@ public final class AppModel {
             switchVault(to: newVault)
         }
         restartInboxWatcher() // the address or token may have changed
-        let path = vaultPath
-        Task { await updateServerKeysFromVault(expectedVault: path) }
     }
 
     private func storeURL(_ url: String, for vault: String) {
@@ -378,7 +399,7 @@ public final class AppModel {
         if rememberVaults { defaults.set(sessionURLs, forKey: Self.urlsKey) }
     }
 
-    /// Each vault has its own server address, token and keys, so a send never uses another vault's.
+    /// Each vault has its own server address and token.
     private func switchVault(to path: String) {
         lock()
         vaultPath = path
@@ -390,10 +411,6 @@ public final class AppModel {
         refreshTokenState()
         refreshTouchID()
         refreshBinding()
-    }
-
-    public func saveSettings(serverURL: String, token: String?, vaultPath newVault: String) throws {
-        try saveSettings(serverURL: serverURL, token: token, serverKeys: nil, vaultPath: newVault)
     }
 
     // MARK: Create a vault
@@ -416,7 +433,7 @@ public final class AppModel {
             let o = try await runner.run(args: ["init", "--json", "--passphrase-stdin", "--", folder],
                                          passphrase: { passphrase }, onLine: { acc.feed($0) })
             guard gen == generation, !Task.isCancelled else { return }
-            guard !o.outputViolation, acc.endSeen, acc.errorCode == nil, let key = acc.recoveryKey else {
+            guard o.exitStatus == 0, !o.outputViolation, acc.endSeen, acc.errorCode == nil, let key = acc.recoveryKey else {
                 createMessage = acc.errorCode == "not-empty"
                     ? "That folder isn't empty. Choose or create an empty folder."
                     : "The vault could not be created."
@@ -449,7 +466,7 @@ public final class AppModel {
     }
 
     /// Forgets the current vault on this Mac: it is locked, and its Touch ID passphrase, server address,
-    /// token and server keys are deleted. The vault folder itself is left alone. Then switches to `next`
+    /// token is deleted. The vault folder itself is left alone. Then switches to `next`
     /// (another vault) or, when `next` is empty, to no vault.
     public func forgetVault(switchingTo next: String = "") {
         let path = vaultPath
@@ -460,10 +477,6 @@ public final class AppModel {
         secrets.deleteToken()
         sessionURLs[path] = nil
         if rememberVaults { defaults.set(sessionURLs, forKey: Self.urlsKey) }
-        if var declined = defaults.dictionary(forKey: Self.kdfUpgradeDeclinedKey) as? [String: Bool] {
-            declined[path] = nil
-            defaults.set(declined, forKey: Self.kdfUpgradeDeclinedKey)
-        }
         switchVault(to: next)
     }
 
@@ -503,82 +516,6 @@ public final class AppModel {
             b.remove(vault: path)
             refreshTouchID()
             vaultMessage = "The saved passphrase no longer works. Type the passphrase."
-        }
-    }
-
-    // MARK: KDF upgrade (SPEC 4.6)
-
-    /// "Don't ask again for this vault" was ticked for the open vault.
-    var kdfUpgradeDeclined: Bool {
-        (defaults.dictionary(forKey: Self.kdfUpgradeDeclinedKey) as? [String: Bool])?[vaultPath] == true
-    }
-
-    /// Settings > Security > "Upgrade…": opens the same sheet, whether or not the user declined before.
-    public func offerKDFUpgrade() {
-        guard lockState == .unlocked, kdfUpgradeAvailable, kdfUpgrade != .running else { return }
-        kdfUpgradeFromSettings = true
-        kdfUpgrade = .offered
-    }
-
-    /// "Not now": asked again at the next unlock, unless `dontAskAgain` (stored per vault path).
-    public func declineKDFUpgrade(dontAskAgain: Bool) {
-        guard kdfUpgrade == .offered || kdfUpgrade.isFailed else { return }
-        if dontAskAgain, rememberVaults, !vaultPath.isEmpty {
-            var d = defaults.dictionary(forKey: Self.kdfUpgradeDeclinedKey) as? [String: Bool] ?? [:]
-            d[vaultPath] = true
-            defaults.set(d, forKey: Self.kdfUpgradeDeclinedKey)
-        }
-        kdfUpgrade = .hidden
-    }
-
-    /// Closes the sheet after the result was shown.
-    public func dismissKDFUpgrade() {
-        guard kdfUpgrade == .succeeded || kdfUpgrade.isFailed else { return }
-        kdfUpgrade = .hidden
-    }
-
-    /// "Upgrade": runs `ndes upgrade-kdf` with the passphrase this session was unlocked with. The helper re-wraps
-    /// the vault key at the current cost and replaces vault.json in one rename after checking the new file, so
-    /// a lock (which stops the helper) leaves either the old file or the new one, both valid.
-    public func upgradeKDF() async {
-        guard lockState == .unlocked, kdfUpgrade == .offered || kdfUpgrade.isFailed, !vaultPath.isEmpty else { return }
-        let secret: DeviceSecretBox?
-        switch deviceSecretForCurrentVault() {
-        case .unbound: secret = nil
-        case .here(let s): secret = s
-        case .missing: kdfUpgrade = .failed(Self.boundElsewhereMessage); return
-        }
-        defer { secret?.wipe() }
-        let gen = generation
-        kdfUpgrade = .running
-        let acc = KDFUpgradeAccumulator()
-        let result: KDFUpgradeState
-        do {
-            let o = try await runner.run(
-                args: ["upgrade-kdf", "--json", "--passphrase-stdin"] + (secret != nil ? ["--device-secret-stdin"] : []) + ["--vault=\(vaultPath)"],
-                passphrase: { [box] in box.get().map { Self.stdin(secret, $0) } },  // nil after a lock, so the job does not start
-                onLine: { acc.feed($0) })
-            if o.outputViolation {
-                result = .failed("The helper produced unexpected output. vault.json was not changed.")
-            } else if acc.succeeded {
-                result = .succeeded
-            } else {
-                result = .failed(Self.message(forKDFUpgradeError: acc.errorCode, exit: o.exitStatus))
-            }
-        } catch { result = .failed(Self.message(for: error)) }
-        guard gen == generation else { return } // locked meanwhile: lock() closed the sheet
-        if result == .succeeded { kdfUpgradeAvailable = false }
-        kdfUpgrade = result
-    }
-
-    static func message(forKDFUpgradeError code: String?, exit: Int32) -> String {
-        switch code {
-        case "read-only": return "The vault folder is read-only, so vault.json could not be replaced. Nothing was changed."
-        case "changed": return "vault.json changed while upgrading (another Mac or ndes?). Nothing was changed; try again."
-        case "wrong-passphrase": return "The passphrase no longer opens vault.json (was it changed elsewhere?). Lock and unlock again."
-        case "device-bound": return boundElsewhereMessage
-        case nil: return "The upgrade failed (exit \(exit)). vault.json was not changed."
-        default: return "The upgrade failed. vault.json was not changed."
         }
     }
 
@@ -622,7 +559,11 @@ public final class AppModel {
 
     /// The device key a passphrase job on the current vault needs. The caller wipes it after the job.
     func deviceSecretForCurrentVault() -> DeviceSecretLookup {
-        guard let kid = readVaultConfig()?.bindKID else { return .unbound }
+        deviceSecret(for: readVaultConfig())
+    }
+
+    private func deviceSecret(for config: VaultConfig?) -> DeviceSecretLookup {
+        guard let kid = config?.bindKID else { return .unbound }
         guard let s = deviceKeys?.load(kid: kid) else { return .missing }
         return .here(s)
     }
@@ -640,7 +581,7 @@ public final class AppModel {
     @discardableResult
     public func bindToThisMac(passphrase: String, recoveryKey typed: String, allowLoginKeychain: Bool = false) async -> Bool {
         bindMessage = nil
-        guard lockState == .unlocked, !bindBusy, let store = deviceKeys, let held = box.get(), let session = keyBox.get() else {
+        guard lockState == .unlocked, !bindBusy, !changingPassphrase, let store = deviceKeys, let held = box.get(), let session = keyBox.get() else {
             bindMessage = "Unlock the vault with its passphrase first."; return false
         }
         guard !store.needsLoginKeychain || allowLoginKeychain else {
@@ -664,7 +605,8 @@ public final class AppModel {
                 : "That is not a recovery key: it has 56 letters and digits in groups of four."
             return false
         }
-        if readVaultConfig()?.isBound == true {
+        guard let config = pinnedConfig() else { bindMessage = Self.configChangedMessage; return false }
+        if config.isBound {
             refreshBinding()
             bindMessage = deviceKeyHere ? "This vault is already bound to this Mac." : Self.boundElsewhereMessage
             return deviceKeyHere
@@ -686,24 +628,28 @@ public final class AppModel {
         defer { bindBusy = false }
         let acc = BindAccumulator()
         var spawnError: Error?
+        var helperSucceeded = false
         do {
-            _ = try await runner.run(
-                args: ["bind", "--json", "--device-secret-stdin", "--vault=\(path)"],
-                passphrase: { [box] in box.get().map { Self.stdin(secret, "\($0)\n\(typed)") } },
+            let outcome = try await runner.run(
+                args: ["bind", "--json", "--device-secret-stdin", "--vault-key-stdin", "--expect-config-sha256=\(config.sha256Hex)", "--vault=\(path)"],
+                passphrase: { [keyBox] in keyBox.get().map { Self.stdin(secret, "\($0)\n\(passphrase)") } },
                 onLine: { acc.feed($0) })
+            helperSucceeded = outcome.exitStatus == 0 && !outcome.outputViolation
         } catch { spawnError = error }
+        if acc.errorCode == "config_changed" { store.remove(kid: kid) }
         // A cloud update or interrupted helper can hide the winning config. Retain the key if the result is uncertain.
         let nowBound = readVaultConfig(at: path)?.bindKID == kid
         refreshBinding()
         guard gen == generation else { return nowBound }
-        if nowBound {
+        if helperSucceeded, acc.succeeded, acc.bound == true, nowBound {
+            configSHA256 = acc.configSHA256
             bindMessage = "This vault is now bound to this Mac."
         } else if let spawnError {
             bindMessage = Self.message(for: spawnError)
         } else {
             bindMessage = Self.message(forBindError: acc.errorCode)
         }
-        return nowBound
+        return helperSucceeded && acc.succeeded && nowBound
     }
 
     /// Turns the binding off: `ndes unbind` re-wraps vault.json without the device key (same passphrase and
@@ -711,13 +657,11 @@ public final class AppModel {
     @discardableResult
     public func unbindFromThisMac(passphrase: String) async -> Bool {
         bindMessage = nil
-        guard lockState == .unlocked, !bindBusy, let store = deviceKeys, let held = box.get() else {
+        guard lockState == .unlocked, !bindBusy, !changingPassphrase, let store = deviceKeys, let held = box.get() else {
             bindMessage = "Unlock the vault with its passphrase first."; return false
         }
         guard Self.sameSecret(passphrase, held) else { bindMessage = "The passphrase is wrong."; return false }
-        guard let config = readVaultConfig() else {
-            bindMessage = "Could not read vault.json."; return false
-        }
+        guard let config = pinnedConfig() else { bindMessage = Self.configChangedMessage; return false }
         guard let kid = config.bindKID else {
             refreshBinding(); bindMessage = "This vault is not bound."; return true
         }
@@ -732,17 +676,18 @@ public final class AppModel {
         var helperSucceeded = false
         do {
             let outcome = try await runner.run(
-                args: ["unbind", "--json", "--device-secret-stdin", "--vault=\(path)"],
-                passphrase: { [box] in box.get().map { Self.stdin(secret, $0) } },
+                args: ["unbind", "--json", "--device-secret-stdin", "--vault-key-stdin", "--expect-config-sha256=\(config.sha256Hex)", "--vault=\(path)"],
+                passphrase: { [keyBox] in keyBox.get().map { Self.stdin(secret, "\($0)\n\(passphrase)") } },
                 onLine: { acc.feed($0) })
             helperSucceeded = outcome.exitStatus == 0 && !outcome.outputViolation && !outcome.killedByUs && !outcome.stdinFailed
         } catch { spawnError = error }
         let cfg = readVaultConfig(at: path)
-        let unbound = helperSucceeded && acc.succeeded && acc.bound == false && cfg?.isBound == false
+        let unbound = helperSucceeded && acc.succeeded && acc.bound == false && cfg?.sha256Hex == acc.configSHA256
         if unbound { store.remove(kid: kid) }
         refreshBinding()
         guard gen == generation else { return unbound }
         if unbound {
+            configSHA256 = acc.configSHA256
             bindMessage = "The vault is no longer bound to this Mac. The passphrase opens it anywhere again."
         } else if let spawnError {
             bindMessage = Self.message(for: spawnError)
@@ -752,6 +697,13 @@ public final class AppModel {
         return unbound
     }
 
+    private static let configChangedMessage = "The vault settings changed on disk. Lock and unlock the vault again."
+
+    private func pinnedConfig() -> VaultConfig? {
+        guard let config = readVaultConfig(), config.sha256Hex == configSHA256 else { return nil }
+        return config
+    }
+
     static func message(forBindError code: String?) -> String {
         switch code {
         case "wrong-recovery-key": return "That is not this vault's recovery key. Nothing was changed."
@@ -759,7 +711,7 @@ public final class AppModel {
         case "wrong-passphrase": return "The passphrase no longer opens vault.json (was it changed elsewhere?). Lock and unlock again."
         case "bound-elsewhere", "device-bound": return boundElsewhereMessage
         case "read-only": return "The vault folder is read-only, so vault.json could not be replaced. Nothing was changed."
-        case "changed": return "vault.json changed meanwhile (another Mac or ndes?). Nothing was changed; try again."
+        case "config_changed", "changed": return configChangedMessage
         default: return "vault.json could not be rewritten. Nothing was changed."
         }
     }
@@ -779,13 +731,11 @@ public final class AppModel {
     @discardableResult
     public func setPassphraseAfterRecovery(new: String, repeated: String, bindAgain: Bool, allowLoginKeychain: Bool = false) async -> Bool {
         newPassphraseMessage = nil
-        guard lockState == .unlocked, sessionFromRecoveryKey, !changingPassphrase, !busy, keyBox.isSet else { return false }
+        guard lockState == .unlocked, sessionFromRecoveryKey, !changingPassphrase, !bindBusy, !busy, keyBox.isSet else { return false }
         guard new == repeated else { newPassphraseMessage = "The two passphrases are different."; return false }
         if let refusal = PassphrasePolicy.assess(new).refusal { newPassphraseMessage = refusal; return false }
         let path = vaultPath
-        guard let config = readVaultConfig(at: path) else {
-            newPassphraseMessage = "Could not read vault.json."; return false
-        }
+        guard let config = pinnedConfig() else { newPassphraseMessage = Self.configChangedMessage; return false }
         let oldKID = config.bindKID
         let secret: DeviceSecretBox?
         if let oldKID, deviceKeys?.location(kid: oldKID) != nil {
@@ -801,26 +751,27 @@ public final class AppModel {
         if bindAgain, secret == nil, bindingNeedsLoginKeychain, !allowLoginKeychain {
             newPassphraseMessage = "Confirm login-keychain storage before binding."; return false
         }
-        var arguments = ["passwd", "--vault-key-stdin", "--vault=\(path)"]
+        var arguments = ["passwd", "--json", "--vault-key-stdin", "--expect-config-sha256=\(config.sha256Hex)", "--vault=\(path)"]
         if secret != nil { arguments.append("--device-secret-stdin") }
         else if oldKID != nil { arguments.append("--unbind") }
         let gen = generation
         changingPassphrase = true
         defer { if gen == generation { changingPassphrase = false } }
-        let lines = LineCollector()
+        let acc = BindAccumulator()
         do {
             let o = try await runner.run(
                 args: arguments,
                 passphrase: { [keyBox] in keyBox.get().map { Self.stdin(secret, "\($0)\n\(new)") } },
-                onLine: { lines.add($0) })
+                onLine: { acc.feed($0) })
             guard gen == generation else { return false }
-            guard !o.outputViolation, o.exitStatus == 0, lines.values == ["Passphrase changed."] else {
-                newPassphraseMessage = "The passphrase could not be set. Nothing was written."; return false
+            guard !o.outputViolation, o.exitStatus == 0, acc.succeeded else {
+                newPassphraseMessage = Self.message(forBindError: acc.errorCode); return false
             }
         } catch {
             if gen == generation { newPassphraseMessage = Self.message(for: error) }
             return false
         }
+        configSHA256 = acc.configSHA256
         box.set(new)
         sessionFromRecoveryKey = false
         newPassphraseOffered = false
@@ -829,6 +780,7 @@ public final class AppModel {
         }
         refreshBinding()
         passphraseMessage = "New passphrase set. The recovery key is the same."
+        changingPassphrase = false
         if bindAgain, bindAvailable, secret == nil, let key = keyBox.get() {
             await bindToThisMac(passphrase: new, recoveryKey: key, allowLoginKeychain: allowLoginKeychain)
         }
@@ -884,7 +836,8 @@ public final class AppModel {
         for u in host.lowercased().unicodeScalars {
             let ok = (u.value >= 0x61 && u.value <= 0x7A) || (u.value >= 0x30 && u.value <= 0x39) || u == "-" || u == "_"
             let c: Character = ok ? Character(u) : "-"
-            if c == "-", out.last == "-" || out.isEmpty { continue }
+            if out.isEmpty, c == "-" || c == "_" { continue }
+            if c == "-", out.last == "-" { continue }
             out.append(c)
         }
         out = String(out.prefix(32)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
@@ -911,12 +864,22 @@ public final class AppModel {
         connectTask = Task { [weak self] in
             // A cancelled attempt that ends late must not forget the task of a newer one.
             defer { if self?.connectGeneration == gen { self?.connectTask = nil } }
+            if let self, let (currentServer, token) = self.credentials(), currentServer == server {
+                if case .failure(let failure) = await PairClient.ownerAction(
+                    server: server, token: token, method: "POST", path: "/v1/pair/open",
+                    json: ["minutes": 5, "role": "both"], route: route),
+                   failure == .ownerViaProxy, !Task.isCancelled {
+                    self.connectState = .failed(failure.message)
+                    return
+                }
+            }
+            guard let label = self?.macSenderLabel else { return }
             let req: PairRequestInfo
             // A closed pairing window is the usual first-run case: keep asking until the owner opens it.
             let windowDeadline = Date().addingTimeInterval(5 * 60)
             var waitedForWindow = false
             while true {
-                let result = await PairClient.request(server: server, label: Self.deviceLabel(), role: "both", route: route)
+                let result = await PairClient.request(server: server, label: label, role: "both", route: route)
                 if Task.isCancelled { return }
                 if case .success(let r) = result { req = r; break }
                 guard case .failure(let f) = result else { return }
@@ -939,10 +902,15 @@ public final class AppModel {
                 switch status {
                 case .success(.pending): failures = 0
                 case .success(.done): self?.connectState = .failed("The token was already collected. Connect again."); return
-                case .success(.approved(let token, _, _)):
+                case .success(.approved(let token, let role, let approvedLabel)):
                     guard let self, self.vaultPath == path, self.connectGeneration == gen, !Task.isCancelled else { return }
+                    guard role == "both", approvedLabel == label else {
+                        self.connectState = .failed("The server did not approve this Mac for send and pull access.")
+                        return
+                    }
                     do {
                         try self.saveSettings(serverURL: server.canonical, token: token, vaultPath: path)
+                        self.macSenderReapproved = true
                         self.connectState = .connected
                     } catch {
                         self.connectState = .failed("The token could not be saved in your Keychain.")
@@ -965,25 +933,62 @@ public final class AppModel {
 
     // MARK: Devices (this Mac approves phones)
 
-    public func refreshDevices() async {
-        guard let (server, token) = credentials() else { devicesMessage = "Connect to the server first."; return }
-        let gen = generation
-        let result = await PairClient.pairingState(server: server, token: token, route: routeGuard)
-        guard gen == generation, credentials()?.0 == server, credentials()?.1 == token else { return }
-        switch result {
-        case .success(let st): phonePairing = st; devicesMessage = nil
-        case .failure(let f): devicesMessage = f.message; return
+    private enum DeviceCommandError: Error { case failed }
+
+    private func readVaultDevices() async throws -> [VaultDevice] {
+        let lines = LineCollector(limit: ListingAccumulator.maxFiles + 1)
+        let outcome = try await runner.run(
+            args: ["device", "list", "--json", "--vault-key-stdin", "--vault=\(vaultPath)"],
+            passphrase: { [keyBox] in keyBox.get() }, onLine: { lines.add($0) })
+        let records = lines.values
+        guard outcome.exitStatus == 0, !outcome.outputViolation,
+              let last = records.last, decodeRaw(Data(last.utf8))?.type == "end" else { throw DeviceCommandError.failed }
+        return try records.dropLast().map { line in
+            let data = Data(line.utf8)
+            guard decodeRaw(data)?.type == "device",
+                  let device = try? JSONDecoder().decode(VaultDevice.self, from: data),
+                  isValidID(device.id) else { throw DeviceCommandError.failed }
+            return device
         }
-        if case .success(let list) = await PairClient.devices(server: server, token: token, route: routeGuard),
-           gen == generation, credentials()?.0 == server, credentials()?.1 == token { deviceList = list }
     }
 
-    /// Opens the server's pairing window so a phone can ask (it closes by itself).
+    public func refreshDevices() async {
+        let gen = generation
+        if lockState == .unlocked {
+            do {
+                let list = try await readVaultDevices()
+                guard gen == generation else { return }
+                vaultDevices = list
+                if list.contains(where: { $0.id == macSealer?.deviceID.hex && $0.revoked }) { macSealer = nil }
+            } catch {
+                if gen == generation { deviceAccessMessage = "Could not read the vault’s device list." }
+                return
+            }
+        }
+        guard let (server, token) = credentials() else { deviceAccessMessage = "Connect to the server to manage its access tokens."; return }
+        let result = await PairClient.pairingState(server: server, token: token, route: routeGuard)
+        guard gen == generation, credentials()?.0 == server, credentials()?.1 == token else { return }
+        deviceAccessMessage = nil
+        switch result {
+        case .success(let state): phonePairing = state
+        case .failure(let failure): phonePairing = nil; deviceAccessMessage = failure.message
+        }
+        let devices = await PairClient.devices(server: server, token: token, route: routeGuard)
+        guard gen == generation, credentials()?.0 == server, credentials()?.1 == token else { return }
+        switch devices {
+        case .success(let list): deviceList = list
+        case .failure(let failure): deviceList = []; deviceAccessMessage = failure.message
+        }
+    }
+
     public func openPairingWindow(minutes: Int = 10) async {
         guard let (server, token) = credentials() else { devicesMessage = "Connect to the server first."; return }
-        if case .failure(let f) = await PairClient.ownerAction(server: server, token: token, method: "POST", path: "/v1/pair/open", json: ["minutes": minutes], route: routeGuard) {
-            devicesMessage = f.message; return
-        }
+        let gen = generation
+        let result = await PairClient.ownerAction(server: server, token: token, method: "POST", path: "/v1/pair/open",
+                                                  json: ["minutes": minutes, "role": "upload"], route: routeGuard)
+        guard gen == generation else { return }
+        if case .failure(let failure) = result { devicesMessage = failure.message; return }
+        devicesMessage = nil
         await refreshDevices()
     }
 
@@ -994,37 +999,92 @@ public final class AppModel {
                   request.isPhone || confirmedRole == request.role else { return }
         }
         guard let (server, token) = credentials() else { return }
-        if case .failure(let f) = await PairClient.ownerAction(server: server, token: token, method: "POST", path: "/v1/pair/\(id)/\(approve ? "approve" : "deny")", route: routeGuard) {
-            devicesMessage = f.message
+        let gen = generation
+        let result = await PairClient.ownerAction(server: server, token: token, method: "POST",
+                                                   path: "/v1/pair/\(id)/\(approve ? "approve" : "deny")", route: routeGuard)
+        guard gen == generation else { return }
+        if case .failure(let failure) = result { devicesMessage = failure.message; return }
+        devicesMessage = nil
+        await refreshDevices()
+    }
+
+    public func revokeDevice(_ device: VaultDevice) async {
+        guard lockState == .unlocked, !revokingDevice, isValidID(device.id) else { return }
+        let gen = generation
+        revokingDevice = true
+        defer { if gen == generation { revokingDevice = false } }
+        let lines = LineCollector()
+        do {
+            let outcome = try await runner.run(
+                args: ["device", "revoke", "--json", "--vault-key-stdin", "--vault=\(vaultPath)", device.id],
+                passphrase: { [keyBox] in keyBox.get() }, onLine: { lines.add($0) })
+            guard gen == generation else { return }
+            guard outcome.exitStatus == 0, !outcome.outputViolation else {
+                devicesMessage = "Could not revoke the vault sender."; return
+            }
+        } catch {
+            if gen == generation { devicesMessage = Self.message(for: error) }
+            return
         }
+        if device.label == macSenderLabel {
+            macSealer = nil
+            macSenderReapproved = false
+            sendQueue.clearOnLock()
+        }
+        await revokeServerToken(device.label, vaultRevoked: true)
+    }
+
+    public func revokeServerToken(_ label: String) async {
+        guard !revokingDevice else { return }
+        if let device = vaultDevices.first(where: { $0.label == label && !$0.revoked }) {
+            await revokeDevice(device)
+        } else {
+            await revokeServerToken(label, vaultRevoked: false)
+        }
+    }
+
+    private func revokeServerToken(_ label: String, vaultRevoked: Bool) async {
+        let gen = generation
+        let prefix = vaultRevoked ? "Vault sender revoked. " : ""
+        guard let (server, token) = credentials(),
+              let encoded = label.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."))
+        else {
+            await refreshDevices()
+            if gen == generation { devicesMessage = prefix + "Connect to the server to remove its token." }
+            return
+        }
+        let result = await PairClient.ownerAction(server: server, token: token, method: "DELETE", path: "/v1/devices/" + encoded, route: routeGuard)
+        guard gen == generation else { return }
         await refreshDevices()
+        guard gen == generation else { return }
+        if case .failure(let failure) = result, failure != .expired {
+            devicesMessage = prefix + "Server token could not be revoked. " + failure.message
+        } else {
+            devicesMessage = prefix + "Server token removed."
+        }
     }
 
-    public func revokeDevice(_ label: String) async {
-        guard let (server, token) = credentials(), let l = label.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")) else { return }
-        if case .failure(let f) = await PairClient.ownerAction(server: server, token: token, method: "DELETE", path: "/v1/devices/" + l, route: routeGuard) { devicesMessage = f.message }
-        await refreshDevices()
+    static func deviceAddArguments(vault: String, server: String, label: String) -> [String] {
+        ["device", "add", "--json", "--vault-key-stdin", "--vault=\(vault)", "--server=\(server)", "--label=\(label)"]
     }
 
-    // MARK: Add device
-
-    /// The helper's arguments for a pairing. Nothing secret goes on the command line: the vault key is
-    /// written to the helper's stdin, and the payload comes back on its stdout.
-    static func senderConfigArguments(vault: String, server: String, label: String) -> [String] {
-        ["sender-config", "--json", "--vault-key-stdin", "--pair", "--vault=\(vault)", "--server=\(server)", "--label=\(label)"]
+    private func addVaultDevice(label: String, server: String) async throws -> DevicePairing {
+        let acc = PairingAccumulator()
+        let outcome = try await runner.run(
+            args: Self.deviceAddArguments(vault: vaultPath, server: server, label: label),
+            passphrase: { [keyBox] in keyBox.get() }, onLine: { acc.feed($0) })
+        guard !outcome.outputViolation, outcome.exitStatus == 0,
+              let result = acc.result(label: label, server: server, expires: Date().addingTimeInterval(pairingLifetime))
+        else { throw DeviceCommandError.failed }
+        return result
     }
 
-    /// Makes the QR payload for a phone (`ndes sender-config --pair`): the server address and the vault's public
-    /// sealing keys, no token. The pairing is kept in
-    /// memory only, and cleared after `pairingLifetime` seconds, on lock, and when the app is deactivated.
-    /// The phone then asks the server to connect, and the request is approved on the server or in this app;
-    /// no token line is involved (`pairing.tokenLine` is empty for these codes).
     @discardableResult
     public func createPairing(label: String, serverURL: String) async -> Bool {
         pairingMessage = nil
         guard lockState == .unlocked, !pairingBusy, !vaultPath.isEmpty else { pairingMessage = "Unlock the vault first."; return false }
         let label = label.trimmingCharacters(in: .whitespaces)
-        guard (1...32).contains(label.utf8.count), label.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7f }) else {
+        guard label != macSenderLabel, !label.contains(".."), label.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$"#, options: .regularExpression) != nil else {
             pairingMessage = "Name the device with 1 to 32 characters, without spaces (letters, digits, - _ . are fine)."; return false
         }
         // The same rules as the iPhone app, so the phone never scans a code it then refuses.
@@ -1037,23 +1097,13 @@ public final class AppModel {
         let gen = generation
         pairingBusy = true
         defer { if gen == generation { pairingBusy = false } }
-        let acc = PairingAccumulator()
-        let expires = Date().addingTimeInterval(pairingLifetime)
         do {
-            let o = try await runner.run(
-                args: Self.senderConfigArguments(vault: vaultPath, server: server, label: label),
-                passphrase: { [keyBox] in keyBox.get() },
-                onLine: { acc.feed($0) })
-            guard gen == generation else { return false }
-            guard !o.outputViolation, o.exitStatus == 0, let p = acc.result(label: label, server: server, expires: expires) else {
-                pairingMessage = acc.errorCode == "bad-argument"
-                    ? "The server address or device name was not accepted."
-                    : "The pairing could not be created. Nothing was changed."
-                return false
-            }
-            pairing = p
+            let payload = try await addVaultDevice(label: label, server: server)
+            guard gen == generation, !Task.isCancelled else { return false }
+            pairing = payload
         } catch {
-            pairingMessage = Self.message(for: error); return false
+            if gen == generation { pairingMessage = "Could not create the pairing. Check whether the name is already in use in the device list." }
+            return false
         }
         // The phone will ask the server to connect: open the server's window for it, if this Mac may.
         if credentials() != nil { Task { await self.openPairingWindow(minutes: 10) } }
@@ -1107,7 +1157,7 @@ public final class AppModel {
     @discardableResult
     public func changePassphrase(current: String, new: String, repeated: String) async -> Bool {
         passphraseMessage = nil
-        guard lockState == .unlocked, !changingPassphrase, !busy, let held = box.get() else {
+        guard lockState == .unlocked, !changingPassphrase, !bindBusy, !busy, let held = box.get() else {
             passphraseMessage = "Unlock the vault first."; return false
         }
         guard Self.sameSecret(current, held) else { passphraseMessage = "The current passphrase is wrong."; return false }
@@ -1117,8 +1167,9 @@ public final class AppModel {
         }
         guard !Self.sameSecret(new, held) else { passphraseMessage = "That is the passphrase you already use."; return false }
         // A bound vault stays bound: the helper needs this Mac's device key for that (SPEC 4.7).
+        guard let config = pinnedConfig() else { passphraseMessage = Self.configChangedMessage; return false }
         let secret: DeviceSecretBox?
-        switch deviceSecretForCurrentVault() {
+        switch deviceSecret(for: config) {
         case .unbound: secret = nil
         case .here(let s): secret = s
         case .missing: passphraseMessage = Self.boundElsewhereMessage; return false
@@ -1127,22 +1178,23 @@ public final class AppModel {
         let gen = generation
         changingPassphrase = true
         defer { if gen == generation { changingPassphrase = false } }
-        let lines = LineCollector()
+        let acc = BindAccumulator()
         do {
             // The helper reads the device key (bound vaults), the vault key (the current passphrase was checked
             // above), then the new passphrase, one per line.
             let o = try await runner.run(
-                args: ["passwd", "--vault-key-stdin"] + (secret != nil ? ["--device-secret-stdin"] : []) + ["--vault=\(vaultPath)"],
+                args: ["passwd", "--json", "--vault-key-stdin", "--expect-config-sha256=\(config.sha256Hex)"] + (secret != nil ? ["--device-secret-stdin"] : []) + ["--vault=\(vaultPath)"],
                 passphrase: { [keyBox] in keyBox.get().map { Self.stdin(secret, "\($0)\n\(new)") } },
-                onLine: { lines.add($0) })
+                onLine: { acc.feed($0) })
             guard gen == generation else { return false }
-            guard !o.outputViolation, o.exitStatus == 0, lines.values == ["Passphrase changed."] else {
-                passphraseMessage = "The passphrase could not be changed. Nothing was written."; return false
+            guard !o.outputViolation, o.exitStatus == 0, acc.succeeded else {
+                passphraseMessage = Self.message(forBindError: acc.errorCode); return false
             }
         } catch {
             if gen == generation { passphraseMessage = Self.message(for: error) }
             return false
         }
+        configSHA256 = acc.configSHA256
         box.set(new)
         if touchIDEnabled, let b = biometric {
             do { try b.save(passphrase: new, vault: vaultPath) } catch { b.remove(vault: vaultPath); refreshTouchID() }
@@ -1151,10 +1203,40 @@ public final class AppModel {
         return true
     }
 
+    public private(set) var deleting = false
+
+    public func delete(_ entry: FileEntry) async {
+        guard lockState == .unlocked, !deleting, !busy, isValidID(entry.id),
+              entries.contains(where: { $0.id == entry.id }) else { return }
+        let gen = generation
+        deleting = true
+        vaultMessage = nil
+        defer { if gen == generation { deleting = false } }
+        let lines = LineCollector()
+        do {
+            let outcome = try await runner.run(
+                args: ["rm", "--json", "--vault-key-stdin", "--vault=\(vaultPath)", entry.id],
+                passphrase: { [keyBox] in keyBox.get() }, onLine: { lines.add($0) })
+            guard gen == generation else { return }
+            if outcome.exitStatus == 0, !outcome.outputViolation,
+               lines.values.contains(where: {
+                   let record = decodeRaw(Data($0.utf8))
+                   return record?.type == "removed" && record?.id == entry.id
+               }) {
+                entries.removeAll { $0.id == entry.id }
+                arrivedIDs.remove(entry.id)
+                verifyReport = nil
+            } else {
+                vaultMessage = "Could not finish deleting this file. Refresh the vault and try again."
+            }
+        } catch {
+            if gen == generation { vaultMessage = Self.message(for: error) }
+        }
+    }
+
     // MARK: Add files straight into the vault
 
-    /// Files and folders are encrypted one by one with `ndes add`. Each run re-derives the key (about half a
-    /// second), so a large folder takes a while.
+    /// Files and folders are encrypted one by one with `ndes add`.
     public func addToVault(urls: [URL]) {
         guard lockState == .unlocked else { return }
         let exp = InputExpander.expand(urls)
@@ -1424,7 +1506,7 @@ public final class AppModel {
                 passphrase: { [keyBox] in keyBox.get() },
                 onLine: { acc.feed($0) })
             guard gen == generation else { return }
-            guard !o.outputViolation, acc.endSeen, acc.errorCode == nil, let key = acc.recoveryKey else {
+            guard o.exitStatus == 0, !o.outputViolation, acc.endSeen, acc.errorCode == nil, let key = acc.recoveryKey, acc.configSHA256 != nil else {
                 keyBox.set(nil)
                 lockState = .locked
                 switch acc.errorCode {
@@ -1435,7 +1517,7 @@ public final class AppModel {
                 return
             }
             keyBox.set(key)
-            kdfUpgradeAvailable = acc.kdfUpgradeAvailable
+            configSHA256 = acc.configSHA256
         } catch {
             guard gen == generation else { return }
             keyBox.set(nil)
@@ -1446,7 +1528,6 @@ public final class AppModel {
         sessionFromRecoveryKey = true
         await finishUnlock(generation: gen)
         if gen == generation, lockState == .unlocked {
-            kdfUpgrade = .hidden  // needs the passphrase
             newPassphraseOffered = true
         }
     }
@@ -1460,29 +1541,25 @@ public final class AppModel {
             apply(res)
             lockState = .unlocked
             refreshBinding()
-            if kdfUpgradeAvailable, !kdfUpgradeDeclined, !sessionFromRecoveryKey { kdfUpgradeFromSettings = false; kdfUpgrade = .offered }
-            await updateServerKeysFromVault(expectedVault: vaultPath)
             if gen == generation { restartInboxWatcher() }
         case .success(let res):
             box.set(nil)
             keyBox.set(nil)
-            kdfUpgradeAvailable = false
+            configSHA256 = nil
             sessionFromRecoveryKey = false
             lockState = .locked
             vaultMessage = Self.message(forListingError: res.errorCode)
         case .failure(let m):
             box.set(nil)
             keyBox.set(nil)
-            kdfUpgradeAvailable = false
+            configSHA256 = nil
             sessionFromRecoveryKey = false
             lockState = .locked
             vaultMessage = m
         }
     }
 
-    /// Runs Argon2id once for this unlock: the helper unlocks with the passphrase, says whether vault.json is
-    /// below the current KDF cost (it never raises it by itself, SPEC 4.6), and hands back the vault key, which every later job
-    /// of this session gets instead of the passphrase. Returns an error message, or nil once the key is held.
+    /// Runs Argon2id once and records the session key and digest of the configuration the helper unlocked.
     private func openSession(generation gen: Int, deviceSecret secret: DeviceSecretBox?) async -> String? {
         let acc = InitAccumulator()
         do {
@@ -1491,13 +1568,13 @@ public final class AppModel {
                 passphrase: { [box] in box.get().map { Self.stdin(secret, $0) } },  // nil after a lock, so the job does not start
                 onLine: { acc.feed($0) })
             if o.outputViolation { return "The helper produced unexpected output." }
-            guard acc.endSeen, acc.errorCode == nil, let key = acc.recoveryKey else {
+            guard o.exitStatus == 0, acc.endSeen, acc.errorCode == nil, let key = acc.recoveryKey, acc.configSHA256 != nil else {
                 return acc.errorCode == nil ? "The vault could not be unlocked (the helper failed, exit \(o.exitStatus))."
                                             : Self.message(forListingError: acc.errorCode)
             }
             guard gen == generation else { return "Locked." } // never hold a key past a lock
             keyBox.set(key)
-            kdfUpgradeAvailable = acc.kdfUpgradeAvailable
+            configSHA256 = acc.configSHA256
             return nil
         } catch { return Self.message(for: error) }
     }
@@ -1508,7 +1585,7 @@ public final class AppModel {
     /// True while something that uses the passphrase or the network is running. A pull the watcher started
     /// does not count: background work never keeps the vault unlocked (the lock cuts it off; the files that
     /// were not brought in stay on the server and come in after the next unlock).
-    public var workRunning: Bool { bindBusy || (pullRunning && !autoPullRunning) || busy || decrypting || adding || exporting || creating || verifying || changingPassphrase || kdfUpgrade == .running || pairingBusy || !sendQueue.isIdle }
+    public var workRunning: Bool { deleting || revokingDevice || bindBusy || (pullRunning && !autoPullRunning) || busy || decrypting || adding || exporting || creating || verifying || changingPassphrase || pairingBusy || !sendQueue.isIdle }
 
     /// Called every few seconds. Locks after `autoLockMinutes` without input, but not while work is running
     /// (the lock then comes on the first tick after it finishes). Sleep, screen lock and session resign
@@ -1536,9 +1613,12 @@ public final class AppModel {
         generation += 1
         box.set(nil)
         keyBox.set(nil)
+        configSHA256 = nil
+        macSealer = nil
+        macSenderReapproved = false
+        macSenderMessage = nil
         let stopEpoch = runner.terminateNow()
         Task { await runner.terminateAll(upTo: stopEpoch) }
-        TokenFile.removeAll()
         PrivateDir.removeAll()
         openFiles.forEach { $0.close() }
         openFiles = []
@@ -1552,6 +1632,10 @@ public final class AppModel {
         pairingMessage = nil
         phonePairing = nil
         deviceList = []
+        vaultDevices = []
+        revokingDevice = false
+        devicesMessage = nil
+        deviceAccessMessage = nil
         verifying = false
         verifyReport = nil
         verifyMessage = nil
@@ -1561,18 +1645,17 @@ public final class AppModel {
         newPassphraseOffered = false
         newPassphraseMessage = nil
         bindMessage = nil
-        kdfUpgrade = .hidden          // closes the sheet; an upgrade in flight is stopped with the other jobs
-        kdfUpgradeFromSettings = false
-        kdfUpgradeAvailable = false
         entries = []
         listingProblems = 0
         listingStale = false
         pullItems = []
+        arrivedIDs = []
         pullSummary = nil
         pullMessage = nil
         pullRunning = false
         busy = false
         adding = false
+        deleting = false
         addItems = []
         addNotes = []
         vaultMessage = nil
@@ -1585,7 +1668,7 @@ public final class AppModel {
     }
 
     public func rebuildListing() async {
-        guard lockState == .unlocked, !busy else { return }
+        guard lockState == .unlocked, !busy, !deleting else { return }
         let gen = generation
         busy = true
         vaultMessage = nil
@@ -1620,33 +1703,6 @@ public final class AppModel {
             if !res.endSeen && res.errorCode == nil { return .failure("The listing is incomplete (the helper failed, exit \(o.exitStatus)).") }
             return .success(res)
         } catch { return .failure(Self.message(for: error)) }
-    }
-
-    /// Asks the helper for the inbox server's keys (the unlocked vault's key is already held).
-    func serverKeys() async -> ServerKeys? {
-        guard lockState == .unlocked, !vaultPath.isEmpty else { return nil }
-        let lines = LineCollector()
-        do {
-            let o = try await runner.run(
-                args: ["server-config", "--vault-key-stdin", "--vault=\(vaultPath)"],
-                passphrase: { [keyBox] in keyBox.get() },
-                onLine: { lines.add($0) })
-            guard !o.outputViolation, o.exitStatus == 0 else { return nil }
-            return ServerKeys(lines: lines.values)
-        } catch { return nil }
-    }
-
-    /// Automatically stores the vault's server keys into the Keychain if a server token is configured.
-    func updateServerKeysFromVault(expectedVault: String? = nil) async {
-        guard expectedVault == nil || expectedVault == vaultPath else { return }
-        guard lockState == .unlocked, let cred = secrets.credential(), let s = cred.server,
-              s == (try? URLPolicy.parse(serverURLText))?.canonical else { return }
-        if cred.serverKeys != nil { return }
-        let path = vaultPath
-        let gen = generation
-        if let keys = await serverKeys(), generation == gen, vaultPath == path, secrets.credential() == cred {
-            try? secrets.setCredential(token: cred.token, server: s, serverKeys: keys)
-        }
     }
 
     static func message(for error: Error) -> String {
@@ -1695,23 +1751,17 @@ public final class AppModel {
         let gen = generation
         pullRunning = true
         autoPullRunning = automatic
-        if !automatic { pullItems = []; pullSummary = nil; pullMessage = nil }
+        if !automatic { pullItems = []; arrivedIDs = []; pullSummary = nil; pullMessage = nil }
         defer { if gen == generation { pullRunning = false; autoPullRunning = false } }
 
-        let tf: TokenFile
-        do { tf = try TokenFile.create(token: token, base: tempBase) } catch {
-            fail("Could not create the temporary token file.")
-            return false
-        }
-        defer { tf.remove() }
-        let acc = PullAccumulator(onStarted: { tf.remove() })
+        let acc = PullAccumulator()
         let outcome: HelperOutcome
         do {
             outcome = try await runner.run(
                 args: ["pull", "--json", "--vault-key-stdin", "--vault=\(vaultPath)",
-                       "--server=\(server.canonical)", "--token-file=\(tf.filePath)"]
+                       "--server=\(server.canonical)", "--token-stdin"]
                     + (routeGuard.extraInterfaces().isEmpty ? [] : ["--tailscale-interfaces=\(routeGuard.extraInterfaces().joined(separator: ","))"]),
-                passphrase: { [keyBox] in keyBox.get() },
+                passphrase: { [keyBox] in keyBox.get().map { $0 + "\n" + token } },
                 onLine: { acc.feed($0) })
         } catch {
             if gen == generation { fail(Self.message(for: error)) }
@@ -1722,20 +1772,34 @@ public final class AppModel {
         if !automatic { pullItems = r.items }
         if outcome.outputViolation { fail("The helper produced unexpected output."); return false }
         if let code = r.errorCode {
-            fail(Self.message(forPullError: code))
+            if code == "unauthorized", !server.isPrivate,
+               case .failure(.ownerViaProxy) = await ServerClient(route: routeGuard).listInbox(server: server, token: token) {
+                guard gen == generation else { return false }
+                fail(PairFailure.ownerViaProxy.message)
+            } else {
+                guard gen == generation else { return false }
+                fail(Self.message(forPullError: code))
+            }
             return false
         }
-        guard r.endSeen else {
+        guard r.complete else {
             fail("The pull did not finish (the helper failed, exit \(outcome.exitStatus)).")
             return false
         }
         if r.ingested > 0 || r.already > 0 { listingStale = true }
         if automatic {
-            guard r.ingested > 0 || r.failed > 0 || r.deleteFailed > 0 else { return true }
+            guard r.ingested > 0 || r.replays > 0 || r.failed > 0 || r.deleteFailed > 0 else { return true }
             pullItems = r.items
             pullMessage = nil
         }
+        if let key = keyBox.get(), let vault = try? Vault(recoveryKey: key) {
+            arrivedIDs = Set(r.items.compactMap { item in
+                guard item.kind == .ingested, let inboxID = try? FileID(inboxPath: item.id + ".inb") else { return nil }
+                return vault.ingestID(inboxID).hex
+            })
+        }
         var parts = ["\(r.ingested) added", "\(r.already) already in the vault"]
+        if r.replays > 0 { parts.append("\(r.replays) deleted file replays refused") }
         let na = r.items.filter { $0.kind == .notAuthentic }.count
         if na > 0 { parts.append("\(na) rejected as not authentic and left on the server") }
         let other = r.failed - na
@@ -1799,7 +1863,11 @@ public final class AppModel {
                 }
                 switch await client.listInbox(server: server, token: token) {
                 case .success(let l): ids = Set(l)
-                case .failure: guard alive() else { return }; await backoff(); continue
+                case .failure(let failure):
+                    guard alive() else { return }
+                    if failure == .ownerViaProxy { pullMessage = failure.message }
+                    await backoff()
+                    continue
                 }
             } else {
                 let asked = Date()
@@ -1812,10 +1880,15 @@ public final class AppModel {
                     // A reply that comes back at once with nothing new is not a working long poll (a proxy
                     // in between, say): do not spin on it.
                     if !w.arrived, Date().timeIntervalSince(asked) < 1 { await nap(5) }
-                case .failure: guard alive() else { return }; await backoff(); continue
+                case .failure(let failure):
+                    guard alive() else { return }
+                    if failure == .ownerViaProxy { pullMessage = failure.message }
+                    await backoff()
+                    continue
                 }
             }
             guard alive() else { return }
+            if pullMessage == PairFailure.ownerViaProxy.message { pullMessage = nil }
             listNow = false
             failures = 0
             if ids.isSubset(of: known) { known = ids; continue }
@@ -1840,7 +1913,7 @@ public final class AppModel {
         case "wrong-passphrase": return "Wrong passphrase."
         case "not-a-vault": return "This folder isn't a vault. Choose the folder that contains vault.json, or create a new vault."
         case "vault-unreadable": return "The vault could not be read (damaged or unsupported)."
-        case "token-file": return "The helper could not read the temporary token file."
+        case "token-file": return "The helper could not read the server token from stdin."
         case "server-url": return "The helper refused the server address."
         case "unauthorized": return "The server rejected the token."
         case "rate-limited": return "The server is refusing requests for a while (too many failed logins or uploads)."
@@ -1854,9 +1927,13 @@ public final class AppModel {
 final class LineCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [String] = []
+    private let limit: Int
+
+    init(limit: Int = 4) { self.limit = limit }
+
     func add(_ d: Data) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard lines.count < 4, let s = String(data: d, encoding: .utf8) else { return false }
+        guard lines.count < limit, let s = String(data: d, encoding: .utf8) else { return false }
         lines.append(s); return true
     }
     var values: [String] { lock.lock(); defer { lock.unlock() }; return lines }
@@ -1865,7 +1942,7 @@ final class LineCollector: @unchecked Sendable {
 /// The result of `ndes verify`: the summary line plus how many FAIL and warn lines came before it.
 public struct VerifyReport: Equatable, Sendable {
     public let objects: Int
-    public let inboxFiles: Int
+    public let stateRecords: Int
     public let problems: Int
     public let junk: Int
     public let warnings: Int
@@ -1878,7 +1955,7 @@ final class VerifyAccumulator: @unchecked Sendable {
     private var warn = 0
     private var last: String?
     private static let summary = try! NSRegularExpression(
-        pattern: #"^checked (\d+) object\(s\) and (\d+) inbox file\(s\): (\d+) problem\(s\), (\d+) junk file\(s\) ignored$"#)
+        pattern: #"^checked (\d+) object\(s\) and (\d+) state record\(s\): (\d+) problem\(s\), (\d+) junk file\(s\) ignored$"#)
     func feed(_ d: Data) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard let s = String(data: d, encoding: .utf8) else { return false }
@@ -1893,6 +1970,6 @@ final class VerifyAccumulator: @unchecked Sendable {
         guard let m = Self.summary.firstMatch(in: l, range: r), m.numberOfRanges == 5 else { return nil }
         func n(_ i: Int) -> Int? { Range(m.range(at: i), in: l).flatMap { Int(l[$0]) } }
         guard let o = n(1), let i = n(2), let p = n(3), let j = n(4) else { return nil }
-        return VerifyReport(objects: o, inboxFiles: i, problems: p, junk: j, warnings: warn)
+        return VerifyReport(objects: o, stateRecords: i, problems: p, junk: j, warnings: warn)
     }
 }

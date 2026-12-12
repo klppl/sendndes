@@ -1,4 +1,5 @@
 import XCTest
+import NdesCore
 @testable import AppCore
 
 @MainActor
@@ -7,7 +8,7 @@ final class PairingTests: XCTestCase {
     override func setUpWithError() throws { env = try Env(startServer: false) }
     override func tearDown() async throws { env?.teardown() }
 
-    func testPairingCreatesPayloadFingerprintAndTokenLine() async throws {
+    func testPairingCreatesSeparateSenderKeys() async throws {
         let m = env.model
         let early = await m.createPairing(label: "iphone", serverURL: "https://inbox.example.com")
         XCTAssertFalse(early, "locked")
@@ -15,23 +16,28 @@ final class PairingTests: XCTestCase {
         let ok = await m.createPairing(label: "iphone", serverURL: "https://inbox.example.com")
         XCTAssertTrue(ok, m.pairingMessage ?? "nil")
         let p = try XCTUnwrap(m.pairing)
-        XCTAssertTrue(p.payload.hasPrefix("ndes-sender2:"), "the phone asks the server to pair: no token in the code")
-        XCTAssertEqual(p.fingerprint.count, 8)
-        XCTAssertEqual(p.tokenLine, "")
+        XCTAssertTrue(p.payload.hasPrefix("ndes-sender3:"), "the phone asks the server to pair: no token in the code")
+        XCTAssertEqual(p.fingerprint.count, 16)
         // The payload decodes to the documented JSON.
-        let body = String(p.payload.dropFirst("ndes-sender2:".count))
+        let body = String(p.payload.dropFirst("ndes-sender3:".count))
             .replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
         let json = try XCTUnwrap(Data(base64Encoded: body + String(repeating: "=", count: (4 - body.count % 4) % 4)))
         let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: json) as? [String: Any])
-        XCTAssertEqual(obj["v"] as? Int, 2)
+        XCTAssertEqual(obj["v"] as? Int, 3)
         XCTAssertEqual(obj["url"] as? String, "https://inbox.example.com")
         XCTAssertEqual(obj["label"] as? String, "iphone")
         XCTAssertEqual(obj["fp"] as? String, p.fingerprint)
         XCTAssertNil(obj["token"], "no token in a pairing code")
         XCTAssertNotNil(obj["inbox_pub"]); XCTAssertNotNil(obj["k_auth"])
-        // There is nothing random in it any more: no token is made here, the phone asks the server for its own.
-        _ = await m.createPairing(label: "iphone", serverURL: "https://inbox.example.com")
-        XCTAssertEqual(m.pairing?.payload, p.payload)
+        let first = try PairingPayload.parse(p.payload)
+        let duplicate = await m.createPairing(label: "iphone", serverURL: "https://inbox.example.com")
+        XCTAssertFalse(duplicate)
+        let other = await m.createPairing(label: "other-phone", serverURL: "https://inbox.example.com")
+        XCTAssertTrue(other)
+        let second = try PairingPayload.parse(try XCTUnwrap(m.pairing?.payload))
+        XCTAssertNotEqual(first.deviceID, second.deviceID)
+        XCTAssertNotEqual(first.kAuth, second.kAuth)
+
     }
 
     func testRejectedInputsNeverRunTheHelper() async {
@@ -72,20 +78,20 @@ final class PairingTests: XCTestCase {
         XCTAssertNil(m.pairing, "gone after its lifetime")
 
         m.pairingLifetime = 60
-        _ = await m.createPairing(label: "a", serverURL: "https://inbox.example.com")
+        _ = await m.createPairing(label: "b", serverURL: "https://inbox.example.com")
         XCTAssertNotNil(m.pairing)
         m.lock()
         XCTAssertNil(m.pairing, "gone on lock")
 
         await env.unlock()
-        _ = await m.createPairing(label: "a", serverURL: "https://inbox.example.com")
+        _ = await m.createPairing(label: "c", serverURL: "https://inbox.example.com")
         m.clearPairing()   // the window closing, or the app losing focus
         XCTAssertNil(m.pairing)
     }
 
     func testNothingSecretOnTheCommandLine() async {
-        let args = AppModel.senderConfigArguments(vault: "/v", server: "https://inbox.example.com", label: "iphone")
-        XCTAssertEqual(args, ["sender-config", "--json", "--vault-key-stdin", "--pair", "--vault=/v", "--server=https://inbox.example.com", "--label=iphone"])
+        let args = AppModel.deviceAddArguments(vault: "/v", server: "https://inbox.example.com", label: "iphone")
+        XCTAssertEqual(args, ["device", "add", "--json", "--vault-key-stdin", "--vault=/v", "--server=https://inbox.example.com", "--label=iphone"])
         await env.unlock()
         _ = await env.model.createPairing(label: "iphone", serverURL: "https://inbox.example.com")
         let secret = String(env.model.pairing?.payload.dropFirst(13) ?? "")
@@ -95,30 +101,27 @@ final class PairingTests: XCTestCase {
     }
 
     func testQRCodeRoundTrips() throws {
-        let payload = "ndes-sender1:" + String(repeating: "AbC-_123", count: 80)
+        let payload = "ndes-sender3:" + String(repeating: "AbC-_123", count: 80)
         let img = try XCTUnwrap(QRCode.image(for: payload))
         XCTAssertGreaterThan(img.width, 200)
         XCTAssertEqual(QRCode.decode(img), payload)
     }
 
-    func testAccumulatorIsStrict() {
-        func run(_ lines: [String]) -> DevicePairing? {
-            let a = PairingAccumulator()
-            for l in lines { _ = a.feed(Data(l.utf8)) }
-            return a.result(label: "x", server: "https://a", expires: Date())
+    func testAccumulatorIsStrict() throws {
+        let server = "https://a.example"
+        let payload = try PairingPayload(url: server, inboxPub: Array(0..<32), deviceID: .random(),
+                                         kAuth: Array(repeating: 7, count: 32), label: "x")
+        let record = #"{"type":"payload","payload":"\#(payload.serialized())","fp":"\#(payload.fingerprint)","device_id":"\#(payload.deviceID.hex)","label":"x"}"#
+        let end = #"{"type":"end"}"#
+        func result(_ lines: [String]) -> DevicePairing? {
+            let acc = PairingAccumulator()
+            guard lines.allSatisfy({ acc.feed(Data($0.utf8)) }) else { return nil }
+            return acc.result(label: "x", server: server, expires: Date())
         }
-        let good = [#"{"type":"payload","payload":"ndes-sender1:abc","fp":"0123abcd"}"#,
-                    #"{"type":"token-line","line":"upload x \#(String(repeating: "a", count: 64))"}"#, #"{"type":"end"}"#]
-        XCTAssertNotNil(run(good))
-        XCTAssertNotNil(run([#"{"type":"payload","payload":"ndes-sender2:abc","fp":"0123abcd"}"#, good[2]]), "a pairing payload has no token line")
-        XCTAssertNil(run([#"{"type":"payload","payload":"ndes-sender2:abc","fp":"0123abcd"}"#, good[1], good[2]]), "a pairing payload with a token line")
-        XCTAssertNil(run([good[0].replacingOccurrences(of: "sender1", with: "sender1"), good[2]]), "an old payload needs its token line")
-        XCTAssertNil(run(Array(good.dropLast())), "no end record")
-        XCTAssertNil(run([good[0], good[1], #"{"type":"error","code":"other"}"#]))
-        XCTAssertNil(run([#"{"type":"payload","payload":"nope","fp":"0123abcd"}"#, good[1], good[2]]))
-        XCTAssertNil(run([#"{"type":"payload","payload":"ndes-sender1:abc","fp":"XYZ"}"#, good[1], good[2]]))
-        XCTAssertNil(run([good[0], #"{"type":"token-line","line":"both x aa"}"#, good[2]]))
-        XCTAssertNil(run(good + [#"{"type":"surprise"}"#]))
-        XCTAssertNil(run([good[0], good[0], good[1], good[2]]), "a repeated payload record")
+        XCTAssertNotNil(result([record, end]))
+        XCTAssertNil(result([record]))
+        XCTAssertNil(result([record, record, end]))
+        XCTAssertNil(result([record, end, #"{"type":"surprise"}"#]))
+        XCTAssertNil(result([record.replacingOccurrences(of: payload.fingerprint, with: String(repeating: "0", count: 16)), end]))
     }
 }

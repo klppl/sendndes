@@ -2,15 +2,15 @@ import Foundation
 import XCTest
 import CryptoKit
 import Security
+import NdesCore
 @testable import AppCore
 
 final class MemorySecrets: SecretStoring {
     var value: String?
     var server: String?
-    var keys: ServerKeys?
-    func credential() -> StoredCredential? { value.map { StoredCredential(token: $0, server: server, serverKeys: keys) } }
-    func setCredential(token: String, server: String, serverKeys: ServerKeys?) throws { value = token; self.server = server; self.keys = serverKeys }
-    func deleteToken() { value = nil; server = nil; keys = nil }
+    func credential() -> StoredCredential? { value.map { StoredCredential(token: $0, server: server) } }
+    func setCredential(token: String, server: String) throws { value = token; self.server = server }
+    func deleteToken() { value = nil; server = nil }
 }
 
 final class MemoryBiometric: BiometricUnlocking {
@@ -37,8 +37,8 @@ final class MemoryDeviceKeys: DeviceKeyStoring {
     func remove(kid: [UInt8]) { items[kid] = nil }
 }
 
-let testSealingKeys = ServerKeys(inboxPub: Data(0..<32).base64EncodedString(),
-                                 kAuth: Data(repeating: 0xAB, count: 32).base64EncodedString())!
+let testSealer = InboxSealer(inboxPub: Array(0..<32), deviceID: .random(),
+                             kAuthBytes: [UInt8](repeating: 0xAB, count: 32))
 
 struct ToolResult { var status: Int32; var out: Data; var err: Data }
 
@@ -144,10 +144,9 @@ final class Env {
         for d in [inbox, tokenBase] { try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
         let ini = runTool(helper, ["init", vault, "--passphrase-stdin", "--allow-weak-passphrase"], stdin: passphrase + "\n")
         XCTAssertEqual(ini.status, 0, String(decoding: ini.err, as: UTF8.self))
-        let cfg = runTool(helper, ["server-config", "--vault=\(vault)", "--passphrase-stdin"], stdin: passphrase + "\n")
-        XCTAssertEqual(cfg.status, 0)
-        FileManager.default.createFile(atPath: tmp + "/server.conf", contents: cfg.out, attributes: [.posixPermissions: 0o600])
-        FileManager.default.createFile(atPath: tmp + "/ndesd.token", contents: Data((goodToken + "\n").utf8), attributes: [.posixPermissions: 0o600])
+        let hash = SHA256.hash(data: Data(goodToken.utf8)).map { String(format: "%02x", $0) }.joined()
+        try Data("both owner-test \(hash)\n".utf8).write(to: URL(fileURLWithPath: tmp + "/ndesd.tokens"))
+        chmod(tmp + "/ndesd.tokens", 0o600)
         runner = HelperRunner(helperPath: helper, expectedSHA256: sha256Hex(of: helper))
         let suite = UserDefaults(suiteName: defaultsName)!
         suite.set(true, forKey: AppModel.rememberVaultsKey)
@@ -156,7 +155,6 @@ final class Env {
         // The inbox watcher is off in tests unless a test turns it on: it would pull behind their backs.
         suite.set(false, forKey: AppModel.autoPullKey)
         secrets.value = goodToken
-        secrets.keys = ServerKeys(text: String(decoding: cfg.out, as: UTF8.self))
         secrets.server = "http://127.0.0.1:\(port)"
         model = AppModel(defaults: suite, secrets: secrets, runner: runner, biometric: biometric, deviceKeys: deviceKeys, tempBase: tokenBase)
         if startServer { try startServerProcess(maxUploadBytes: maxUploadBytes, extraArgs: serverArgs) }
@@ -165,13 +163,16 @@ final class Env {
     func startServerProcess(maxUploadBytes: Int64 = 64 << 20, extraArgs: [String] = []) throws {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: binDir + "/ndesd")
-        p.arguments = ["--enable-server-sealing", "--config", tmp + "/server.conf", "--token-file", tmp + "/ndesd.token", "--inbox", inbox,
-                       "--listen", "127.0.0.1:\(port)", "--max-upload-bytes", String(maxUploadBytes), "--max-sealed-bytes", String(maxUploadBytes)] + extraArgs
-        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+        p.arguments = ["--tokens-file", tmp + "/ndesd.tokens", "--inbox", inbox,
+                       "--listen", "127.0.0.1:\(port)", "--max-sealed-bytes", String(maxUploadBytes)] + extraArgs
+        let log = tmp + "/ndesd.log"
+        FileManager.default.createFile(atPath: log, contents: nil)
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle(forWritingAtPath: log)
         try p.run()
         server = p
         for _ in 0..<100 { if portOpen(port) { return }; Thread.sleep(forTimeInterval: 0.05) }
-        XCTFail("ndesd did not start")
+        XCTFail("ndesd did not start: " + ((try? String(contentsOfFile: log, encoding: .utf8)) ?? ""))
     }
 
     func stopServer() { server?.terminate(); server?.waitUntilExit(); server = nil }

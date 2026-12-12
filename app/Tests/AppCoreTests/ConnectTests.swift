@@ -17,7 +17,7 @@ final class ConnectTests: XCTestCase {
         FileManager.default.createFile(atPath: tokens, contents: Data("both owner-test \(hash)\n".utf8), attributes: [.posixPermissions: 0o600])
         let p = Process()
         p.executableURL = URL(fileURLWithPath: env.binDir + "/ndesd")
-        p.arguments = ["--tokens-file", tokens, "--pairing", "--pairing-open-minutes", "5", "--inbox", env.inbox, "--listen", "127.0.0.1:\(env.port)"]
+        p.arguments = ["--tokens-file", tokens, "--pairing", "--pairing-open-minutes", "5", "--pairing-open-role", "both", "--inbox", env.inbox, "--listen", "127.0.0.1:\(env.port)"]
         let logPath = env.tmp + "/ndesd.log"
         FileManager.default.createFile(atPath: logPath, contents: nil)
         p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle(forWritingAtPath: logPath)
@@ -65,7 +65,12 @@ final class ConnectTests: XCTestCase {
         XCTAssertEqual(m.serverURLText, server.canonical)
 
         // With its own token the Mac can use the owner functions: open the window, approve a phone.
+        await env.unlock()
+        let created = await m.createPairing(label: "iphone-test", serverURL: "https://inbox.example.com")
+        XCTAssertTrue(created, m.pairingMessage ?? "")
         await m.openPairingWindow(minutes: 5)
+        let elevated = await PairClient.request(server: server, label: "second-mac", role: "both")
+        XCTAssertEqual(elevated, .failure(.closed))
         XCTAssertNil(m.devicesMessage, m.devicesMessage ?? "")
         let phone = try await requirePhoneRequest(server)
         await m.refreshDevices()
@@ -75,12 +80,15 @@ final class ConnectTests: XCTestCase {
         await m.decidePair(m.phonePairing!.requests[0].id, approve: true)
         guard case .success(.approved(let token, let role, let label)) = await PairClient.status(server: server, request: phone) else { return XCTFail("phone not approved") }
         XCTAssertEqual(role, "upload"); XCTAssertEqual(label, "iphone-test"); XCTAssertEqual(token.count, 43)
+        await m.refreshDevices()
         XCTAssertTrue(m.deviceList.contains { $0.label == "iphone-test" && $0.role == "upload" })
         // The phone's token works, only for sending.
         let up = await ping(token)
         XCTAssertEqual(up, 204)
         // Revoke from the Mac: it stops at once.
-        await m.revokeDevice("iphone-test")
+        let sender = try XCTUnwrap(m.vaultDevices.first { $0.label == "iphone-test" })
+        await m.revokeDevice(sender)
+        XCTAssertEqual(m.vaultDevices.first { $0.id == sender.id }?.revoked, true)
         XCTAssertFalse(m.deviceList.contains { $0.label == "iphone-test" })
         let gone = await ping(token)
         XCTAssertEqual(gone, 401)
@@ -118,7 +126,7 @@ final class ConnectTests: XCTestCase {
         _ = await PairClient.ownerAction(server: server, token: ownerToken, method: "POST", path: "/v1/pair/close")
         m.connect(to: address + "/")
         await waitFor("waiting for the window") { m.connectState == .waitingForWindow }
-        _ = await PairClient.ownerAction(server: server, token: ownerToken, method: "POST", path: "/v1/pair/open", json: ["minutes": 5])
+        _ = await PairClient.ownerAction(server: server, token: ownerToken, method: "POST", path: "/v1/pair/open", json: ["minutes": 5, "role": "both"])
         await waitFor("the code once the window opens") { if case .waiting = m.connectState { return true }; return false }
         m.cancelConnect()
         XCTAssertEqual(m.connectState, .idle)
@@ -180,13 +188,28 @@ final class ConnectTests: XCTestCase {
         XCTAssertFalse(server.requests.contains { $0.hasPrefix("DELETE ") })
     }
 
+    func testOwner403OnPublicAddressExplainsProxyRestriction() async throws {
+        let proxy = FakeServer { fd, server in
+            server.write(fd, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        }
+        defer { proxy.shutdown() }
+        let loopback = try URLPolicy.parse("http://127.0.0.1:\(proxy.port)")
+        let publicAddress = ServerURL(canonical: loopback.canonical, host: "inbox.example.com")
+        let devices = await PairClient.devices(server: publicAddress, token: goodToken)
+        XCTAssertEqual(devices, .failure(.ownerViaProxy))
+        let inbox = await ServerClient().listInbox(server: publicAddress, token: goodToken)
+        XCTAssertEqual(inbox, .failure(.ownerViaProxy))
+        let privateInbox = await ServerClient().listInbox(server: loopback, token: goodToken)
+        XCTAssertEqual(privateInbox, .failure(.tokenRejected))
+    }
+
     func testRevokeEncodesTheDeviceLabelAsOnePathSegment() async throws {
         let server = FakeServer { fd, server in
             server.write(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
         }
         defer { server.shutdown() }
         try env.model.saveSettings(serverURL: "http://127.0.0.1:\(server.port)", token: goodToken, vaultPath: env.vault)
-        await env.model.revokeDevice("device/next?x=y")
+        await env.model.revokeServerToken("device/next?x=y")
         XCTAssertTrue(server.requests.contains {
             $0.hasPrefix("DELETE /v1/devices/device%2Fnext%3Fx%3Dy HTTP/")
         }, "\(server.requests)")
@@ -198,7 +221,7 @@ final class ConnectTests: XCTestCase {
     }
 
     private func requirePhoneRequest(_ server: ServerURL) async throws -> PairRequestInfo {
-        guard case .success(let r) = await PairClient.request(server: server, label: "iphone-test", role: "upload") else { throw XCTSkip("no request") }
+        guard case .success(let r) = await PairClient.request(server: server, label: "iphone-test", role: "upload") else { throw PairFailure.unexpected }
         return r
     }
 

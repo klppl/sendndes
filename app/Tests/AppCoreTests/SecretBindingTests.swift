@@ -44,10 +44,9 @@ final class SecretBindingTests: XCTestCase {
         let suite = UserDefaults(suiteName: env.defaultsName)!
         suite.removeObject(forKey: AppModel.rememberVaultsKey)
         suite.set([env.vault], forKey: AppModel.recentVaultsKey)
-        suite.set([env.vault: true], forKey: AppModel.kdfUpgradeDeclinedKey)
         let model = AppModel(defaults: suite, secrets: env.secrets, runner: env.runner)
         XCTAssertEqual(model.vaultPath, "")
-        let pathKeys = [AppModel.vaultKey, AppModel.urlsKey, AppModel.recentVaultsKey, AppModel.kdfUpgradeDeclinedKey]
+        let pathKeys = [AppModel.vaultKey, AppModel.urlsKey, AppModel.recentVaultsKey]
         for key in pathKeys { XCTAssertNil(suite.object(forKey: key)) }
 
         model.setVaultPath(env.vault)
@@ -74,16 +73,5 @@ final class SecretBindingTests: XCTestCase {
         XCTAssertTrue(env.model.tokenNeedsReentry)
     }
 
-    func testChangingTheServerDoesNotReuseSealingKeys() throws {
-        let keys = try XCTUnwrap(ServerKeys(inboxPub: Data((0..<32).map { UInt8($0) }).base64EncodedString(),
-                                            kAuth: Data(repeating: 0xAB, count: 32).base64EncodedString()))
-        let url = "http://127.0.0.1:\(env.port)"
-        try env.model.saveSettings(serverURL: url, token: goodToken, serverKeys: keys, vaultPath: env.vault)
-        XCTAssertTrue(env.model.hasServerKeys)
-        try env.model.saveSettings(serverURL: url, token: nil, vaultPath: env.vault)
-        XCTAssertTrue(env.model.hasServerKeys, "saving without a choice keeps the keys")
-        try env.model.saveSettings(serverURL: "https://different.example.com", token: goodToken, vaultPath: env.vault)
-        XCTAssertFalse(env.model.hasServerKeys)
-        XCTAssertEqual(env.model.credentials()?.1, goodToken, "the token is kept")
-    }
+
 }

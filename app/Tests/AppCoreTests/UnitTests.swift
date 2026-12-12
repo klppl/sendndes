@@ -115,33 +115,6 @@ final class DisplayNameTests: XCTestCase {
     }
 }
 
-final class TokenFileTests: XCTestCase {
-    func testCreateRemoveSweep() throws {
-        let base = realTemp()
-        defer { try? FileManager.default.removeItem(atPath: base) }
-        let tf = try TokenFile.create(token: "secret-token-value", base: base)
-        var st = stat()
-        XCTAssertEqual(stat(tf.filePath, &st), 0)
-        XCTAssertEqual(st.st_mode & 0o777, 0o600)
-        XCTAssertEqual(stat(tf.dirPath, &st), 0)
-        XCTAssertEqual(st.st_mode & 0o777, 0o700)
-        XCTAssertTrue(tf.dirPath.contains("sendndes-\(getpid())-"))
-        XCTAssertEqual(try String(contentsOfFile: tf.filePath), "secret-token-value\n")
-        tf.remove(); tf.remove()
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: base), [])
-
-        // A live instance's directory survives a sweep; a dead one's does not.
-        let live = try TokenFile.create(token: "x", base: base)
-        let dead = base + "/sendndes-999999-" + String(repeating: "a", count: 32)
-        mkdir(dead, 0o700)
-        FileManager.default.createFile(atPath: dead + "/tok", contents: Data("x".utf8), attributes: [.posixPermissions: 0o600])
-        TokenFile.sweep(base: base)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: live.dirPath))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: dead))
-        live.remove()
-    }
-}
-
 final class HelperOutputTests: XCTestCase {
     func line(_ s: String) -> Data { Data(s.utf8) }
     let id = String(repeating: "ab", count: 16)
@@ -178,23 +151,20 @@ final class HelperOutputTests: XCTestCase {
     }
 
     func testPull() {
-        let counter = Counter()
-        let a = PullAccumulator(onStarted: { counter.n += 1 })
+        let a = PullAccumulator()
         for l in [#"{"type":"started"}"#, #"{"type":"started"}"#,
                   #"{"type":"ingested","id":"\#(id)"}"#, #"{"type":"not-authentic","id":"\#(id)"}"#,
                   #"{"type":"error","code":"invalid-id","item":true}"#,
                   #"{"type":"end","ingested":1,"already":0,"failed":2,"delete_failed":0}"#] { _ = a.feed(line(l)) }
-        XCTAssertEqual(counter.n, 1)
         XCTAssertEqual(a.result.items.map(\.kind), [.ingested, .notAuthentic, .error])
         XCTAssertTrue(a.result.complete)
-        let b = PullAccumulator(onStarted: {})
+        let b = PullAccumulator()
         _ = b.feed(line(#"{"type":"started"}"#)); _ = b.feed(line(#"{"type":"error","code":"unauthorized"}"#))
         XCTAssertEqual(b.result.errorCode, "unauthorized")
         XCTAssertFalse(b.result.complete)
     }
 }
 
-final class Counter: @unchecked Sendable { var n = 0 }
 
 final class OpenPolicyTests: XCTestCase {
     func testAllowedAndRefused() {
@@ -310,56 +280,11 @@ final class URLPolicyDifferentialTests: XCTestCase {
         for c in try cases() where !c.raw.contains(0) && !c.raw.isEmpty {
             // Bytes that are not UTF-8 cannot be passed as a String argument; those cases are covered by the Go test.
             guard let text = String(validatingUTF8: c.raw.map { CChar(bitPattern: $0) } + [0]) else { continue }
-            let r = runTool(bin + "/ndes", ["pull", "--json", "--server=" + text, "--token-file=/nonexistent", "--vault=/nonexistent"])
+            let r = runTool(bin + "/ndes", ["pull", "--json", "--server=" + text, "--token-stdin", "--vault=/nonexistent"])
             let out = String(decoding: r.out, as: UTF8.self)
             let helperRejects = out.contains("\"code\":\"server-url\"")
             let swiftRejects = (try? URLPolicy.parse(text)) == nil
             XCTAssertEqual(helperRejects, swiftRejects, "\(text.debugDescription): helper said \(out.debugDescription)")
         }
-    }
-}
-
-final class ServerKeysTests: XCTestCase {
-    // inbox_pub = bytes 0x00..0x1f; its SHA-256 starts 630DCD29.
-    private let pub = Data((0..<32).map { UInt8($0) }).base64EncodedString()
-    private let auth = Data(repeating: 0xAB, count: 32).base64EncodedString()
-
-    func testClipboardTextMatchesCLIFormat() throws {
-        let k = try XCTUnwrap(ServerKeys(lines: ["inbox_pub: \(pub)", "k_auth: \(auth)"]))
-        XCTAssertEqual(k.clipboardText, "inbox_pub: \(pub)\nk_auth: \(auth)\n")
-    }
-
-    func testFingerprint() throws {
-        let k = try XCTUnwrap(ServerKeys(lines: ["inbox_pub: \(pub)", "k_auth: \(auth)"]))
-        XCTAssertEqual(k.fingerprint, "630D-CD29")
-    }
-
-    func testInitWithInboxPubAndKAuth() throws {
-        let k = try XCTUnwrap(ServerKeys(inboxPub: pub, kAuth: auth))
-        XCTAssertEqual(k.inboxPub, pub)
-        XCTAssertEqual(k.kAuth, auth)
-    }
-
-    func testInitWithTextPasted() throws {
-        let text = "  inbox_pub: \(pub)\n\n  k_auth: \(auth)  \n"
-        let k = try XCTUnwrap(ServerKeys(text: text))
-        XCTAssertEqual(k.inboxPub, pub)
-        XCTAssertEqual(k.kAuth, auth)
-    }
-
-    func testMakeSealer() throws {
-        let k = try XCTUnwrap(ServerKeys(inboxPub: pub, kAuth: auth))
-        let sealer = try k.makeSealer()
-        XCTAssertNotNil(sealer)
-    }
-
-    func testRejectsMalformed() {
-        XCTAssertNil(ServerKeys(lines: ["inbox_pub: \(pub)"]))
-        XCTAssertNil(ServerKeys(lines: ["k_auth: \(auth)", "inbox_pub: \(pub)"]))
-        XCTAssertNil(ServerKeys(lines: ["inbox_pub: AAAA", "k_auth: \(auth)"]))
-        XCTAssertNil(ServerKeys(lines: ["inbox_pub: \(pub)", "k_auth: \(auth)x"]))
-        XCTAssertNil(ServerKeys(inboxPub: "short", kAuth: auth))
-        XCTAssertNil(ServerKeys(inboxPub: pub, kAuth: "short"))
-        XCTAssertNil(ServerKeys(text: "just random garbage"))
     }
 }

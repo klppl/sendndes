@@ -18,12 +18,17 @@ struct RawRecord: Decodable {
     var problems: Int?
     var ingested: Int?
     var already: Int?
+    var replays: Int?
     var failed: Int?
     var delete_failed: Int?
     var item: Bool?
     var key: String?
-    var kdf_upgrade_available: Bool?
-    var upgraded: Bool?
+    var config_sha256: String?
+
+    var configPin: String? {
+        guard let hash = config_sha256, hash.count == 64, isValidID(String(hash.prefix(32))), isValidID(String(hash.suffix(32))) else { return nil }
+        return hash
+    }
     var bound: Bool?
     var changed: Bool?
 }
@@ -86,7 +91,7 @@ public final class ListingAccumulator {
 }
 
 public enum PullKind: String {
-    case ingested, alreadyIngested = "already-ingested", notAuthentic = "not-authentic", conflict, error
+    case ingested, alreadyIngested = "already-ingested", notAuthentic = "not-authentic", unknownDevice = "unknown-device", revokedDevice = "revoked-device", replay, conflict, error
 }
 
 public struct PullItem: Identifiable, Hashable {
@@ -99,49 +104,43 @@ public struct PullResult {
     public var items: [PullItem] = []
     public var invalidRecords = 0
     public var endSeen = false
-    public var ingested = 0, already = 0, failed = 0, deleteFailed = 0
+    public var ingested = 0, already = 0, replays = 0, failed = 0, deleteFailed = 0
     public var errorCode: String?
     public var complete: Bool { started && endSeen && errorCode == nil && invalidRecords == 0 }
 }
 
-/// Collects `ndes pull --json` output. `onStarted` runs on the helper's `started` record
-/// (the token file has been read; the caller deletes it).
+/// Collects `ndes pull --json` output.
 public final class PullAccumulator {
     public static let maxItems = 200_000
     public private(set) var result = PullResult()
     private let lock = NSLock()
-    private let onStarted: @Sendable () -> Void
 
-    public init(onStarted: @escaping @Sendable () -> Void) { self.onStarted = onStarted }
+    public init() {}
 
     public func feed(_ line: Data) -> Bool {
-        lock.lock()
-        var fireStarted = false
-        let keepGoing = process(line, &fireStarted)
-        lock.unlock()
-        if fireStarted { onStarted() }
-        return keepGoing
-    }
-
-    private func process(_ line: Data, _ fireStarted: inout Bool) -> Bool {
+        lock.lock(); defer { lock.unlock() }
         guard let r = decodeRaw(line) else { result.invalidRecords += 1; return true }
         switch r.type {
         case "started":
-            if !result.started { result.started = true; fireStarted = true }
-        case "ingested", "already-ingested", "not-authentic", "conflict":
+            result.started = true
+        case "ingested", "already-ingested", "not-authentic", "conflict", "replay":
             guard let id = r.id, isValidID(id), let kind = PullKind(rawValue: r.type) else { result.invalidRecords += 1; return true }
             return add(PullItem(id: id, kind: kind))
         case "error":
             if r.id != nil || r.item == true {
                 // Per-file error; the id may be missing when the server sent a bad one.
-                if let id = r.id, isValidID(id) { return add(PullItem(id: id, kind: .error)) }
-                result.failed += 0
+                if let id = r.id, isValidID(id) {
+                    let kind: PullKind = r.code == "unknown-device" ? .unknownDevice :
+                        r.code == "revoked-device" ? .revokedDevice : .error
+                    return add(PullItem(id: id, kind: kind))
+                }
                 return add(PullItem(id: "invalid-\(result.items.count)", kind: .error))
             }
             result.errorCode = r.code ?? "other"
         case "end":
             guard let a = r.ingested, let b = r.already, let c = r.failed, let d = r.delete_failed else { result.invalidRecords += 1; return true }
             result.endSeen = true
+            result.replays = r.replays ?? 0
             (result.ingested, result.already, result.failed, result.deleteFailed) = (a, b, c, d)
         default:
             result.invalidRecords += 1
@@ -159,8 +158,8 @@ public final class PullAccumulator {
 /// Collects `ndes init --json` output: the recovery key is only trusted once `end` has been seen.
 public final class InitAccumulator {
     public private(set) var recoveryKey: String?
-    /// `recovery-key --json` only: vault.json is below the current KDF cost and `ndes upgrade-kdf` would raise it.
-    public private(set) var kdfUpgradeAvailable = false
+    /// The digest of the exact vault.json bytes the helper opened.
+    public private(set) var configSHA256: String?
     public private(set) var endSeen = false
     public private(set) var errorCode: String?
     private let lock = NSLock()
@@ -176,7 +175,7 @@ public final class InitAccumulator {
         switch r.type {
         case "recovery-key":
             if let k = r.key, Self.plausibleKey(k) { recoveryKey = k }
-            kdfUpgradeAvailable = r.kdf_upgrade_available ?? false
+            configSHA256 = r.configPin
         case "end": endSeen = true
         case "error": errorCode = r.code ?? "other"
         default: break
@@ -185,42 +184,23 @@ public final class InitAccumulator {
     }
 }
 
-/// Collects `ndes bind --json` and `ndes unbind --json` output: success needs the `bind` record and `end`.
+/// Reads the replacement hash and binding status from a successful bind, unbind or passwd.
 public final class BindAccumulator {
     public private(set) var bound: Bool?
+    public private(set) var configSHA256: String?
     public private(set) var endSeen = false
     public private(set) var errorCode: String?
     private let lock = NSLock()
     public init() {}
-    public var succeeded: Bool { bound != nil && endSeen && errorCode == nil }
+    public var succeeded: Bool { bound != nil && configSHA256 != nil && endSeen && errorCode == nil }
 
     public func feed(_ line: Data) -> Bool {
         lock.lock(); defer { lock.unlock() }
         guard let r = decodeRaw(line) else { return true }
         switch r.type {
-        case "bind": bound = r.bound
-        case "end": endSeen = true
-        case "error": errorCode = r.code ?? "other"
-        default: break
-        }
-        return true
-    }
-}
-
-/// Collects `ndes upgrade-kdf --json` output: success needs the `kdf` record and `end`.
-public final class KDFUpgradeAccumulator {
-    public private(set) var kdfSeen = false
-    public private(set) var endSeen = false
-    public private(set) var errorCode: String?
-    private let lock = NSLock()
-    public init() {}
-    public var succeeded: Bool { kdfSeen && endSeen && errorCode == nil }
-
-    public func feed(_ line: Data) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        guard let r = decodeRaw(line) else { return true }
-        switch r.type {
-        case "kdf": kdfSeen = true
+        case "bind", "passwd":
+            bound = r.bound
+            configSHA256 = r.configPin
         case "end": endSeen = true
         case "error": errorCode = r.code ?? "other"
         default: break

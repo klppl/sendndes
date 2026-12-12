@@ -25,6 +25,7 @@ struct VaultBrowser: View {
     @State private var query = ""
     @State private var targeted = false
     @State private var confirmOpen: FileEntry?
+    @State private var confirmDelete: FileEntry?
     /// The folder being browsed ("" = the top of the vault). A search shows matches from every folder.
     @State private var folder = ""
     @AppStorage(Prefs.hideConnectHint) private var hideConnectHint = false
@@ -95,6 +96,14 @@ struct VaultBrowser: View {
         } message: { _ in
             Text("This writes a temporary decrypted copy to disk (deleted when you lock or quit); the other app may keep its own copy. Open shows the file in this app without one.")
         }
+        .alert("Delete file from the vault?", isPresented: Binding(
+            get: { confirmDelete != nil }, set: { if !$0 { confirmDelete = nil } }),
+            presenting: confirmDelete) { entry in
+                Button("Delete", role: .destructive) { Task { await model.delete(entry) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { entry in
+                Text("Delete \(entry.name)? Google Drive and Dropbox trash and version history can keep encrypted copies.")
+            }
     }
 
     /// After a vault is made: the optional next step, once, until it is done or dismissed.
@@ -137,7 +146,7 @@ struct VaultBrowser: View {
         } else if model.pullSummary != nil {
             let items = model.pullItems
             let added = items.filter { $0.kind == .ingested }.count
-            let trouble = items.filter { $0.kind != .ingested && $0.kind != .alreadyIngested }
+            let trouble = items.filter { $0.kind != .ingested && $0.kind != .alreadyIngested && $0.kind != .replay }
             if added > 0 || !trouble.isEmpty {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Banner(kind: trouble.isEmpty ? .success : .warn, text: inboxText(added: added, trouble: trouble.count))
@@ -182,12 +191,12 @@ struct VaultBrowser: View {
         if model.verifying {
             Banner(kind: .info, text: "Checking every file in the vault. This reads all of them, so it can take a while.")
         } else if let r = model.verifyReport {
-            let n = r.objects + r.inboxFiles
+            let n = r.objects + r.stateRecords
             if r.clean {
-                Banner(kind: .success, text: "Checked \(n) \(plural(n, "file", "files")): all intact and authentic."
+                Banner(kind: .success, text: "Checked \(n) \(plural(n, "vault entry", "vault entries")). All are intact and authentic."
                        + (r.warnings > 0 ? " \(r.warnings) \(plural(r.warnings, "note", "notes")) (run `ndes verify` in Terminal)." : ""))
             } else {
-                Banner(kind: .error, text: "\(r.problems) of \(n) \(plural(n, "file", "files")) failed the check. Run `ndes verify` in Terminal to see which, and keep a backup copy.")
+                Banner(kind: .error, text: "Verify reported \(r.problems) \(plural(r.problems, "problem", "problems")). Run `ndes verify` in Terminal to see which, and keep a backup copy.")
             }
         } else if let m = model.verifyMessage {
             Banner(kind: .error, text: m)
@@ -300,6 +309,8 @@ struct VaultBrowser: View {
             if ids.count == 1 {
                 Button("Open") { selection = ids; openSelected() }
                 Button("Open in Default App…") { selection = ids; openExternallySelected() }
+                Button("Delete…", role: .destructive) { confirmDelete = shown.first { ids.contains($0.id) } }
+                    .disabled(model.deleting || model.busy)
             }
             Button("Export…") { selection = ids; exportSelected() }
         } primaryAction: { ids in
@@ -408,6 +419,9 @@ private struct PullDetails: View {
         switch kind {
         case .ingested: Pill(text: "added", icon: "checkmark", tint: Theme.mint)
         case .alreadyIngested: Pill(text: "already in the vault", icon: "tray.full", tint: Theme.inkSoft)
+        case .replay: Pill(text: "deleted file replay refused", icon: "trash", tint: Theme.inkSoft)
+        case .unknownDevice: Pill(text: "unregistered sender, left on server", icon: "exclamationmark.triangle.fill", tint: Theme.tomato)
+        case .revokedDevice: Pill(text: "revoked sender, left on server", icon: "exclamationmark.triangle.fill", tint: Theme.tomato)
         case .notAuthentic: Pill(text: "not authentic, left on server", icon: "exclamationmark.triangle.fill", tint: Theme.tomato)
         case .conflict: Pill(text: "conflict, left on server", icon: "xmark", tint: Theme.tomato)
         case .error: Pill(text: "failed, left on server", icon: "xmark", tint: Theme.tomato)

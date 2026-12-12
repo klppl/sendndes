@@ -13,7 +13,7 @@ final class AppState {
     private init() {
         UserDefaults.standard.register(defaults: ["NSQuitAlwaysKeepsWindows": false])
         signal(SIGPIPE, SIG_IGN)
-        TokenFile.sweep()
+        PrivateDir.sweep()
         let path = Self.helperPath()
         model = AppModel(secrets: KeychainSecretStore(),
                          runner: HelperRunner(helperPath: path, expectedSHA256: helperSHA256),

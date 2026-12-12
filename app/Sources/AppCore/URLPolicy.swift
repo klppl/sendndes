@@ -6,6 +6,17 @@ import Foundation
 public struct ServerURL: Equatable {
     public let canonical: String
     public let host: String
+
+    var isPrivate: Bool {
+        if host.hasSuffix(".ts.net") || host.hasSuffix(".local") || host == "localhost" || URLPolicy.isTrustedLiteral(host) { return true }
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, host, &ipv4) == 1 {
+            let address = UInt32(bigEndian: ipv4.s_addr)
+            return address >> 24 == 10 || address >> 20 == 0xac1 || address >> 16 == 0xc0a8
+        }
+        var ipv6 = in6_addr()
+        return inet_pton(AF_INET6, host, &ipv6) == 1 && withUnsafeBytes(of: ipv6) { $0[0] & 0xfe == 0xfc }
+    }
 }
 
 public enum URLPolicyError: Error, Equatable {
