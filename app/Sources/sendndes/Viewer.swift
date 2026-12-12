@@ -114,7 +114,7 @@ final class ViewerWindows: NSObject, NSWindowDelegate {
                                                attributes: [.font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
                                                             .foregroundColor: NSColor.textColor]), e)
         case .rtf:
-            guard let s = NSMutableAttributedString(rtf: e.file.data, documentAttributes: nil), s.length <= 256 << 10 else { return failed() }
+            guard let s = NSMutableAttributedString(rtf: e.file.data, documentAttributes: nil), s.length <= ViewerKind.maxTextBytes else { return failed() }
             // No clickable links: a click would tell a server that the file was read.
             s.removeAttribute(.link, range: NSRange(location: 0, length: s.length))
             return textView(s, e)

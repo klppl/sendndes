@@ -73,10 +73,13 @@ public final class SecureBuffer: @unchecked Sendable {
 public enum ViewerKind: Equatable, Sendable {
     case image, pdf, text, rtf, media
 
+    /// Largest text or RTF file shown (bytes); laid out in one text view.
+    public static let maxTextBytes = 16 << 20
+
     public var inputLimit: Int? {
         switch self {
-        case .image, .pdf: return 32 << 20
-        case .text, .rtf: return 256 << 10
+        case .image, .pdf: return 256 << 20
+        case .text, .rtf: return Self.maxTextBytes
         case .media: return nil
         }
     }

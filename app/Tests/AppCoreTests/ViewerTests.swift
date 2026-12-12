@@ -188,19 +188,19 @@ final class CaptureTests: XCTestCase {
         XCTAssertEqual(listener.requests, [], "the reference was followed")
     }
 
-    func testPDFPreviewRejectsMoreThan128Pages() throws {
+    func testPDFPreviewPageCap() throws {
         let doc = PDFDocument()
         let image = NSImage(size: NSSize(width: 2, height: 2))
         image.lockFocus()
         NSColor.white.setFill()
         NSRect(x: 0, y: 0, width: 2, height: 2).fill()
         image.unlockFocus()
-        for index in 0..<129 { doc.insert(try XCTUnwrap(PDFPage(image: image)), at: index) }
+        for index in 0...ViewerPreview.maxPDFPages { doc.insert(try XCTUnwrap(PDFPage(image: image)), at: index) }
         let data = try XCTUnwrap(doc.dataRepresentation())
         guard case .unsupported = ViewerPreview.decode(data, kind: .pdf) else {
             return XCTFail("Accepted an over-budget PDF")
         }
-        doc.removePage(at: 128)
+        doc.removePage(at: ViewerPreview.maxPDFPages)
         guard case .pdf = ViewerPreview.decode(try XCTUnwrap(doc.dataRepresentation()), kind: .pdf) else {
             return XCTFail("Rejected a PDF within the page budget")
         }
@@ -436,7 +436,7 @@ final class ViewerModelTests: XCTestCase {
     func testTextViewerHasItsOwnInputLimit() async throws {
         await env.unlock()
         let model = env.model
-        let source = env.writeSource("oversize.txt", Data(repeating: 65, count: (256 << 10) + 1))
+        let source = env.writeSource("oversize.txt", Data(repeating: 65, count: ViewerKind.maxTextBytes + 1))
         model.addToVault(urls: [source])
         await model.waitForAdds()
         let entry = try XCTUnwrap(model.entries.first)
