@@ -11,6 +11,9 @@ All work is done by Orca workers (claude, codex, antigravity), each on its own c
 `klppl/security-audit`. Workers commit on their branch and never push. The coordinator merges into
 `klppl/security-audit` after review. Nothing is pushed or released without Alex's go-ahead.
 
+## Status (2026-12-12)
+Phases 1, 2 and 3 are done, reviewed and merged into `klppl/security-audit` (not pushed). Owner decisions: D-K2 (vault.json v2, confirmed upgrade only), D-B1 (device binding, opt-in). Accepted tradeoff: the passphrase check passes 4 common EFF words and repeated phrases. Open: Phase 4, plus the release-build Keychain entitlement (data-protection keychain, Touch ID via .userPresence); real-device and GUI click-through tests.
+
 ## Phase 1 (now, in parallel)
 
 ### 1A. In-app viewer on the Mac: no plaintext on disk (worker: claude)
