@@ -1,8 +1,52 @@
 import Foundation
 
+/// Shared TLS and authentication-challenge policy for every `URLSession` in `SenderCore` and `SenderUI`.
+public enum SessionSecurity {
+    /// TLS 1.3 minimum (supported by Cloudflare and `tailscale serve`).
+    public static let minimumTLSVersion: tls_protocol_version_t = .TLSv13
+
+    /// Accepts only standard OS server-trust verification; rejects HTTP Basic/Digest/NTLM/client-cert challenges.
+    public static func authChallengeDisposition(for authenticationMethod: String) -> URLSession.AuthChallengeDisposition {
+        authenticationMethod == NSURLAuthenticationMethodServerTrust ? .performDefaultHandling : .cancelAuthenticationChallenge
+    }
+
+    /// Ephemeral session configuration with TLS 1.3 minimum, no cookies, and no caching.
+    public static func ephemeralConfiguration(timeout: TimeInterval = 20) -> URLSessionConfiguration {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.tlsMinimumSupportedProtocolVersion = minimumTLSVersion
+        cfg.timeoutIntervalForRequest = timeout
+        return cfg
+    }
+}
+
+/// Session delegate that refuses redirects and rejects all non-server-trust authentication challenges.
+public final class StrictSessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, Sendable {
+    public override init() { super.init() }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                           newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    public func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                           completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        completionHandler(SessionSecurity.authChallengeDisposition(for: challenge.protectionSpace.authenticationMethod), nil)
+    }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                           completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        completionHandler(SessionSecurity.authChallengeDisposition(for: challenge.protectionSpace.authenticationMethod), nil)
+    }
+}
+
 /// A background URLSession that uploads sealed files from disk. Https only (the server address cannot be
-/// anything else), the Authorization header set when the task is created, redirects never followed, and
-/// the server's answer capped at 4 KiB. The system keeps uploading after the app or the share extension exits.
+/// anything else), TLS 1.3 minimum, the Authorization header set when the task is created, redirects never
+/// followed, non-server-trust auth challenges rejected, and the server's answer capped at 4 KiB.
+/// The system keeps uploading after the app or the share extension exits.
 public final class BackgroundUploader: NSObject, UploadTransport, URLSessionDataDelegate, URLSessionTaskDelegate, @unchecked Sendable {
     public static let responseLimit = 4096
 
@@ -12,13 +56,7 @@ public final class BackgroundUploader: NSObject, UploadTransport, URLSessionData
     private var onResult: (@Sendable (String, TransportResult) -> Void)?
     private var onFinishedEvents: (@Sendable () -> Void)?
 
-    /// `identifier` names the session (the app uses one, the share extension another); `groupIdentifier` is the
-    /// App Group so the system can read the sealed files from the shared container.
-    public init(identifier: String, groupIdentifier: String?, onFinishedEvents: (@Sendable () -> Void)? = nil,
-                onResult: @escaping @Sendable (String, TransportResult) -> Void) {
-        super.init()
-        self.onResult = onResult
-        self.onFinishedEvents = onFinishedEvents
+    public static func makeConfiguration(identifier: String, groupIdentifier: String?) -> URLSessionConfiguration {
         let c = URLSessionConfiguration.background(withIdentifier: identifier)
         c.sharedContainerIdentifier = groupIdentifier
         c.isDiscretionary = false
@@ -27,7 +65,18 @@ public final class BackgroundUploader: NSObject, UploadTransport, URLSessionData
         c.httpShouldSetCookies = false
         c.urlCache = nil
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
-        c.tlsMinimumSupportedProtocolVersion = .TLSv12
+        c.tlsMinimumSupportedProtocolVersion = SessionSecurity.minimumTLSVersion
+        return c
+    }
+
+    /// `identifier` names the session (the app uses one, the share extension another); `groupIdentifier` is the
+    /// App Group so the system can read the sealed files from the shared container.
+    public init(identifier: String, groupIdentifier: String?, onFinishedEvents: (@Sendable () -> Void)? = nil,
+                onResult: @escaping @Sendable (String, TransportResult) -> Void) {
+        super.init()
+        self.onResult = onResult
+        self.onFinishedEvents = onFinishedEvents
+        let c = Self.makeConfiguration(identifier: identifier, groupIdentifier: groupIdentifier)
         session = URLSession(configuration: c, delegate: self, delegateQueue: nil)
     }
 
@@ -59,7 +108,17 @@ public final class BackgroundUploader: NSObject, UploadTransport, URLSessionData
     /// Releases the session once the system has delivered everything (so another process may own the identifier).
     public func finish() { session.finishTasksAndInvalidate() }
 
-    // MARK: URLSessionTaskDelegate
+    // MARK: URLSessionDelegate / URLSessionTaskDelegate
+
+    public func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                           completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        completionHandler(SessionSecurity.authChallengeDisposition(for: challenge.protectionSpace.authenticationMethod), nil)
+    }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                           completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        completionHandler(SessionSecurity.authChallengeDisposition(for: challenge.protectionSpace.authenticationMethod), nil)
+    }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                            newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {

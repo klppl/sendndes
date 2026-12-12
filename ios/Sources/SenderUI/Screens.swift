@@ -18,10 +18,29 @@ public struct SenderRootView: View {
             case .waiting(let code, let host): WaitingView(model: model, code: code, host: host)
             case .home: HomeView(model: model)
             }
+            if PrivacyCover.isVisible(for: phase) {
+                PrivacyCover()
+            }
         }
         .tint(Theme.pink)
         .onChange(of: phase) { _, p in if p == .active { model.didBecomeActive() } }
         .onAppear { model.didBecomeActive() }
+    }
+}
+
+/// Opaque privacy cover shown whenever `scenePhase != .active` so app-switcher snapshots never capture UI state.
+struct PrivacyCover: View {
+    static func isVisible(for phase: ScenePhase) -> Bool { phase != .active }
+
+    var body: some View {
+        ZStack {
+            Theme.paper.ignoresSafeArea()
+            VStack(spacing: 14) {
+                Aster(mood: .smitten, size: 108)
+                Wordmark(size: 26)
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -194,11 +213,12 @@ struct HomeView: View {
                 Spacer()
                 Button("Clear history") { model.clearHistory() }.buttonStyle(.chunkyQuietSmall)
             }
-            ForEach(model.history.prefix(50)) { h in
+            ForEach(model.history.prefix(SenderLimits.maxHistoryEntries)) { h in
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(verbatim: h.name).label(.callout, weight: .semibold).foregroundStyle(Theme.ink).lineLimit(1).truncationMode(.middle)
-                        Text(verbatim: h.date.formatted(date: .abbreviated, time: .shortened) + " · " + ByteCountFormatter.string(fromByteCount: h.size, countStyle: .file))
+                        Text(verbatim: h.kind.label).label(.callout, weight: .semibold).foregroundStyle(Theme.ink).lineLimit(1)
+                        let meta = h.date.formatted(date: .abbreviated, time: .shortened) + (h.sizeClass.map { " · " + $0.label } ?? "")
+                        Text(verbatim: meta)
                             .font(.caption).foregroundStyle(Theme.inkSoft)
                     }
                     Spacer()
@@ -220,8 +240,8 @@ struct ItemRow: View {
             HStack(spacing: 10) {
                 Image(systemName: icon).foregroundStyle(tint).frame(width: 22)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: item.displayName).label(.callout, weight: .semibold).foregroundStyle(Theme.ink).lineLimit(1).truncationMode(.middle)
-                    Text(verbatim: ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file)).font(.caption).foregroundStyle(Theme.inkSoft)
+                    Text(verbatim: item.kind.label).label(.callout, weight: .semibold).foregroundStyle(Theme.ink).lineLimit(1)
+                    Text(verbatim: item.sizeClass.label).font(.caption).foregroundStyle(Theme.inkSoft)
                 }
                 Spacer()
                 Pill(text: label, tint: tint, spinner: item.state == .uploading)
@@ -251,11 +271,13 @@ struct ItemRow: View {
 struct SettingsView: View {
     @Bindable var model: SenderModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
     @State private var folder = ""
     @State private var confirmRemove = false
 
     var body: some View {
-        NavigationStack {
+        ZStack {
+            NavigationStack {
             Form {
                 Section {
                     TextField("Folder in your vault", text: $folder)
@@ -294,6 +316,10 @@ struct SettingsView: View {
             .confirmationDialog("Remove this phone's configuration?", isPresented: $confirmRemove, titleVisibility: .visible) {
                 Button("Remove configuration", role: .destructive) { model.removeConfiguration(); dismiss() }
             } message: { Text("Keys, saved address, waiting files and history are deleted from this phone.") }
+            }
+            if PrivacyCover.isVisible(for: phase) {
+                PrivacyCover()
+            }
         }
     }
 

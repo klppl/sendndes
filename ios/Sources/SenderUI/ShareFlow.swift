@@ -134,7 +134,7 @@ public final class ShareFlowModel {
             let up = BackgroundUploader(identifier: env.uploadSessionIdentifier + ".share", groupIdentifier: env.appGroup) { id, result in
                 hold.coordinator?.handle(taskID: id, result: result)
             }
-            let c = UploadCoordinator(outbox: outbox, pairings: store, transport: up, wifiOnly: { settings.wifiOnly })
+            let c = UploadCoordinator(outbox: outbox, pairings: store, transport: up, wifiOnly: { settings.wifiOnly }, session: "share")
             hold.coordinator = c
             sessionHold = (up, hold)
             c.startPending()
@@ -160,19 +160,46 @@ enum ItemExtractor {
                                               keepOriginalMetadata: keepOriginalMetadata, scratch: scratch)
         }
 
-        func sealFileURL(_ url: URL) async throws -> ShareSealer.ShareResult {
-            let type = types.first { $0.conforms(to: .image) || $0.conforms(to: .movie) || $0.conforms(to: .video) }
-            let nameExtension = name.map { ($0 as NSString).pathExtension }
-            let staged = try stage(url, in: scratch, fallbackExtension: type?.preferredFilenameExtension ?? nameExtension)
-            return try await sealFile(staged, name: name ?? url.lastPathComponent, type: type)
+        func sealDirectOrStage(_ url: URL, suggestedName: String, mime: String?, type: UTType?,
+                               fallbackExtension: String?) throws -> Either<ShareSealer.ShareResult, URL> {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            var coordinationError: NSError?
+            var outcome: Result<Either<ShareSealer.ShareResult, URL>, Error>?
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinated in
+                outcome = Result {
+                    if keepOriginalMetadata {
+                        let item = try sealer.seal(fileAt: coordinated, suggestedName: suggestedName, mime: mime, type: type)
+                        return .direct(ShareSealer.ShareResult(item: item, metadata: .kept))
+                    }
+                    let ext = coordinated.pathExtension.isEmpty ? (suggestedName as NSString).pathExtension : coordinated.pathExtension
+                    let resolvedType = type ?? UTType(filenameExtension: ext)
+                    if try !MetadataScrubber.needsScrubbing(coordinated, type: resolvedType) {
+                        let item = try sealer.seal(fileAt: coordinated, suggestedName: suggestedName, mime: mime, type: resolvedType)
+                        return .direct(ShareSealer.ShareResult(item: item, metadata: .unsupported))
+                    }
+                    return .staged(try stageCoordinated(coordinated, in: scratch, fallbackExtension: fallbackExtension))
+                }
+            }
+            if let coordinationError { throw coordinationError }
+            guard let outcome else { throw SealError.cannotRead }
+            return try outcome.get()
         }
 
-        func sealText(_ data: Data, name: String, mime: String) async throws -> ShareSealer.ShareResult {
-            guard Int64(data.count) <= SenderLimits.maxFileBytes else { throw SealError.tooLarge(Int64(data.count)) }
-            let file = scratch.appendingPathComponent("item")
-            guard FileManager.default.createFile(atPath: file.path, contents: data, attributes: scratchFileAttributes)
-            else { throw SealError.cannotRead }
-            return try await sealFile(file, name: name, mime: mime)
+        func sealFileURL(_ url: URL) async throws -> ShareSealer.ShareResult {
+            let type = types.first { $0.conforms(to: .image) || $0.conforms(to: .movie) || $0.conforms(to: .video) || $0.conforms(to: .mpeg4Audio) }
+            let itemName = name ?? url.lastPathComponent
+            let nameExtension = name.map { ($0 as NSString).pathExtension }
+            switch try sealDirectOrStage(url, suggestedName: itemName, mime: type?.preferredMIMEType,
+                                         type: type, fallbackExtension: type?.preferredFilenameExtension ?? nameExtension) {
+            case .direct(let result): return result
+            case .staged(let staged): return try await sealFile(staged, name: itemName, mime: type?.preferredMIMEType, type: type)
+            }
+        }
+
+        func sealText(_ data: Data, name: String, mime: String, type: UTType) throws -> ShareSealer.ShareResult {
+            let item = try sealer.seal(data: data, suggestedName: name, mime: mime, type: type)
+            return ShareSealer.ShareResult(item: item, metadata: keepOriginalMetadata ? .kept : .unsupported)
         }
 
         if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
@@ -185,7 +212,8 @@ enum ItemExtractor {
                 if url.isFileURL { return try await sealFileURL(url) }
                 let body = "[InternetShortcut]\r\nURL=\(url.absoluteString)\r\n"
                 let base = FileNames.sanitize(name ?? url.host, fallback: "link")
-                return try await sealText(Data(body.utf8), name: (base as NSString).deletingPathExtension + ".url", mime: "application/internet-shortcut")
+                return try sealText(Data(body.utf8), name: (base as NSString).deletingPathExtension + ".url",
+                                    mime: "application/internet-shortcut", type: .internetLocation)
             }
         }
         let isMedia = types.contains { $0.conforms(to: .image) || $0.conforms(to: .movie) || $0.conforms(to: .video) || $0.conforms(to: .pdf) || $0.conforms(to: .audio) }
@@ -196,28 +224,45 @@ enum ItemExtractor {
             let text: String? = (item as? String) ?? (item as? Data).flatMap { String(data: $0, encoding: .utf8) }
             if let text, !text.isEmpty {
                 let base = FileNames.sanitize(name, fallback: FileNames.fallbackName(now: Date(), ext: "txt"))
-                return try await sealText(Data(text.utf8), name: base.lowercased().hasSuffix(".txt") ? base : base + ".txt", mime: "text/plain")
+                return try sealText(Data(text.utf8), name: base.lowercased().hasSuffix(".txt") ? base : base + ".txt",
+                                    mime: "text/plain", type: .plainText)
             }
         }
         // Anything else with data behind it: photos, videos, PDFs, documents.
-        guard let type = types.first(where: { $0.conforms(to: .image) || $0.conforms(to: .movie) || $0.conforms(to: .video) })
+        guard let type = types.first(where: { $0.conforms(to: .image) || $0.conforms(to: .movie) || $0.conforms(to: .video) || $0.conforms(to: .mpeg4Audio) })
             ?? types.first(where: { $0.conforms(to: .data) && !$0.conforms(to: .url) })
             ?? types.first(where: { $0.conforms(to: .item) }) else {
             throw Failure.nothingToSend
         }
-        // The provider may delete its file when coordinated access ends. Stage it on disk
-        // during that access so asynchronous media export can finish without holding up the provider.
-        let (staged, stagedName): (URL, String) = try await withCheckedThrowingContinuation { cont in
+        // Seal directly during coordinated access when not scrubbing (no plaintext copy on disk).
+        // Stage on disk only when asynchronous media scrubbing is needed so we don't hold up the provider.
+        let extracted: Either<ShareSealer.ShareResult, (URL, String)> = try await withCheckedThrowingContinuation { cont in
             provider.loadInPlaceFileRepresentation(forTypeIdentifier: type.identifier) { url, _, error in
                 guard let url else { cont.resume(throwing: error ?? Failure.nothingToSend); return }
                 var n = name ?? url.lastPathComponent
                 if (n as NSString).pathExtension.isEmpty, let e = type.preferredFilenameExtension { n += "." + e }
-                do { cont.resume(returning: (try stage(url, in: scratch, fallbackExtension: type.preferredFilenameExtension), n)) }
-                catch { cont.resume(throwing: error) }
+                do {
+                    switch try sealDirectOrStage(url, suggestedName: n, mime: type.preferredMIMEType,
+                                                 type: type, fallbackExtension: type.preferredFilenameExtension) {
+                    case .direct(let result): cont.resume(returning: .direct(result))
+                    case .staged(let staged): cont.resume(returning: .staged((staged, n)))
+                    }
+                } catch {
+                    cont.resume(throwing: error)
+                }
             }
         }
         try Task.checkCancellation()
-        return try await sealFile(staged, name: stagedName, mime: type.preferredMIMEType, type: type)
+        switch extracted {
+        case .direct(let result): return result
+        case .staged(let (staged, stagedName)):
+            return try await sealFile(staged, name: stagedName, mime: type.preferredMIMEType, type: type)
+        }
+    }
+
+    private enum Either<Direct, Staged> {
+        case direct(Direct)
+        case staged(Staged)
     }
 
     private static var scratchFileAttributes: [FileAttributeKey: Any] {
@@ -226,39 +271,28 @@ enum ItemExtractor {
         return attributes
     }
 
-    private static func stage(_ url: URL, in scratch: URL, fallbackExtension: String?) throws -> URL {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let ext = url.pathExtension.isEmpty ? (fallbackExtension ?? "") : url.pathExtension
+    private static func stageCoordinated(_ coordinated: URL, in scratch: URL, fallbackExtension: String?) throws -> URL {
+        let ext = coordinated.pathExtension.isEmpty ? (fallbackExtension ?? "") : coordinated.pathExtension
         let base = scratch.appendingPathComponent("source")
         let staged = ext.isEmpty ? base : base.appendingPathExtension(ext)
-        var coordinationError: NSError?
-        var result: Result<Void, Error>?
-        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { coordinated in
-            result = Result {
-                let (fd, candidate) = try ShareSealer.inspect(coordinated)
-                let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-                guard FileManager.default.createFile(atPath: staged.path, contents: nil, attributes: scratchFileAttributes)
-                else { throw SealError.cannotRead }
-                let output = try FileHandle(forWritingTo: staged)
-                defer { try? output.close() }
-                var remaining = candidate.size
-                while remaining > 0 {
-                    guard let chunk = try input.read(upToCount: Int(min(remaining, 64 * 1024))), !chunk.isEmpty
-                    else { throw SealError.fileChanged }
-                    try output.write(contentsOf: chunk)
-                    remaining -= Int64(chunk.count)
-                }
-                guard try input.read(upToCount: 1)?.isEmpty != false else { throw SealError.fileChanged }
-                if let nanos = candidate.mtimeNanos {
-                    let date = Date(timeIntervalSince1970: Double(nanos) / 1_000_000_000)
-                    try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: staged.path)
-                }
-            }
+        let (fd, candidate) = try ShareSealer.inspect(coordinated)
+        let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard FileManager.default.createFile(atPath: staged.path, contents: nil, attributes: scratchFileAttributes)
+        else { throw SealError.cannotRead }
+        let output = try FileHandle(forWritingTo: staged)
+        defer { try? output.close() }
+        var remaining = candidate.size
+        while remaining > 0 {
+            guard let chunk = try input.read(upToCount: Int(min(remaining, 64 * 1024))), !chunk.isEmpty
+            else { throw SealError.fileChanged }
+            try output.write(contentsOf: chunk)
+            remaining -= Int64(chunk.count)
         }
-        if let coordinationError { throw coordinationError }
-        guard let result else { throw SealError.cannotRead }
-        try result.get()
+        guard try input.read(upToCount: 1)?.isEmpty != false else { throw SealError.fileChanged }
+        if let nanos = candidate.mtimeNanos {
+            let date = Date(timeIntervalSince1970: Double(nanos) / 1_000_000_000)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: staged.path)
+        }
         return staged
     }
 }
@@ -338,8 +372,9 @@ public struct ShareFlowView: View {
             case .skipped(let r), .failed(let r): Text(verbatim: r).font(.caption).foregroundStyle(Theme.tomatoText)
             case .queued:
                 switch row.metadata {
-                case .removed: Text("Location, capture dates, and camera metadata removed.").font(.caption).foregroundStyle(Theme.inkSoft)
+                case .removed: Text("Location, capture dates, camera, and profile metadata removed.").font(.caption).foregroundStyle(Theme.inkSoft)
                 case .removedWithPhotoEffects: Text("Metadata removed. HDR or depth effects may change.").font(.caption).foregroundStyle(Theme.inkSoft)
+                case .removedFromMedia: Text("Container, location, date, and H.264/HEVC stream metadata removed.").font(.caption).foregroundStyle(Theme.inkSoft)
                 case .unsupported: Text("Metadata removal is unavailable for this file type.").font(.caption).foregroundStyle(Theme.inkSoft)
                 case .kept, nil: EmptyView()
                 }

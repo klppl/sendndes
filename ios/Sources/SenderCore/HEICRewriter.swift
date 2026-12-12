@@ -302,9 +302,9 @@ enum HEICRewriter {
                 } else {
                     safeIndex = newIndex.count + 1
                     guard safeIndex <= 32767, property.payload.count <= 128 * 1024 else { throw invalid }
-                    try validateProperty(data, property)
+                    let safePayload = try sanitizedPropertyPayload(data, property)
                     newIndex[index] = safeIndex
-                    safeProperties += box(property.type, Data(data[property.payload]))
+                    safeProperties += box(property.type, safePayload)
                 }
                 entries += integer((essential ? 0x8000 : 0) | safeIndex, 2)
             }
@@ -322,7 +322,7 @@ enum HEICRewriter {
         return (box("iprp", box("ipco", safeProperties) + box("ipma", ipma)), lengths, highBitDepth)
     }
 
-    private static func validateProperty(_ data: Data, _ property: Box) throws {
+    private static func sanitizedPropertyPayload(_ data: Data, _ property: Box) throws -> Data {
         let size = property.payload.count
         let start = property.payload.lowerBound
         let fixedSizes = ["irot": 1, "imir": 1, "ispe": 12, "pasp": 8, "clap": 32, "clli": 4, "mdcv": 24]
@@ -334,16 +334,54 @@ enum HEICRewriter {
             guard size >= 4 else { throw invalid }
             let type = String(decoding: data[start..<(start + 4)], as: UTF8.self)
             if type == "nclx" {
-                guard size == 11 else { throw invalid }
+                // 7 bytes: colour_primaries(2) + transfer_characteristics(2) + matrix_coefficients(2) + full_range_flag(1 bit) + 7 reserved zero bits.
+                guard size == 11, (data[start + 10] & 0x7F) == 0 else { throw invalid }
+                return Data(data[property.payload])
             } else {
-                let icc = start + 4
-                guard type == "rICC" || type == "prof", size >= 4 + 132,
-                      try number(data, icc, 4) == size - 4,
-                      data[(icc + 36)..<(icc + 40)].elementsEqual("acsp".utf8),
-                      try number(data, icc + 128, 4) <= (size - 4 - 132) / 12
-                else { throw invalid }
+                guard type == "rICC" || type == "prof" else { throw invalid }
+                let icc = Data(data[(start + 4)..<property.payload.upperBound])
+                let cleanICC = try ICCSanitizer.sanitize(icc)
+                return Data(type.utf8) + cleanICC
             }
         }
+        return Data(data[property.payload])
+    }
+
+    /// Inspects every `colr` box in an HEIC file without decoding pixels and verifies that
+    /// `nclx` boxes are well-formed and every `rICC`/`prof` ICC profile is canonical or sanitized.
+    static func hasCleanColorProfiles(at url: URL) -> Bool {
+        do {
+            let bytes = try Data(contentsOf: url, options: .mappedIfSafe)
+            let top = try boxes(bytes, in: bytes.indices)
+            let meta = try unique("meta", in: top)
+            guard meta.payload.count >= 4, try number(bytes, meta.payload.lowerBound, 4) == 0 else { return false }
+            let children = try boxes(bytes, in: meta.payload.dropFirst(4))
+            guard let iprp = try optional("iprp", in: children) else { return true }
+            let nested = try boxes(bytes, in: iprp.payload)
+            let ipco = try unique("ipco", in: nested)
+            let props = try boxes(bytes, in: ipco.payload)
+            for prop in props where prop.type == "colr" {
+                let size = prop.payload.count
+                let start = prop.payload.lowerBound
+                guard size >= 4 else { return false }
+                let type = String(decoding: bytes[start..<(start + 4)], as: UTF8.self)
+                if type == "nclx" {
+                    guard size == 11, (bytes[start + 10] & 0x7F) == 0 else { return false }
+                } else if type == "rICC" || type == "prof" {
+                    let icc = Data(bytes[(start + 4)..<prop.payload.upperBound])
+                    guard ICCSanitizer.isClean(icc) else { return false }
+                } else {
+                    return false
+                }
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    static func validateHEVCConfiguration(_ data: Data) throws -> Int {
+        try decoderLength(data, in: data.indices)
     }
 
     private static func decoderLength(_ data: Data, in range: Range<Int>) throws -> Int {

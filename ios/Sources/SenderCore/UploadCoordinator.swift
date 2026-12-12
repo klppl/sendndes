@@ -51,11 +51,12 @@ public final class UploadCoordinator: @unchecked Sendable {
     /// Returns the ids it started. Without a pairing nothing starts and the items wait.
     @discardableResult
     public func startPending() -> [String] {
-        // Only the address and the token are needed to upload, so this works while the phone is locked.
+        // Only the address, token, and Class C queue state are needed to upload, so this works while the phone is locked.
         guard let p = pairings.loadUploadInfo() else { return [] }
         var started: [String] = []
-        var running = outbox.items().filter { $0.state == .uploading }.count
-        for it in outbox.pending() {
+        let snapshot = outbox.pendingUploads()
+        var running = snapshot.running
+        for it in snapshot.ready {
             if running >= maxParallel { break }
             // A file is only ever sent to the server it was locked for.
             if let fp = it.pairingFP, fp != p.fingerprint { outbox.apply(.failed(.pairedElsewhere), to: it.id); continue }

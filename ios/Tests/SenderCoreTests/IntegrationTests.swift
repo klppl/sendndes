@@ -194,7 +194,7 @@ final class Env: @unchecked Sendable {
         #expect(try await env.upload(item, outbox: outbox) == 201)
         // Replay the same bytes under the same id: the server says it is already stored.
         try FileManager.default.copyItem(at: keep, to: outbox.sealedURL(item.id))
-        _ = try outbox.add(id: item.id, displayName: "x.bin", size: item.size, sealedSize: item.sealedSize)
+        _ = try outbox.add(id: item.id, kind: item.kind, sizeClass: item.sizeClass, sealedSize: item.sealedSize)
         #expect(try await env.upload(item, outbox: outbox) == 200)
         #expect(try FileManager.default.contentsOfDirectory(atPath: env.inbox.path).count == 1)
         // An upload token cannot list, read or delete.

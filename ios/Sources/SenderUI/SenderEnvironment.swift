@@ -120,18 +120,25 @@ public struct SenderSettings: Codable, Equatable, Sendable {
         keepOriginalMetadata = try values.decodeIfPresent(Bool.self, forKey: .keepOriginalMetadata) ?? false
     }
 
-    static func load(_ env: SenderEnvironment) -> SenderSettings {
-        guard let d = try? Data(contentsOf: env.settingsURL), let s = try? JSONDecoder().decode(SenderSettings.self, from: d) else { return SenderSettings() }
+    static func loadIfReadable(_ env: SenderEnvironment, files: FileProtecting = StandardFileProtection()) -> SenderSettings? {
+        guard let d = try? files.read(from: env.settingsURL, level: .complete),
+              let s = try? JSONDecoder().decode(SenderSettings.self, from: d) else { return nil }
         var out = s
         if FileNames.validateFolder(out.folder) == nil { out.folder = SenderLimits.defaultFolder }
         return out
     }
 
-    func save(_ env: SenderEnvironment) {
+    static func load(_ env: SenderEnvironment, files: FileProtecting = StandardFileProtection()) -> SenderSettings {
+        loadIfReadable(env, files: files) ?? SenderSettings()
+    }
+
+    func save(_ env: SenderEnvironment, files: FileProtecting = StandardFileProtection()) {
         try? FileManager.default.createDirectory(at: env.configDirectory, withIntermediateDirectories: true)
+        // Class C (afterFirstUnlock) on config/: pairing.json lives here too and must be reachable while locked.
+        try? files.protect(env.configDirectory, level: .afterFirstUnlock)
         if let d = try? JSONEncoder().encode(self) {
-            try? d.write(to: env.settingsURL, options: .atomic)
-            try? StandardFileProtection().protect(env.settingsURL)
+            // Class A (complete): settings.json holds the vault target folder and is foreground-only.
+            try? files.write(d, to: env.settingsURL, level: .complete)
         }
     }
 }

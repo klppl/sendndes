@@ -51,10 +51,10 @@ struct Rig {
 
     /// A sealed file in the outbox with the given content bytes (not a real sealed file: the state machine does not care).
     @discardableResult
-    func addItem(_ i: Int, bytes: Int = 100) throws -> SealedItem {
+    func addItem(_ i: Int, bytes: Int = 100, kind: ItemKind = .file) throws -> SealedItem {
         let id = String(format: "%032x", i + 1)
         try pattern(bytes, seed: UInt8(i + 1)).write(to: outbox.sealedURL(id))
-        return try outbox.add(id: id, displayName: "file\(i).txt", size: Int64(bytes), sealedSize: Int64(bytes))
+        return try outbox.add(id: id, kind: kind, sizeClass: SizeClass(bytes: Int64(bytes)), sealedSize: Int64(bytes))
     }
 }
 
@@ -127,7 +127,7 @@ struct Rig {
         let rig = try Rig()
         let id = String(format: "%032x", 99)
         try pattern(100).write(to: rig.outbox.sealedURL(id))
-        _ = try rig.outbox.add(id: id, displayName: "x", size: 100, sealedSize: 100, pairingFP: "deadbeef")
+        _ = try rig.outbox.add(id: id, kind: .file, sizeClass: .under100KB, sealedSize: 100, pairingFP: "deadbeef")
         #expect(rig.coordinator.startPending().isEmpty)
         #expect(rig.outbox.item(id)?.failure == .pairedElsewhere)
         #expect(rig.transport.count == 0, "nothing was sent to the new server")
@@ -205,14 +205,20 @@ struct Rig {
 
     @Test func storedDeletesTheSealedFileAndWritesHistory() throws {
         let rig = try Rig()
-        let it = try rig.addItem(0)
+        let it = try rig.addItem(0, bytes: 12_345, kind: .photo)
         rig.coordinator.startPending()
         rig.coordinator.handle(taskID: it.id, result: .response(status: 201, body: storedBody(it.id)))
         #expect(!FileManager.default.fileExists(atPath: rig.outbox.sealedURL(it.id).path))
+        #expect(!FileManager.default.fileExists(atPath: rig.dir.appendingPathComponent("outbox/\(it.id).json").path))
         #expect(rig.outbox.item(it.id) == nil)
         let h = rig.outbox.history()
-        #expect(h.count == 1 && h[0].status == .stored && h[0].statusText == "Stored on server" && h[0].name == "file0.txt")
+        #expect(h.count == 1 && h[0].status == .stored && h[0].statusText == "Stored on server")
+        #expect(h[0].kind == .photo && h[0].sizeClass == .under100KB)
         #expect(!h.map(\.statusText).contains { $0.lowercased().contains("deliver") })
+        // H4: history.json must not contain the server file_id or exact plaintext size.
+        let rawHistory = try String(contentsOf: rig.dir.appendingPathComponent("outbox/history.json"), encoding: .utf8)
+        #expect(!rawHistory.contains(it.id))
+        #expect(!rawHistory.contains("12345"))
     }
 
     @Test func idempotentStoredAnswer200IsStoredToo() throws {
@@ -252,7 +258,7 @@ struct Rig {
         rig.outbox.expireOldFailures()
         #expect(rig.outbox.item(a.id) == nil)
         #expect(!FileManager.default.fileExists(atPath: rig.outbox.sealedURL(a.id).path))
-        #expect(rig.outbox.history().contains { $0.id == a.id && $0.status == .expired })
+        #expect(rig.outbox.history().contains { $0.id == a.localID && $0.status == .expired })
         #expect(rig.outbox.item(b.id) != nil, "an item that is still uploading is not expired")
     }
 
@@ -309,7 +315,7 @@ struct Rig {
         rig.coordinator.startPending()
         rig.coordinator.handle(taskID: a.id, result: .response(status: 409, body: Data()))
         rig.outbox.discard(a.id)
-        #expect(rig.outbox.item(a.id) == nil && rig.outbox.history().contains { $0.id == a.id && $0.status == .discarded })
+        #expect(rig.outbox.item(a.id) == nil && rig.outbox.history().contains { $0.id == a.localID && $0.status == .discarded })
         rig.outbox.clearHistory()
         #expect(rig.outbox.history().isEmpty)
         rig.outbox.wipeAll()
@@ -320,23 +326,31 @@ struct Rig {
 
     @Test func idsAreValidatedEverywhere() throws {
         let rig = try Rig()
-        #expect(throws: OutboxError.badID) { try rig.outbox.add(id: "../../x", displayName: "x", size: 1, sealedSize: 1) }
+        #expect(throws: OutboxError.badID) { try rig.outbox.add(id: "../../x", kind: .file, sizeClass: .under100KB, sealedSize: 1) }
         #expect(rig.outbox.item("../../etc/passwd") == nil)
         rig.outbox.discard("../../etc/passwd")   // must not delete or crash
         #expect(!rig.outbox.markUploading("nothing"))
     }
 
-    @Test func historyNeverHoldsSecretsAndIsBounded() throws {
+    @Test func historyNeverHoldsSecretsNamesExactSizesOrFileIDsAndIsCappedAt20EntriesAnd7Days() throws {
         let rig = try Rig()
-        for i in 0..<20 {
-            let it = try rig.addItem(i)
+        var ids: [String] = []
+        for i in 0..<25 {
+            rig.clock.advance(60)
+            let it = try rig.addItem(i, bytes: 1000 + i)
+            ids.append(it.id)
             rig.coordinator.startPending()
             rig.coordinator.handle(taskID: it.id, result: .response(status: 201, body: storedBody(it.id)))
         }
         let raw = try String(contentsOf: rig.dir.appendingPathComponent("outbox/history.json"), encoding: .utf8)
         let p = try pairing()
         #expect(!raw.contains(p.token) && !raw.contains(Data(p.kAuth).base64EncodedString()))
-        #expect(rig.outbox.history().count == 20)
+        for id in ids { #expect(!raw.contains(id), "history.json must not contain file_id") }
+        #expect(rig.outbox.history().count == SenderLimits.maxHistoryEntries)
+
+        // Advance past 7 days: old entries are pruned.
+        rig.clock.advance(SenderLimits.historyLifetime + 60)
+        #expect(rig.outbox.history().isEmpty)
     }
 }
 

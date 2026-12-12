@@ -104,7 +104,11 @@ import Testing
         let outbox = try Outbox(directory: dir.appendingPathComponent("outbox"))
         let src = file(dir, "photo.png", pattern(n))
         let item = try makeSealer(outbox).seal(fileAt: src, suggestedName: "photo.png")
-        #expect(item.size == Int64(n) && item.state == .sealed && item.attempts == 0)
+        #expect(item.kind == .photo && item.sizeClass == SizeClass(bytes: Int64(n)) && item.state == .sealed && item.attempts == 0)
+        // H4: <id>.json must not contain the file name or exact plaintext size.
+        let itemJSON = try String(contentsOf: dir.appendingPathComponent("outbox/\(item.id).json"), encoding: .utf8)
+        #expect(!itemJSON.contains("photo.png"))
+        if n > 1000 { #expect(!itemJSON.contains(":\(n),") && !itemJSON.contains(":\(n)}")) }
         let bytes = try Data(contentsOf: outbox.sealedURL(item.id))
         #expect(Int64(bytes.count) == item.sealedSize)
         #expect(Array(bytes.prefix(6)) == Array("NDES".utf8) + [2, 2], "magic, version 2, kind inbox")
@@ -144,7 +148,8 @@ import Testing
         let h = try FileHandle(forWritingTo: u)
         try h.truncate(atOffset: UInt64(SenderLimits.maxFileBytes + 1)); try h.close()
         #expect(throws: SealError.tooLarge(SenderLimits.maxFileBytes + 1)) { try makeSealer(outbox).seal(fileAt: u, suggestedName: "big.bin") }
-        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("outbox").path).isEmpty)
+        let left = try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("outbox").path)
+        #expect(left.allSatisfy { $0 == ".lock" })
     }
 
     @Test func aFileThatGrowsWhileItIsSealedIsRefusedAndLeavesNothing() throws {
@@ -157,7 +162,8 @@ import Testing
         // Someone appends after we looked at the size.
         let h = try FileHandle(forWritingTo: src); try h.seekToEnd(); try h.write(contentsOf: pattern(5000)); try h.close()
         #expect(throws: SealError.fileChanged) { try sealer.sealOpened(fd: fd, candidate: cand, url: src, suggestedName: "grow.bin", mime: nil) }
-        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("outbox").path).isEmpty)
+        let left = try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("outbox").path)
+        #expect(left.allSatisfy { $0 == ".lock" })
         #expect(outbox.items().isEmpty)
     }
 
@@ -203,6 +209,19 @@ import Testing
         let outbox = try Outbox(directory: dir.appendingPathComponent("outbox"))
         let src = file(dir, "a.txt", Data("x".utf8))
         #expect(throws: SealError.badFolder) { try makeSealer(outbox, folder: "../x").seal(fileAt: src, suggestedName: "a.txt") }
+    }
+
+    @Test func sealDataSealsInMemoryWithoutStagingPlaintext() throws {
+        let dir = tempDir("seal-mem")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let outbox = try Outbox(directory: dir.appendingPathComponent("outbox"))
+        let secretNote = "Super-Secret-Note-Never-On-Disk-4242"
+        let item = try makeSealer(outbox).seal(data: Data(secretNote.utf8), suggestedName: "note.txt", mime: "text/plain", type: .plainText)
+        #expect(item.kind == .text && item.sizeClass == .under100KB)
+        let sealed = try Data(contentsOf: outbox.sealedURL(item.id))
+        #expect(sealed.range(of: Data(secretNote.utf8)) == nil)
+        let itemJSON = try String(contentsOf: dir.appendingPathComponent("outbox/\(item.id).json"), encoding: .utf8)
+        #expect(!itemJSON.contains("note.txt") && !itemJSON.contains(secretNote))
     }
 
     @Test func guardedInputStopsAtTheDeclaredSizePlusOneProbe() throws {

@@ -1,8 +1,50 @@
 import Foundation
 
-/// The persisted queue of sealed files and the history of what happened to them. One file per item
-/// (`<id>.json` beside `<id>.inb`), written atomically, so the app and the share extension can both use it.
+/// The persisted queue of sealed files and the history of what happened to them.
+///
+/// File protection split (H4):
+/// - Class A (`FileProtectionType.complete`, readable only while unlocked):
+///   - `<id>.json`: item category, coarse size class, and UI state (no file name, no exact size; deleted once stored).
+///   - `history.json`: capped at 20 entries and 7 days (no file name, no exact size, no `file_id`).
+/// - Class C (`FileProtectionType.completeUntilFirstUserAuthentication`, readable after first unlock):
+///   - `outbox/` directory: background URLSession (`nsurlsessiond`) and background-woken app must traverse it while locked.
+///   - `.lock`: cross-process `flock` file must be openable during background upload completion while locked.
+///   - `<id>.inb`: Padmé-padded ciphertext streamed by background URLSession while locked.
+///   - `queue.json`: minimal upload scheduler state (random `id`, padded `sealedSize`, `pairingFP`, retry/session state,
+///     `wifiOnly`, and locked-mode completion timestamps — no file names, no exact sizes, no item categories).
 public final class Outbox: @unchecked Sendable {
+    public struct UploadJob: Equatable, Sendable {
+        public let id: String
+        public let sealedSize: Int64
+        public let pairingFP: String?
+    }
+
+    private struct QueueEntry: Codable, Equatable {
+        let id: String
+        let localID: UUID
+        let sealedSize: Int64
+        let pairingFP: String?
+        var state: SealedItem.State
+        var failure: SealedItem.FailureReason?
+        var attempts: Int
+        let createdAt: Date
+        var updatedAt: Date
+        var session: String?
+        var notBefore: Date?
+    }
+
+    private struct PendingHistory: Codable, Equatable {
+        let id: UUID
+        let status: HistoryEntry.Status
+        let date: Date
+    }
+
+    private struct QueueState: Codable {
+        var entries: [QueueEntry] = []
+        var pendingHistory: [PendingHistory] = []
+        var wifiOnly: Bool = false
+    }
+
     private let directory: URL
     private let files: FileProtecting
     private let now: @Sendable () -> Date
@@ -14,14 +56,22 @@ public final class Outbox: @unchecked Sendable {
         self.files = files
         self.now = now
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        try files.protect(directory)
+        // Class C (afterFirstUnlock): background URLSession and background-woken app must traverse outbox/ while locked.
+        try files.protect(directory, level: .afterFirstUnlock)
+        let lockURL = directory.appendingPathComponent(".lock")
+        if !fm.fileExists(atPath: lockURL.path) {
+            _ = fm.createFile(atPath: lockURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+        // Class C (afterFirstUnlock): cross-process flock file must be openable during background uploads while locked.
+        try? files.protect(lockURL, level: .afterFirstUnlock)
         // The app and the share extension both change the outbox: one lock file for both processes.
-        self.lock = CrossProcessLock(path: directory.appendingPathComponent(".lock").path)
+        self.lock = CrossProcessLock(path: lockURL.path)
     }
 
     public func sealedURL(_ id: String) -> URL { directory.appendingPathComponent(id + ".inb") }
     private func itemURL(_ id: String) -> URL { directory.appendingPathComponent(id + ".json") }
     private var historyURL: URL { directory.appendingPathComponent("history.json") }
+    private var queueURL: URL { directory.appendingPathComponent("queue.json") }
     /// Where a seal in progress writes before the id is known.
     public func newTempURL() -> URL { directory.appendingPathComponent(".sealing-" + UUID().uuidString + ".tmp") }
 
@@ -29,81 +79,160 @@ public final class Outbox: @unchecked Sendable {
         s.utf8.count == 32 && s.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
     }
 
+    // MARK: Background upload preference (Class C)
+
+    public func setWifiOnly(_ value: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        var q = readQueue()
+        if q.wifiOnly != value {
+            q.wifiOnly = value
+            try? writeQueue(q)
+        }
+    }
+
+    public func wifiOnly() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return readQueue().wifiOnly
+    }
+
     // MARK: Items
 
     /// Adds a freshly sealed file (already moved to `sealedURL(id)`).
-    public func add(id: String, displayName: String, size: Int64, sealedSize: Int64, pairingFP: String? = nil) throws -> SealedItem {
+    public func add(id: String, kind: ItemKind, sizeClass: SizeClass, sealedSize: Int64, pairingFP: String? = nil) throws -> SealedItem {
         guard Self.validID(id) else { throw OutboxError.badID }
         let t = now()
-        let item = SealedItem(id: id, displayName: displayName, size: size, sealedSize: sealedSize, state: .sealed,
-                              failure: nil, attempts: 0, createdAt: t, updatedAt: t, pairingFP: pairingFP)
+        let localID = UUID()
+        let item = SealedItem(id: id, localID: localID, kind: kind, sizeClass: sizeClass, sealedSize: sealedSize,
+                              state: .sealed, failure: nil, attempts: 0, createdAt: t, updatedAt: t, pairingFP: pairingFP)
+        let entry = QueueEntry(id: id, localID: localID, sealedSize: sealedSize, pairingFP: pairingFP,
+                               state: .sealed, failure: nil, attempts: 0, createdAt: t, updatedAt: t, session: nil, notBefore: nil)
         lock.lock(); defer { lock.unlock() }
-        do { try write(item) } catch { try? fm.removeItem(at: itemURL(id)); throw error }
+        do {
+            try writeItem(item)
+            var q = readQueue()
+            q.entries.removeAll { $0.id == id }
+            q.entries.append(entry)
+            try writeQueue(q)
+        } catch {
+            try? fm.removeItem(at: itemURL(id))
+            throw error
+        }
         return item
     }
 
     public func items() -> [SealedItem] {
         lock.lock(); defer { lock.unlock() }
+        reconcileLocked()
         return readAllItems().sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
     }
 
     public func item(_ id: String) -> SealedItem? {
         lock.lock(); defer { lock.unlock() }
-        return Self.validID(id) ? read(id) : nil
+        guard Self.validID(id) else { return nil }
+        reconcileLocked()
+        return readItem(id)
     }
 
-    /// Items that should be uploaded now: sealed ones whose file is still there.
+    /// Items that should be uploaded now (foreground view; reads Class A item records).
     public func pending() -> [SealedItem] {
         let t = now()
         return items().filter { $0.state == .sealed && ($0.notBefore.map { $0 <= t } ?? true) }
     }
 
+    /// Minimal upload jobs ready to send now, read strictly from Class C `queue.json` so background uploads
+    /// continue while the device is locked and Class A files are inaccessible.
+    public func pendingUploads() -> (running: Int, ready: [UploadJob]) {
+        lock.lock(); defer { lock.unlock() }
+        let t = now()
+        let q = readQueue()
+        let running = q.entries.filter { $0.state == .uploading }.count
+        let ready = q.entries
+            .filter { $0.state == .sealed && ($0.notBefore.map { $0 <= t } ?? true) }
+            .sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+            .map { UploadJob(id: $0.id, sealedSize: $0.sealedSize, pairingFP: $0.pairingFP) }
+        return (running, ready)
+    }
+
     /// sealed -> uploading. False if the item is not in the state `sealed` (another process took it).
+    /// Works while locked using Class C `queue.json`, and updates Class A `<id>.json` if unlocked.
     @discardableResult
     public func markUploading(_ id: String, session: String = "app") -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard var it = read(id), it.state == .sealed else { return false }
+        guard Self.validID(id) else { return false }
+        var q = readQueue()
+        guard let idx = q.entries.firstIndex(where: { $0.id == id }), q.entries[idx].state == .sealed else { return false }
+        let t = now()
         guard fm.fileExists(atPath: sealedURL(id).path) else {
-            it.state = .failed; it.failure = .fileMissing; it.updatedAt = now()
-            try? write(it); appendHistory(it, .failed)
+            q.entries[idx].state = .failed
+            q.entries[idx].failure = .fileMissing
+            q.entries[idx].updatedAt = t
+            recordHistoryLocked(entry: q.entries[idx], status: .failed, date: t, queue: &q)
+            try? writeQueue(q)
+            syncEntryToItemIfUnlocked(q.entries[idx])
             return false
         }
-        it.state = .uploading; it.attempts += 1; it.updatedAt = now(); it.session = session; it.notBefore = nil
-        try? write(it)
+        q.entries[idx].state = .uploading
+        q.entries[idx].attempts += 1
+        q.entries[idx].updatedAt = t
+        q.entries[idx].session = session
+        q.entries[idx].notBefore = nil
+        try? writeQueue(q)
+        syncEntryToItemIfUnlocked(q.entries[idx])
         return true
     }
 
-    /// Records what the server (or the network) said. Stored deletes the sealed file at once.
+    /// Records what the server (or the network) said. Stored deletes `<id>.json` and `<id>.inb` at once,
+    /// even when the device is locked (queueing the history entry in Class C until unlock if Class A is locked).
     public func apply(_ outcome: UploadOutcome, to id: String) {
         lock.lock(); defer { lock.unlock() }
-        guard var it = read(id) else { return }
-        it.updatedAt = now()
+        guard Self.validID(id) else { return }
+        var q = readQueue()
+        guard let idx = q.entries.firstIndex(where: { $0.id == id }) else { return }
+        let t = now()
         switch outcome {
         case .stored:
-            // History first, then the record, then the sealed file: a crash in between never shows a stored file as lost.
-            it.state = .stored; it.failure = nil
-            appendHistory(it, .stored)
+            let entry = q.entries[idx]
+            // Record history first (Class A if unlocked, else pending in Class C queue.json),
+            // then remove <id>.json, <id>.inb, and the queue entry.
+            recordHistoryLocked(entry: entry, status: .stored, date: t, queue: &q)
+            q.entries.remove(at: idx)
+            try? writeQueue(q)
             try? fm.removeItem(at: itemURL(id))
             try? fm.removeItem(at: sealedURL(id))
             return
         case .retryLater:
             // Wait longer after each failed attempt (30 s, 1 min, 2 min ... at most an hour).
-            let wait = min(3600, 30 * pow(2, Double(max(0, min(it.attempts - 1, 7)))))
-            it.state = .sealed; it.notBefore = now().addingTimeInterval(wait)
+            let wait = min(3600, 30 * pow(2, Double(max(0, min(q.entries[idx].attempts - 1, 7)))))
+            q.entries[idx].state = .sealed
+            q.entries[idx].notBefore = t.addingTimeInterval(wait)
+            q.entries[idx].updatedAt = t
+            try? writeQueue(q)
+            syncEntryToItemIfUnlocked(q.entries[idx])
         case .failed(let reason):
-            it.state = .failed; it.failure = reason
-            appendHistory(it, .failed)
+            q.entries[idx].state = .failed
+            q.entries[idx].failure = reason
+            q.entries[idx].updatedAt = t
+            recordHistoryLocked(entry: q.entries[idx], status: .failed, date: t, queue: &q)
+            try? writeQueue(q)
+            syncEntryToItemIfUnlocked(q.entries[idx])
         }
-        try? write(it)
     }
 
     /// failed -> sealed again, same file, same id.
     @discardableResult
     public func retry(_ id: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard var it = read(id), it.state == .failed, fm.fileExists(atPath: sealedURL(id).path) else { return false }
-        it.state = .sealed; it.failure = nil; it.updatedAt = now()
-        try? write(it)
+        guard Self.validID(id) else { return false }
+        var q = readQueue()
+        guard let idx = q.entries.firstIndex(where: { $0.id == id }),
+              q.entries[idx].state == .failed,
+              fm.fileExists(atPath: sealedURL(id).path) else { return false }
+        q.entries[idx].state = .sealed
+        q.entries[idx].failure = nil
+        q.entries[idx].notBefore = nil
+        q.entries[idx].updatedAt = now()
+        try? writeQueue(q)
+        syncEntryToItemIfUnlocked(q.entries[idx])
         return true
     }
 
@@ -111,6 +240,9 @@ public final class Outbox: @unchecked Sendable {
     public func discardQuietly(_ id: String) {
         lock.lock(); defer { lock.unlock() }
         guard Self.validID(id) else { return }
+        var q = readQueue()
+        q.entries.removeAll { $0.id == id }
+        try? writeQueue(q)
         try? fm.removeItem(at: sealedURL(id))
         try? fm.removeItem(at: itemURL(id))
     }
@@ -118,109 +250,249 @@ public final class Outbox: @unchecked Sendable {
     public func discard(_ id: String) {
         lock.lock(); defer { lock.unlock() }
         guard Self.validID(id) else { return }
-        if let it = read(id) { appendHistory(it, .discarded) }
+        var q = readQueue()
+        if let idx = q.entries.firstIndex(where: { $0.id == id }) {
+            let entry = q.entries[idx]
+            recordHistoryLocked(entry: entry, status: .discarded, date: now(), queue: &q)
+            q.entries.remove(at: idx)
+            try? writeQueue(q)
+        }
         try? fm.removeItem(at: sealedURL(id))
         try? fm.removeItem(at: itemURL(id))
     }
 
     // MARK: Recovery and housekeeping
 
+    /// Reconciles any Class C queue state transitions or locked-mode history entries into Class A files
+    /// once the device is unlocked. Safe to call while locked (no-ops if Class A files cannot be read/written).
+    public func reconcile() {
+        lock.lock(); defer { lock.unlock() }
+        reconcileLocked()
+    }
+
     /// After a crash or a relaunch: items marked `uploading` whose upload task no longer exists go back to
     /// `sealed`; they will be sent again (same bytes, same id). Stray temp files and orphans are removed.
+    /// Works while locked using Class C `queue.json`.
     public func recover(activeTaskIDs: Set<String>, ownSession: String = "app") {
         lock.lock(); defer { lock.unlock() }
         let t = now()
-        for it in readAllItems() {
-            var it = it
+        var q = readQueue()
+        var changed = false
+        for idx in q.entries.indices {
             // Only this process's own session is known here. An upload owned by the other session (the share
             // extension's) is left alone unless it has been "running" for hours, which means it is gone.
-            let mine = (it.session ?? ownSession) == ownSession
-            let stale = t.timeIntervalSince(it.updatedAt) > 2 * 3600
-            if it.state == .uploading, !activeTaskIDs.contains(it.id), mine || stale {
-                it.state = .sealed; it.updatedAt = t; try? write(it)
+            let mine = (q.entries[idx].session ?? ownSession) == ownSession
+            let stale = t.timeIntervalSince(q.entries[idx].updatedAt) > 2 * 3600
+            if q.entries[idx].state == .uploading, !activeTaskIDs.contains(q.entries[idx].id), mine || stale {
+                q.entries[idx].state = .sealed
+                q.entries[idx].updatedAt = t
+                changed = true
+                syncEntryToItemIfUnlocked(q.entries[idx])
             }
-            if (it.state == .sealed || it.state == .uploading), !fm.fileExists(atPath: sealedURL(it.id).path) {
-                it.state = .failed; it.failure = .fileMissing; it.updatedAt = now(); try? write(it)
-                appendHistory(it, .failed)
+            if (q.entries[idx].state == .sealed || q.entries[idx].state == .uploading),
+               !fm.fileExists(atPath: sealedURL(q.entries[idx].id).path) {
+                q.entries[idx].state = .failed
+                q.entries[idx].failure = .fileMissing
+                q.entries[idx].updatedAt = t
+                changed = true
+                recordHistoryLocked(entry: q.entries[idx], status: .failed, date: t, queue: &q)
+                syncEntryToItemIfUnlocked(q.entries[idx])
             }
         }
-        let known = Set(readAllItems().map(\.id))
+        if changed { try? writeQueue(q) }
+        var known = Set(q.entries.map(\.id))
+        let urls = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for u in urls {
+            let n = u.lastPathComponent
+            if n.hasSuffix(".json"), n != "history.json", n != "queue.json" {
+                let id = String(n.dropLast(5))
+                if Self.validID(id) { known.insert(id) }
+            }
+        }
         // The other process may be sealing right now: only old leftovers are removed.
         func age(_ u: URL) -> TimeInterval {
             let m = (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
             return m.map { t.timeIntervalSince($0) } ?? .infinity
         }
-        for u in (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] {
+        for u in urls {
             let n = u.lastPathComponent
             if n.hasPrefix(".sealing-"), age(u) > 3600 { try? fm.removeItem(at: u); continue }
             if n.hasSuffix(".inb"), !known.contains(String(n.dropLast(4))), age(u) > 600 { try? fm.removeItem(at: u) }
         }
+        reconcileLocked()
     }
 
     /// Failed items older than seven days are discarded.
     public func expireOldFailures() {
         lock.lock(); defer { lock.unlock() }
         let t = now()
-        for it in readAllItems() where it.state == .failed && t.timeIntervalSince(it.updatedAt) >= SenderLimits.failedItemLifetime {
-            appendHistory(it, .expired)
-            try? fm.removeItem(at: sealedURL(it.id))
-            try? fm.removeItem(at: itemURL(it.id))
+        var q = readQueue()
+        var kept: [QueueEntry] = []
+        var changed = false
+        for entry in q.entries {
+            if entry.state == .failed && t.timeIntervalSince(entry.updatedAt) >= SenderLimits.failedItemLifetime {
+                recordHistoryLocked(entry: entry, status: .expired, date: t, queue: &q)
+                try? fm.removeItem(at: sealedURL(entry.id))
+                try? fm.removeItem(at: itemURL(entry.id))
+                changed = true
+            } else {
+                kept.append(entry)
+            }
         }
+        if changed {
+            q.entries = kept
+            try? writeQueue(q)
+        }
+        reconcileLocked()
     }
 
-    /// Everything: sealed files, items and history ("Remove configuration").
+    /// Everything: sealed files, items, queue and history ("Remove configuration").
     public func wipeAll() {
         lock.lock(); defer { lock.unlock() }
-        for u in (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] where u.lastPathComponent != ".lock" { try? fm.removeItem(at: u) }
+        for u in (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] where u.lastPathComponent != ".lock" {
+            try? fm.removeItem(at: u)
+        }
     }
 
     // MARK: History
 
     public func history() -> [HistoryEntry] {
         lock.lock(); defer { lock.unlock() }
-        return readHistory().sorted { ($0.date, $0.id) > ($1.date, $1.id) }
+        reconcileLocked()
+        guard let loaded = tryReadHistory() else { return [] }
+        let pruned = pruneHistory(loaded, relativeTo: now())
+        if pruned.count != loaded.count {
+            try? writeHistory(pruned)
+        }
+        return pruned.sorted { ($0.date, $0.id.uuidString) > ($1.date, $1.id.uuidString) }
     }
 
     public func clearHistory() {
         lock.lock(); defer { lock.unlock() }
+        var q = readQueue()
+        if !q.pendingHistory.isEmpty {
+            q.pendingHistory = []
+            try? writeQueue(q)
+        }
         try? fm.removeItem(at: historyURL)
     }
 
     // MARK: Files
 
+    private func reconcileLocked() {
+        var q = readQueue()
+        for entry in q.entries {
+            syncEntryToItemIfUnlocked(entry)
+        }
+        guard !q.pendingHistory.isEmpty else { return }
+        guard var history = tryReadHistory() else { return }   // locked: keep pendingHistory intact
+        for pending in q.pendingHistory {
+            history.removeAll { $0.id == pending.id }
+            history.append(HistoryEntry(id: pending.id, kind: .file, sizeClass: nil, status: pending.status, date: pending.date))
+        }
+        history = pruneHistory(history, relativeTo: now())
+        if (try? writeHistory(history)) != nil {
+            q.pendingHistory = []
+            try? writeQueue(q)
+        }
+    }
+
+    private func syncEntryToItemIfUnlocked(_ entry: QueueEntry) {
+        guard var item = readItem(entry.id) else { return }
+        if item.state != entry.state || item.failure != entry.failure || item.attempts != entry.attempts ||
+            item.updatedAt != entry.updatedAt || item.session != entry.session || item.notBefore != entry.notBefore {
+            item.state = entry.state
+            item.failure = entry.failure
+            item.attempts = entry.attempts
+            item.updatedAt = entry.updatedAt
+            item.session = entry.session
+            item.notBefore = entry.notBefore
+            try? writeItem(item)
+        }
+    }
+
+    private func recordHistoryLocked(entry: QueueEntry, status: HistoryEntry.Status, date: Date, queue q: inout QueueState) {
+        // Prefer writing directly to Class A history.json when unlocked so item kind & sizeClass are preserved.
+        if let item = readItem(entry.id), var history = tryReadHistory() {
+            for pending in q.pendingHistory {
+                history.removeAll { $0.id == pending.id }
+                history.append(HistoryEntry(id: pending.id, kind: .file, sizeClass: nil, status: pending.status, date: pending.date))
+            }
+            history.removeAll { $0.id == item.localID }
+            history.append(HistoryEntry(id: item.localID, kind: item.kind, sizeClass: item.sizeClass, status: status, date: date))
+            history = pruneHistory(history, relativeTo: date)
+            if (try? writeHistory(history)) != nil {
+                q.pendingHistory = []
+                return
+            }
+        }
+        // Device is locked (Class A <id>.json or history.json unreadable/unwritable): buffer minimal status+date
+        // in Class C queue.json until unlock.
+        q.pendingHistory.removeAll { $0.id == entry.localID }
+        q.pendingHistory.append(PendingHistory(id: entry.localID, status: status, date: date))
+        let cutoff = date.addingTimeInterval(-SenderLimits.historyLifetime)
+        q.pendingHistory = q.pendingHistory.filter { $0.date > cutoff }
+        if q.pendingHistory.count > SenderLimits.maxHistoryEntries {
+            q.pendingHistory = Array(q.pendingHistory.suffix(SenderLimits.maxHistoryEntries))
+        }
+    }
+
+    private func pruneHistory(_ entries: [HistoryEntry], relativeTo reference: Date) -> [HistoryEntry] {
+        let cutoff = reference.addingTimeInterval(-SenderLimits.historyLifetime)
+        let recent = entries.filter { $0.date > cutoff }.sorted { ($0.date, $0.id.uuidString) < ($1.date, $1.id.uuidString) }
+        if recent.count > SenderLimits.maxHistoryEntries {
+            return Array(recent.suffix(SenderLimits.maxHistoryEntries))
+        }
+        return recent
+    }
+
     private func readAllItems() -> [SealedItem] {
         let urls = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         return urls.compactMap { u in
             let n = u.lastPathComponent
-            guard n.hasSuffix(".json"), n != "history.json", Self.validID(String(n.dropLast(5))) else { return nil }
-            return read(String(n.dropLast(5)))
+            guard n.hasSuffix(".json"), n != "history.json", n != "queue.json", Self.validID(String(n.dropLast(5))) else { return nil }
+            return readItem(String(n.dropLast(5)))
         }
     }
 
-    private func read(_ id: String) -> SealedItem? {
-        guard let d = try? Data(contentsOf: itemURL(id)), let it = try? JSONDecoder.outbox.decode(SealedItem.self, from: d), it.id == id else { return nil }
+    private func readItem(_ id: String) -> SealedItem? {
+        guard let d = try? files.read(from: itemURL(id), level: .complete),
+              let it = try? JSONDecoder.outbox.decode(SealedItem.self, from: d),
+              it.id == id else { return nil }
         return it
     }
 
-    private func write(_ it: SealedItem) throws {
-        try JSONEncoder.outbox.encode(it).write(to: itemURL(it.id), options: .atomic)
-        try files.protect(itemURL(it.id))
+    private func writeItem(_ it: SealedItem) throws {
+        // Class A (complete): item display metadata (kind, sizeClass, status) is only readable while unlocked.
+        let data = try JSONEncoder.outbox.encode(it)
+        try files.write(data, to: itemURL(it.id), level: .complete)
     }
 
-    private func readHistory() -> [HistoryEntry] {
-        guard let d = try? Data(contentsOf: historyURL) else { return [] }
+    /// Returns `nil` when `history.json` exists on disk but cannot be read (device locked),
+    /// and `[]` when `history.json` does not exist yet.
+    private func tryReadHistory() -> [HistoryEntry]? {
+        guard fm.fileExists(atPath: historyURL.path) else { return [] }
+        guard let d = try? files.read(from: historyURL, level: .complete) else { return nil }
         return (try? JSONDecoder.outbox.decode([HistoryEntry].self, from: d)) ?? []
     }
 
-    private func appendHistory(_ it: SealedItem, _ status: HistoryEntry.Status) {
-        var h = readHistory()
-        h.removeAll { $0.id == it.id }
-        h.append(HistoryEntry(id: it.id, name: it.displayName, size: it.size, status: status, date: now()))
-        if h.count > 500 { h = Array(h.suffix(500)) }
-        if let d = try? JSONEncoder.outbox.encode(h) {
-            try? d.write(to: historyURL, options: .atomic)
-            try? files.protect(historyURL)
-        }
+    private func writeHistory(_ h: [HistoryEntry]) throws {
+        // Class A (complete): history is only readable/writable while unlocked.
+        let data = try JSONEncoder.outbox.encode(h)
+        try files.write(data, to: historyURL, level: .complete)
+    }
+
+    private func readQueue() -> QueueState {
+        guard let d = try? files.read(from: queueURL, level: .afterFirstUnlock),
+              let q = try? JSONDecoder.outbox.decode(QueueState.self, from: d) else { return QueueState() }
+        return q
+    }
+
+    private func writeQueue(_ q: QueueState) throws {
+        // Class C (afterFirstUnlock): background uploads need the queue of random ids, pairingFP, retry timers,
+        // wifiOnly flag, and locked completion timestamps while the phone is locked.
+        let data = try JSONEncoder.outbox.encode(q)
+        try files.write(data, to: queueURL, level: .afterFirstUnlock)
     }
 }
 
