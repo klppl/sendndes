@@ -11,28 +11,49 @@ import (
 )
 
 // tokenRole says which calls a token may make. A phone that only sends gets roleUpload, so a stolen phone
-// cannot read or delete anything in the inbox.
+// cannot read or delete anything in the inbox. roleRead lets a device fetch the server's copy of the vault
+// (vault storage mode); the owner's role both may always read and write that copy.
 type tokenRole uint8
 
 const (
 	roleUpload tokenRole = 1 << iota
 	rolePull
+	roleRead
 	roleBoth = roleUpload | rolePull
 )
 
 func (r tokenRole) canUpload() bool { return r&roleUpload != 0 }
 func (r tokenRole) canPull() bool   { return r&rolePull != 0 }
 
+// isOwner: the owner's Mac (both). Only it may write the vault copy, administer devices and hand over keys.
+func (r tokenRole) isOwner() bool { return r&roleBoth == roleBoth }
+
+// canReadVault: the owner, or a device the owner allowed to read the vault copy.
+func (r tokenRole) canReadVault() bool { return r.isOwner() || r&roleRead != 0 }
+
+// roleNames are the spellings in the tokens file and the APIs.
+var roleNames = map[tokenRole]string{
+	roleUpload:            "upload",
+	rolePull:              "pull",
+	roleBoth:              "both",
+	roleRead:              "read",
+	roleUpload | roleRead: "upload+read",
+}
+
 func parseRole(s string) (tokenRole, bool) {
-	switch s {
-	case "upload":
-		return roleUpload, true
-	case "pull":
-		return rolePull, true
-	case "both":
-		return roleBoth, true
+	for r, name := range roleNames {
+		if name == s {
+			return r, true
+		}
 	}
 	return 0, false
+}
+
+func roleString(r tokenRole) string {
+	if n, ok := roleNames[r]; ok {
+		return n
+	}
+	return "upload"
 }
 
 const (
@@ -94,7 +115,7 @@ func parseTokensFile(data []byte, allowEmpty bool) (*tokenSet, error) {
 		}
 		role, ok := parseRole(f[0])
 		if !ok {
-			return nil, fmt.Errorf("line %d: role must be upload, pull or both", i+1)
+			return nil, fmt.Errorf("line %d: role must be upload, pull, both, read or upload+read", i+1)
 		}
 		if err := validTokenLabel(f[1]); err != nil {
 			return nil, fmt.Errorf("line %d: %w", i+1, err)

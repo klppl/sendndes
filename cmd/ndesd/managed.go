@@ -137,7 +137,18 @@ type adminState struct {
 	// SetupDone: the owner finished the guided setup in the web GUI (only steers which screen it shows).
 	SetupDone bool         `json:"setup_done"`
 	Sync      syncSettings `json:"sync"`
+	// Storage: what the server does with files (SPEC 8.1). "inbox" (or empty): sealed uploads wait until the
+	// owner's Mac pulls them and are then deleted. "vault": the server also keeps an encrypted copy of the whole
+	// vault, which the Mac uploads and devices the owner allows can read. NDESD_STORAGE overrides it.
+	Storage string `json:"storage,omitempty"`
 }
+
+const (
+	storageInbox = "inbox"
+	storageVault = "vault"
+)
+
+func validStorage(s string) bool { return s == storageInbox || s == storageVault }
 
 type manager struct {
 	dataDir string
@@ -173,6 +184,9 @@ type manager struct {
 	envMaxAge     time.Duration // NDESD_MAX_INBOX_AGE_DAYS (0: the GUI's setting)
 	ownerViaProxy bool          // NDESD_OWNER_VIA_PROXY=1
 	ownerPublic   bool          // NDESD_OWNER_PUBLIC=1
+	envStorage    string        // NDESD_STORAGE / --storage: inbox or vault ("": the GUI's setting)
+
+	vault *vaultStore // <data>/vault, opened the first time storage mode vault runs
 }
 
 type envPassword struct{ salt, hash []byte }
@@ -463,6 +477,20 @@ func (m *manager) startLocked() error {
 		ownerPublic:       m.ownerPublic,
 	})
 	h.setPairing(m.pair)
+	if m.storageLocked() == storageVault {
+		if m.vault == nil {
+			v, err := openVaultStore(m.path(vaultDirName), defaultMinFreeBytes)
+			if err != nil {
+				cancel()
+				if ln != nil {
+					_ = ln.Close()
+				}
+				return fail(fmt.Errorf("vault copy: %w", err))
+			}
+			m.vault = v
+		}
+		h.vault = m.vault
+	}
 	m.handler.Store(h)
 	if terr := m.tokens.loadApply(); terr != nil {
 		m.handler.Store(nil)
@@ -584,6 +612,70 @@ func (m *manager) stopLocked() {
 	wait(10 * time.Second)
 }
 
+// storageLocked is the storage mode in force: NDESD_STORAGE, else the GUI's setting, else inbox.
+func (m *manager) storageLocked() string {
+	if m.envStorage != "" {
+		return m.envStorage
+	}
+	if validStorage(m.state.Storage) {
+		return m.state.Storage
+	}
+	return storageInbox
+}
+
+var errStorageFromEnv = errors.New("the storage mode is set by NDESD_STORAGE on the server: change it there and restart")
+
+// setStorage saves the GUI's storage mode and restarts the server so it takes effect. Turning vault storage off
+// stops serving the copy but keeps the files; deleteVaultCopy removes them.
+func (m *manager) setStorage(mode string) error {
+	if !validStorage(mode) {
+		return errors.New("storage must be inbox or vault")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.envStorage != "" {
+		return errStorageFromEnv
+	}
+	m.state.Storage = mode
+	if err := m.saveStateLocked(); err != nil {
+		return err
+	}
+	if m.run != nil {
+		return m.restartLocked()
+	}
+	return nil
+}
+
+// deleteVaultCopy removes every file of the vault copy and any key handover waiting. It returns how many files
+// went. The mode stays as it is: in vault mode the owner's Mac uploads everything again on its next push.
+func (m *manager) deleteVaultCopy() (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v := m.vault
+	if v == nil {
+		if _, err := os.Lstat(m.path(vaultDirName)); errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		var err error
+		if v, err = openVaultStore(m.path(vaultDirName), 0); err != nil {
+			return 0, err
+		}
+		defer v.Close()
+	}
+	return v.wipe()
+}
+
+// vaultUsage is the vault copy's file count and size (0, 0 when there is none).
+func (m *manager) vaultUsage() (int, int64) {
+	m.mu.Lock()
+	v := m.vault
+	m.mu.Unlock()
+	if v == nil {
+		return 0, 0
+	}
+	return v.usage()
+}
+
 // shutdown stops everything and wipes secrets (called on signals and exit).
 func (m *manager) shutdown() {
 	m.mu.Lock()
@@ -663,6 +755,11 @@ type syncStatus struct {
 	// OnePort: devices and the web GUI share one port (the GUI under /admin). Settings.Listen is then that
 	// port's address and the listen and HTTPS settings can't be changed in the GUI.
 	OnePort bool `json:"one_port"`
+	// Storage is the mode in force (inbox or vault); StorageFromEnv: NDESD_STORAGE set it.
+	Storage        string `json:"storage"`
+	StorageFromEnv bool   `json:"storage_from_env"`
+	VaultFiles     int    `json:"vault_files"`
+	VaultBytes     int64  `json:"vault_bytes"`
 }
 
 func (m *manager) status() syncStatus {
@@ -683,6 +780,10 @@ func (m *manager) status() syncStatus {
 	}
 	if m.run != nil {
 		st.Running, st.Addr, st.TLS = true, m.run.addr, m.run.tls
+	}
+	st.Storage, st.StorageFromEnv = m.storageLocked(), m.envStorage != ""
+	if m.vault != nil {
+		st.VaultFiles, st.VaultBytes = m.vault.usage()
 	}
 	return st
 }
@@ -818,6 +919,7 @@ type resetOptions struct {
 	Devices  bool `json:"devices"`  // every approved device and pending request; closes the pairing window
 	Settings bool `json:"settings"` // reachability, limits and TLS back to the defaults
 	Files    bool `json:"files"`    // the sealed files waiting in the inbox
+	Vault    bool `json:"vault"`    // the server's copy of the vault (storage mode vault)
 }
 
 // reset removes what the owner picked and shows the guided setup again. The sync server is restarted.
@@ -850,6 +952,11 @@ func (m *manager) reset(o resetOptions) error {
 			if err := m.deleteFile(f.ID); err != nil {
 				return err
 			}
+		}
+	}
+	if o.Vault && m.vault != nil {
+		if _, err := m.vault.wipe(); err != nil {
+			return err
 		}
 	}
 	m.state.SetupDone = false

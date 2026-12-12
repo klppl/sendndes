@@ -80,6 +80,8 @@ type pairRequest struct {
 type deviceInfo struct {
 	Label string `json:"label"`
 	Role  string `json:"role"`
+	// Read: the device may fetch the server's copy of the vault (the owner always may).
+	Read bool `json:"read"`
 }
 
 // tokenStore keeps the tokens file: devices that were approved are appended, revoked ones removed. The file holds
@@ -189,7 +191,7 @@ func (t *tokenStore) add(role tokenRole, label string, hash [32]byte) error {
 			return errLabelInUse
 		}
 	}
-	roleName := map[tokenRole]string{roleUpload: "upload", rolePull: "pull", roleBoth: "both"}[role]
+	roleName := roleString(role)
 	out := string(data)
 	if out != "" && !strings.HasSuffix(out, "\n") {
 		out += "\n"
@@ -222,6 +224,51 @@ func (t *tokenStore) remove(label string) error {
 	return t.writeLocked([]byte(strings.TrimRight(strings.Join(out, "\n"), "\n") + "\n"))
 }
 
+// setRead grants or withdraws a device's permission to read the server's copy of the vault by rewriting its
+// role (upload <-> upload+read). The owner's Mac (both) always reads; a pull-only token cannot be given it.
+func (t *tokenStore) setRead(label string, allow bool) (tokenRole, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	data, err := t.readRaw()
+	if err != nil {
+		return 0, err
+	}
+	lines := strings.Split(string(data), "\n")
+	found := false
+	var role tokenRole
+	for i, line := range lines {
+		f := strings.Fields(line)
+		if len(f) != 3 || strings.HasPrefix(strings.TrimSpace(line), "#") || f[1] != label {
+			continue
+		}
+		r, ok := parseRole(f[0])
+		if !ok {
+			return 0, errors.New("the tokens file has an unknown role")
+		}
+		found = true
+		switch {
+		case r.isOwner():
+			return r, errOwnerReads
+		case r == rolePull:
+			return r, errPullCannotRead
+		}
+		role = r &^ roleRead
+		if allow {
+			role |= roleRead
+		}
+		lines[i] = roleString(role) + " " + f[1] + " " + f[2]
+	}
+	if !found {
+		return 0, errPairUnknown
+	}
+	return role, t.writeLocked([]byte(strings.Join(lines, "\n")))
+}
+
+var (
+	errOwnerReads     = errors.New("the owner's Mac always reads the vault copy")
+	errPullCannotRead = errors.New("a pull-only token cannot be given read access")
+)
+
 func (t *tokenStore) devices() []deviceInfo {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -232,14 +279,7 @@ func (t *tokenStore) devices() []deviceInfo {
 		return out
 	}
 	for _, e := range file.entries {
-		role := "upload"
-		switch e.role {
-		case roleBoth:
-			role = "both"
-		case rolePull:
-			role = "pull"
-		}
-		out = append(out, deviceInfo{Label: e.label, Role: role})
+		out = append(out, deviceInfo{Label: e.label, Role: roleString(e.role), Read: e.role.canReadVault()})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Label < out[j].Label })
 	return out
@@ -370,7 +410,9 @@ func (p *pairing) request(label, roleName string, secretHashHex, client string) 
 		return "", "", errPairBad
 	}
 	role, ok := parseRole(roleName)
-	if !ok || role == rolePull {
+	// A device asks for upload (a phone) or both (the owner's Mac). Read access is only ever granted afterwards,
+	// by the owner, per device.
+	if !ok || (role != roleUpload && role != roleBoth) {
 		return "", "", errPairBad
 	}
 	raw, derr := hex.DecodeString(secretHashHex)
@@ -451,16 +493,6 @@ func (p *pairing) status(id, secret string, ownerIngress bool) (pairStatus, erro
 	default:
 		return pairStatus{State: r.state}, nil
 	}
-}
-
-func roleString(r tokenRole) string {
-	switch r {
-	case roleBoth:
-		return "both"
-	case rolePull:
-		return "pull"
-	}
-	return "upload"
 }
 
 type pendingInfo struct {

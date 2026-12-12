@@ -70,6 +70,11 @@ Classic mode (no web GUI), flags:
   --min-upload-rate <n>            slowest accepted upload in bytes/s (default 65536): an upload must finish
                                    within 60s + Content-Length / rate
 
+  --storage <inbox|vault>          what the server keeps ($NDESD_STORAGE; default: the web GUI's setting, inbox):
+                                   inbox: sealed uploads wait until your Mac pulls them, then they are deleted.
+                                   vault: also keep an encrypted copy of the whole vault, uploaded by your Mac
+                                   (ndes push), that devices you allow can read. The server never holds a key.
+
 Both modes:
   --max-inbox-age-days <n>         delete an inbox file nobody fetched after n days, 1 to 3650 (default 30,
                                    $NDESD_MAX_INBOX_AGE_DAYS)
@@ -123,6 +128,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		ownerViaProxy  bool
 		ownerPublic    bool
 		dataDir        string
+		storage        string
 		adminListen    string
 		adminPublic    bool
 		adminProxy     bool
@@ -150,6 +156,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&ownerPublic, "owner-public", os.Getenv("NDESD_OWNER_PUBLIC") == "1", "accept owner calls from any address")
 
 	fs.StringVar(&dataDir, "data", os.Getenv("NDESD_DATA"), "data directory (managed mode)")
+	fs.StringVar(&storage, "storage", os.Getenv("NDESD_STORAGE"), "inbox or vault (managed mode)")
 	fs.StringVar(&adminListen, "admin-listen", os.Getenv("NDESD_ADMIN_LISTEN"), "separate web GUI address (default: /admin on the sync port)")
 	fs.BoolVar(&adminPublic, "admin-allow-public", false, "let the web GUI answer public addresses")
 	fs.BoolVar(&adminProxy, "admin-behind-proxy", os.Getenv("NDESD_ADMIN_BEHIND_PROXY") == "1", "web GUI is behind a reverse proxy/tunnel")
@@ -175,6 +182,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "ndesd: NDESD_OWNER_PUBLIC must be 1 (allow owner calls from any address) or 0")
 		return 1
 	}
+	if storage != "" && !validStorage(storage) {
+		fmt.Fprintln(stderr, "ndesd: --storage (NDESD_STORAGE) must be inbox or vault")
+		return 1
+	}
+	if storage != "" && (tokensPath != "" || inboxPath != "") {
+		fmt.Fprintln(stderr, "ndesd: --storage (NDESD_STORAGE) needs managed mode (--data), not --inbox and --tokens-file")
+		return 1
+	}
 	maxAge, err := inboxMaxAge(maxAgeDays)
 	if err != nil {
 		fmt.Fprintf(stderr, "ndesd: %v\n", err)
@@ -192,7 +207,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runManaged(managedOpts{
 			dataDir: dataDir, adminListen: adminListen, allowPublic: adminPublic, behindProxy: adminProxy,
 			syncListen: syncListen, maxInboxAge: explicitAge(maxAgeDays, maxAge), trustedEnv: trustedFlag != "", trusted: trusted,
-			ownerViaProxy: ownerViaProxy, ownerPublic: ownerPublic,
+			ownerViaProxy: ownerViaProxy, ownerPublic: ownerPublic, storage: storage,
 		}, stderr)
 	}
 	if inboxPath == "" || tokensPath == "" {
