@@ -238,20 +238,21 @@ enum HEICRewriter {
             let reference = try reader.take(2)
             let base = try reader.take(baseSize)
             let count = try reader.take(2)
-            guard result[id] == nil, count <= 16 else { throw invalid }
+            guard result[id] == nil, count <= 16, reference == 0, method <= 1, base <= data.count
+            else { throw invalid }
             var ranges: [Range<Int>] = []
             for _ in 0..<count {
                 let relative = try reader.take(offsetSize)
                 let length = try reader.take(lengthSize)
-                guard reference == 0, method <= 1, base <= data.count, relative <= data.count - base else { continue }
+                guard relative <= data.count - base else { throw invalid }
                 let start = base + relative
                 let bounds = method == 0 ? media.first { $0.contains(start) } : inline
-                guard let bounds else { continue }
+                guard let bounds else { throw invalid }
                 let absolute = method == 0 ? start : bounds.lowerBound + start
-                guard bounds.contains(absolute), length > 0, length <= bounds.upperBound - absolute else { continue }
+                guard bounds.contains(absolute), length > 0, length <= bounds.upperBound - absolute else { throw invalid }
                 ranges.append(absolute..<(absolute + length))
             }
-            result[id] = ranges.count == count ? ranges : []
+            result[id] = ranges
         }
         guard reader.offset == box.payload.upperBound else { throw invalid }
         return result
@@ -301,6 +302,7 @@ enum HEICRewriter {
                 } else {
                     safeIndex = newIndex.count + 1
                     guard safeIndex <= 32767, property.payload.count <= 128 * 1024 else { throw invalid }
+                    try validateProperty(data, property)
                     newIndex[index] = safeIndex
                     safeProperties += box(property.type, Data(data[property.payload]))
                 }
@@ -318,6 +320,30 @@ enum HEICRewriter {
             ipma += entry
         }
         return (box("iprp", box("ipco", safeProperties) + box("ipma", ipma)), lengths, highBitDepth)
+    }
+
+    private static func validateProperty(_ data: Data, _ property: Box) throws {
+        let size = property.payload.count
+        let start = property.payload.lowerBound
+        let fixedSizes = ["irot": 1, "imir": 1, "ispe": 12, "pasp": 8, "clap": 32, "clli": 4, "mdcv": 24]
+        if let expected = fixedSizes[property.type] {
+            guard size == expected else { throw invalid }
+        } else if property.type == "pixi" {
+            guard size >= 5, size == 5 + Int(data[start + 4]) else { throw invalid }
+        } else if property.type == "colr" {
+            guard size >= 4 else { throw invalid }
+            let type = String(decoding: data[start..<(start + 4)], as: UTF8.self)
+            if type == "nclx" {
+                guard size == 11 else { throw invalid }
+            } else {
+                let icc = start + 4
+                guard type == "rICC" || type == "prof", size >= 4 + 132,
+                      try number(data, icc, 4) == size - 4,
+                      data[(icc + 36)..<(icc + 40)].elementsEqual("acsp".utf8),
+                      try number(data, icc + 128, 4) <= (size - 4 - 132) / 12
+                else { throw invalid }
+            }
+        }
     }
 
     private static func decoderLength(_ data: Data, in range: Range<Int>) throws -> Int {

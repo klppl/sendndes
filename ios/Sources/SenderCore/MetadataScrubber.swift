@@ -35,6 +35,7 @@ public enum MetadataScrubber {
         }
 
         let ext = input.pathExtension.lowercased()
+        let declaredTypes = [type, UTType(filenameExtension: ext)].compactMap { $0 }
         let fileType: AVFileType?
         switch ext {
         case "mov": fileType = .mov
@@ -45,27 +46,53 @@ public enum MetadataScrubber {
             case .quickTimeMovie: fileType = .mov
             case .mpeg4Movie: fileType = .mp4
             case UTType(AVFileType.m4v.rawValue): fileType = .m4v
-            default: fileType = nil
+            default:
+                fileType = try declaredTypes.allSatisfy({ $0.isDynamic || $0 == .data || $0 == .item })
+                    ? sniffVideoOrRejectMedia(input) : nil
             }
         }
         if let fileType {
-            let outputExtension = ext.isEmpty ? (type?.preferredFilenameExtension ?? "") : ext
+            let outputExtension = fileType == .mov ? "mov" : fileType == .m4v ? "m4v" : "mp4"
             let output = directory.appendingPathComponent("scrubbed").appendingPathExtension(outputExtension)
             try await scrubVideo(input, type: fileType, output: output)
             try protect(output)
             return Scrubbed(url: output, photoEffectsRemoved: false)
         }
-        let declaredTypes = [type, UTType(filenameExtension: ext)].compactMap { $0 }
         if declaredTypes.contains(where: { $0.conforms(to: .image) || $0.conforms(to: .movie) || $0.conforms(to: .video) }) {
             throw Failure.cannotScrub
         }
-        // A provider can label an extensionless movie as generic data. Detect a video
-        // track before treating an ambiguous file as an unsupported attachment.
-        if declaredTypes.allSatisfy({ $0.isDynamic || $0 == .data || $0 == .item }),
-           let tracks = try? await AVURLAsset(url: input).loadTracks(withMediaType: .video), !tracks.isEmpty {
+        return nil
+    }
+
+    /// AVFoundation needs a type hint to open an extensionless movie. ImageIO has
+    /// already had a chance to recognize the input before we check its signature.
+    private static func sniffVideoOrRejectMedia(_ input: URL) throws -> AVFileType? {
+        let file = try FileHandle(forReadingFrom: input)
+        defer { try? file.close() }
+        let prefix = try file.read(upToCount: 256) ?? Data()
+        let images: [[UInt8]] = [
+            [0xff, 0xd8], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+            [0x49, 0x49, 0x2a, 0], [0x4d, 0x4d, 0, 0x2a],
+        ]
+        if images.contains(where: { prefix.starts(with: $0) }) || prefix.starts(with: "GIF".utf8) ||
+            prefix.starts(with: [0x1a, 0x45, 0xdf, 0xa3]) {
             throw Failure.cannotScrub
         }
-        return nil
+        guard prefix.count >= 8 else { return nil }
+        let atom = String(decoding: prefix[4..<8], as: UTF8.self)
+        if prefix.starts(with: "RIFF".utf8), prefix.count >= 12,
+           ["AVI ", "AVIX", "WEBP"].contains(String(decoding: prefix[8..<12], as: UTF8.self)) {
+            throw Failure.cannotScrub
+        }
+        if ["moov", "wide", "mdat"].contains(atom) { return .mov }
+        guard atom == "ftyp", prefix.count >= 12 else { return nil }
+        let major = String(decoding: prefix[8..<12], as: UTF8.self)
+        let imageBrands: Set<String> = ["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs",
+                                        "mif1", "mif2", "msf1", "avif", "avis"]
+        if imageBrands.contains(major) { throw Failure.cannotScrub }
+        if major == "qt  " { return .mov }
+        if major == "M4V " { return .m4v }
+        return .mp4
     }
 
     private static func protect(_ url: URL) throws {

@@ -68,6 +68,45 @@ struct MetadataScrubberTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["iphone.heic"])
     }
 
+    @Test(arguments: ["irot", "iloc"])
+    func malformedHEICPropertyOrExtent(_ box: String) throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let input = directory.appendingPathComponent("iphone.heic")
+        try writeFullResolutionHEIC(input, width: 5712, height: 4284)
+        var fixture = try Data(contentsOf: input)
+        if box == "irot" {
+            // Replace the four-byte clli payload's type so it becomes an irot
+            // with trailing bytes, without shifting any absolute item offsets.
+            let property = try #require(fixture.range(of: Data("clli".utf8)))
+            try #require(fixture[(property.lowerBound - 4)..<property.lowerBound].elementsEqual([0, 0, 0, 12]))
+            fixture.replaceSubrange(property, with: "irot".utf8)
+        } else {
+            let type = try #require(fixture.range(of: Data("iloc".utf8)))
+            let size = fixture[(type.lowerBound - 4)..<type.lowerBound].reduce(0) { $0 * 256 + Int($1) }
+            let end = type.lowerBound - 4 + size
+            try #require(fixture[(type.upperBound + 4)..<(type.upperBound + 6)].elementsEqual([0x44, 0]))
+            try #require(end <= fixture.count && end >= type.upperBound + 8)
+            // The final extent belongs to the excluded auxiliary XMP item.
+            fixture.replaceSubrange((end - 4)..<end, with: [0xff, 0xff, 0xff, 0xff])
+        }
+        try fixture.write(to: input)
+        let output = directory.appendingPathComponent("scrubbed.heic")
+        #expect(throws: MetadataScrubber.Failure.cannotScrub) { try HEICRewriter.rewrite(input, to: output) }
+        #expect(!FileManager.default.fileExists(atPath: output.path))
+    }
+
+    @Test func extensionlessWebPDeclaredAsDataFailsClosed() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let input = directory.appendingPathComponent("attachment")
+        let bytes = try #require(Data(base64Encoded: "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA"))
+        try bytes.write(to: input)
+        await #expect(throws: MetadataScrubber.Failure.cannotScrub) {
+            try await MetadataScrubber.scrub(input, type: .data, into: directory)
+        }
+    }
+
     private func previewPixels(_ source: CGImageSource) throws -> Data {
         let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                         kCGImageSourceThumbnailMaxPixelSize: 128,
@@ -285,8 +324,8 @@ struct MetadataScrubberTests {
         #expect(result.item.size == Int64(original.count))
     }
 
-    @Test(arguments: [AVFileType.mov, .mp4, .m4v])
-    func movie(type: AVFileType) async throws {
+    @Test(arguments: [AVFileType.mov, .mp4, .m4v], [false, true])
+    func movie(type: AVFileType, genericProviderType: Bool) async throws {
         let directory = try makeDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let ext = try #require(UTType(type.rawValue)?.preferredFilenameExtension)
@@ -303,7 +342,8 @@ struct MetadataScrubberTests {
             try #require(originalMetadata.contains { $0.identifier == .quickTimeMetadataModel })
             try #require(originalMetadata.contains { $0.identifier == .quickTimeMetadataSoftware })
         }
-        let result = try await MetadataScrubber.scrub(input, type: UTType(type.rawValue), into: directory)
+        let providerType: UTType? = genericProviderType ? .data : UTType(type.rawValue)
+        let result = try await MetadataScrubber.scrub(input, type: providerType, into: directory)
         let outputURL = try #require(result).url
         #expect(outputURL.pathExtension == ext)
         let output = AVURLAsset(url: outputURL)
