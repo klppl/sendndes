@@ -221,6 +221,38 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(env.tokenDirs, [])
     }
 
+    func testOpenInDefaultAppHidesTheNameAndWarnsAgainAfterLock() async throws {
+        env.stopServer()
+        let suite = UserDefaults(suiteName: env.defaultsName)!
+        suite.set(true, forKey: "skipOpenWarning")
+        suite.set(true, forKey: "skipOpenInDefaultAppWarning")
+        let m = AppModel(defaults: suite, secrets: env.secrets, runner: env.runner, tempBase: env.tokenBase)
+        XCTAssertNil(suite.object(forKey: "skipOpenWarning"), "the old permanent opt-out is deleted at launch")
+        XCTAssertNil(suite.object(forKey: "skipOpenInDefaultAppWarning"))
+        XCTAssertTrue(m.openNeedsWarning)
+
+        await m.unlock(passphrase: passphrase)
+        XCTAssertEqual(m.lockState, .unlocked)
+        m.addToVault(urls: [env.writeSource("Secret Holiday Photo.txt", Data("beach".utf8))])
+        await m.waitForAdds()
+        let e = try XCTUnwrap(m.entries.first { $0.name == "Secret Holiday Photo.txt" })
+        let opened = await m.prepareOpen(e)
+        let url = try XCTUnwrap(opened)
+        XCTAssertEqual(try String(contentsOf: url), "beach")
+        XCTAssertFalse(url.path.contains("Secret"), url.path)
+        XCTAssertFalse(url.path.contains("Holiday"), url.path)
+        XCTAssertNotNil(url.lastPathComponent.range(of: "^[0-9a-f]{32}\\.txt$", options: .regularExpression))
+
+        XCTAssertTrue(m.openNeedsWarning)
+        m.skipOpenWarningUntilLock()
+        XCTAssertFalse(m.openNeedsWarning)
+        m.lock()
+        XCTAssertTrue(m.openNeedsWarning, "locking brings the warning back")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        m.skipOpenWarningUntilLock()
+        XCTAssertTrue(m.openNeedsWarning, "it can't be skipped while locked")
+    }
+
     func testNotAVault() async throws {
         let empty = env.tmp + "/empty"
         try FileManager.default.createDirectory(atPath: empty, withIntermediateDirectories: true)

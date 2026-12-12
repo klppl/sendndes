@@ -120,6 +120,12 @@ public final class AppModel {
     public private(set) var exportMessage: String?
     public private(set) var exportFolder: String?
     public var openMessage: String?
+    /// "Open in Default App" warns every time unless skipped for this unlock; locking brings the warning back.
+    /// Never stored: the old permanent "don't ask again" keys are deleted at launch.
+    public private(set) var openWarningSkipped = false
+    public var openNeedsWarning: Bool { !openWarningSkipped }
+    public func skipOpenWarningUntilLock() { if lockState == .unlocked { openWarningSkipped = true } }
+    static let legacyOpenWarningKeys = ["skipOpenWarning", "skipOpenInDefaultAppWarning"]
     /// The file that was too large to view in the app; the UI offers Export for it.
     public private(set) var exportOffer: FileEntry?
     /// A file is being decrypted into memory for the viewer.
@@ -254,6 +260,7 @@ public final class AppModel {
         let remember = defaults.bool(forKey: Self.rememberVaultsKey)
         rememberVaults = remember
         if !remember { Self.clearVaultPreferences(defaults) }
+        for key in Self.legacyOpenWarningKeys { defaults.removeObject(forKey: key) }
         let vault = defaults.string(forKey: Self.vaultKey) ?? ""
         let urls = defaults.dictionary(forKey: Self.urlsKey) as? [String: String] ?? [:]
         sessionURLs = urls
@@ -1602,8 +1609,7 @@ public final class AppModel {
         let gen = generation
         let dir: PrivateDir
         do { dir = try PrivateDir.create(base: tempBase) } catch { openMessage = "Could not create the temporary folder."; return nil }
-        let ext = (name as NSString).pathExtension
-        let path = dir.path + "/" + dir.randomHex + "." + ext
+        let path = dir.copyPath(forFileName: name)
         let err = await get(e, to: path)
         guard gen == generation else { dir.remove(); return nil }
         if let err { openMessage = err; dir.remove(); return nil }
@@ -1795,6 +1801,7 @@ public final class AppModel {
         exportFolder = nil
         exporting = false
         openMessage = nil
+        openWarningSkipped = false
         clearPairing()
         pairingMessage = nil
         phonePairing = nil

@@ -50,6 +50,20 @@ What it costs: the passphrase works only on that Mac. On another Mac, after rein
 
 The Mac stores the device secret in the data-protection keychain with the current Touch ID enrollment and device-only, when-unlocked accessibility. Its account name is derived with HMAC-SHA-256 under a random local Keychain salt. A build without the access group asks for explicit consent before storing a binding key in the login keychain, which can be backed up by Time Machine. A passphrase saved for optional Touch ID unlock uses biometric protection in the data-protection keychain. Server tokens and sealing keys have device-only, when-unlocked accessibility. Legacy login-keychain passphrases are removed at launch.
 
+## Opening a file in another app (Mac)
+
+**Open** shows a file in the app's own viewer. The plaintext stays in memory, the window closes when the vault locks, and nothing decrypted is written to disk. Use it when you can.
+
+**Open in Default App** (right-click) writes a decrypted copy to a private 0700 folder in your temp directory, `sendndes-<pid>-<random>/<random>.<ext>`, and deletes it when the vault locks or the app quits. Only the extension of the real name is kept, because the other app needs it. The app warns before every open. You can skip the warning until the vault locks, never permanently.
+
+Deleting the copy does not undo what the other app and macOS record while it is open. These can stay after locking, readable by anyone who later gets into your Mac account or images its disk:
+
+- **The file's contents as a thumbnail** in the QuickLook cache (`com.apple.QuickLook.thumbnailcache`), for images, PDFs and video.
+- **An entry in the other app's recent list and in the system's recent documents**, with the temp path: the random name and the real extension, plus probably the size and dates. Not the real file name. The app opens with `addsToRecentItems = false`, but that only covers the launch. Preview, for one, still records the document itself (tested on macOS 26).
+- **Anything the opening app saves on its own**: autosave, versions, caches, an "export" or "save as".
+
+Copies opened by builds before 0.2.0 used the real file name, so older recents entries can contain it. To clear them, use the other app's File > Open Recent > Clear Menu, and the Apple menu > Recent Items > Clear Menu.
+
 ## In scope
 
 Anything that breaks what [SPEC.md §7](SPEC.md) promises, for example:
