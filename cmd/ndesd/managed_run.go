@@ -26,6 +26,7 @@ type managedOpts struct {
 	trustedEnv                       bool          // --trusted-proxies / NDESD_TRUSTED_PROXIES was given
 	trusted                          proxySet
 	ownerViaProxy                    bool
+	ownerPublic                      bool
 }
 
 func runManaged(o managedOpts, stderr io.Writer) int {
@@ -69,9 +70,12 @@ func runManaged(o managedOpts, stderr io.Writer) int {
 	}
 	defer m.dir.Close()
 	defer m.shutdown()
-	m.envTrusted, m.envTrustedSet, m.envMaxAge, m.ownerViaProxy = o.trusted, o.trustedEnv, o.maxInboxAge, o.ownerViaProxy
+	m.envTrusted, m.envTrustedSet, m.envMaxAge, m.ownerViaProxy, m.ownerPublic = o.trusted, o.trustedEnv, o.maxInboxAge, o.ownerViaProxy, o.ownerPublic
 	if o.ownerViaProxy {
 		fmt.Fprintln(stderr, "ndesd: warning: the owner's calls are accepted through public proxies (NDESD_OWNER_VIA_PROXY=1); keep an access policy in front")
+	}
+	if o.ownerPublic {
+		fmt.Fprintln(stderr, "ndesd: warning: the owner's calls are accepted from any address (NDESD_OWNER_PUBLIC=1); the bearer token is their only guard")
 	}
 
 	listen, what := adminListen, "admin listen"

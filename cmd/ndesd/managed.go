@@ -172,6 +172,7 @@ type manager struct {
 	envTrustedSet bool          //
 	envMaxAge     time.Duration // NDESD_MAX_INBOX_AGE_DAYS (0: the GUI's setting)
 	ownerViaProxy bool          // NDESD_OWNER_VIA_PROXY=1
+	ownerPublic   bool          // NDESD_OWNER_PUBLIC=1
 }
 
 type envPassword struct{ salt, hash []byte }
@@ -459,6 +460,7 @@ func (m *manager) startLocked() error {
 		maxInboxAge:       maxAge,
 		trustedProxies:    trusted,
 		ownerViaProxy:     m.ownerViaProxy,
+		ownerPublic:       m.ownerPublic,
 	})
 	h.setPairing(m.pair)
 	m.handler.Store(h)

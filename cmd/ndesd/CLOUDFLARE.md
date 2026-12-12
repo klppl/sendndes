@@ -1,6 +1,6 @@
 # ndesd behind a Cloudflare tunnel (phone uploads over https)
 
-**The recommended setup is Tailscale only** (`tailscale serve`, see [DEPLOY.md](DEPLOY.md#reaching-the-server-tailscale-first)): nothing is on the public internet. Use a tunnel only if phones must upload from outside the tailnet. Even then, ndesd refuses the owner endpoints (list, fetch, delete, wait, pairing approval, devices) to anything that comes through the tunnel, so your Mac keeps using Tailscale. Those paths open through the tunnel only with `NDESD_OWNER_VIA_PROXY=1`, and only do that behind Cloudflare Access with mTLS or a service token on them.
+**The recommended setup is Tailscale only** (`tailscale serve`, see [DEPLOY.md](DEPLOY.md#reaching-the-server-tailscale-first)): nothing is on the public internet. Use a tunnel only if phones must upload from outside the tailnet. Even then, ndesd refuses the owner endpoints (list, fetch, delete, wait, pairing approval, pairing the Mac, devices) to anything that comes through the tunnel, so your Mac keeps using Tailscale. Those paths open through the tunnel only with `NDESD_OWNER_VIA_PROXY=1`, and only do that behind Cloudflare Access with mTLS or a service token on them.
 
 Status: written 2026-10-22 from the code and from Cloudflare's published limits. **Not tested on a real tunnel, a real WAF or a real phone.** Everything marked "check" is something to confirm the first time you set it up.
 
@@ -26,7 +26,7 @@ The picture: the phone seals a file on the device and uploads the ciphertext wit
 2. Point a tunnel at it, in `cloudflared`'s config: `ingress: - hostname: inbox.example.com, service: http://127.0.0.1:8485` and a final `service: http_status:404`. Do not expose `ndesd` on a public port; the tunnel is the only way in.
 3. Pair a phone from the Mac app (Settings > Devices), or by hand with `ndes device add --label iphone-1 --server https://inbox.example.com`. The phone gets its server token by approval (`--pairing`), or you add an `upload` line for a token you made to `/etc/ndesd/tokens` and run `sudo systemctl reload ndesd` (see DEPLOY.md).
 4. Tokens must be random and at least 32 bytes. Never reuse one token on two devices: you could not revoke one without the other.
-5. Pulling, listing, deleting and device management are refused through the tunnel (403) unless you set `NDESD_OWNER_VIA_PROXY=1`. The Mac should reach the server over Tailscale; the tunnel is for phones uploading.
+5. Pulling, listing, deleting, device management and pairing the Mac (role `both`) are refused through the tunnel (403) unless you set `NDESD_OWNER_VIA_PROXY=1`. Phone pairing (role `upload`) works through it. The Mac should reach the server over Tailscale; the tunnel is for phones uploading.
 
 ### Docker variant
 
