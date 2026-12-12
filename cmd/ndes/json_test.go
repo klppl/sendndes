@@ -103,7 +103,7 @@ func TestPullJSON(t *testing.T) {
 	srvURL := withPullHandler(t, mock)
 
 	var good bytes.Buffer
-	goodID, err := sealSized(&good, keys.InboxPub, keys.InboxAuth, core.Metadata{Name: "a\nb.txt", MTime: 1, MIME: "text/plain"}, strings.NewReader("hi"))
+	goodID, err := sealSized(&good, keys.InboxPub, keys.Device, keys.InboxAuth, core.Metadata{Name: "a\nb.txt", MTime: 1, MIME: "text/plain"}, strings.NewReader("hi"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestPullJSON(t *testing.T) {
 	other := t.TempDir()
 	badKeys := openOtherKeys(t, other)
 	var bad bytes.Buffer
-	badID, err := sealSized(&bad, badKeys.InboxPub, badKeys.InboxAuth, core.Metadata{Name: "x", MTime: 1}, strings.NewReader("x"))
+	badID, err := sealSized(&bad, badKeys.InboxPub, keys.Device, badKeys.InboxAuth, core.Metadata{Name: "x", MTime: 1}, strings.NewReader("x"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func writeFile(t *testing.T, p string, b []byte) {
 }
 
 // openOtherKeys creates a second vault in dir and returns its keys.
-func openOtherKeys(t *testing.T, dir string) *core.VaultKeys {
+func openOtherKeys(t *testing.T, dir string) *pullSender {
 	t.Helper()
 	vd := filepath.Join(dir, "v2")
 	if code, _, e := runInProcess([]string{"init", vd, "--passphrase-stdin", "--allow-weak-passphrase"}, "another-passphrase\n"); code != 0 {
@@ -199,15 +199,19 @@ func openOtherKeys(t *testing.T, dir string) *core.VaultKeys {
 		t.Fatal(err)
 	}
 	t.Cleanup(k.Wipe)
-	return k
+	return pairInProcess(t, vd, "another-passphrase", k)
 }
 
 func TestInitJSON(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "newvault")
 	code, out, _ := runInProcess([]string{"init", dir, "--json", "--passphrase-stdin"}, pw)
 	recs := parseJSONLines(t, out)
-	if code != 0 || len(recs) != 2 || recs[0]["type"] != "recovery-key" || recs[1]["type"] != "end" {
+	if code != 0 || len(recs) != 3 || recs[0]["type"] != "recovery-key" || recs[1]["type"] != "device" || recs[1]["label"] != "mac" || recs[2]["type"] != "end" {
 		t.Fatalf("code=%d %q", code, out)
+	}
+	// The end record carries the pin of the new vault.json (R3-01).
+	if recs[2]["config_sha256"] != configSHA256(mustRead(t, filepath.Join(dir, "vault.json"))) {
+		t.Fatalf("config_sha256: %v", recs[2])
 	}
 	if _, err := core.DecodeRecoveryKey(recs[0]["key"].(string)); err != nil {
 		t.Fatal(err)

@@ -54,7 +54,26 @@ func runInProcess(args []string, stdin string) (int, string, string) {
 	return code, out.String(), errb.String()
 }
 
-func setupPullVault(t *testing.T, pass string) (vaultDir string, keys *core.VaultKeys, tokenFile string, token string) {
+// pullSender is a vault's keys plus one paired sender device.
+type pullSender struct {
+	*core.VaultKeys
+	Device    core.DeviceID
+	InboxAuth [core.KeySize]byte // the device's K_auth_d
+}
+
+// pairInProcess pairs a "phone" device in vaultDir.
+func pairInProcess(t *testing.T, vaultDir, pass string, keys *core.VaultKeys) *pullSender {
+	t.Helper()
+	code, out, stderr := runInProcess([]string{"device", "add", "--vault", vaultDir, "--passphrase-stdin", "--label", "phone", "--server", "https://inbox.example.com"}, pass+"\n")
+	if code != 0 {
+		t.Fatalf("device add: %s", stderr)
+	}
+	payload, _, _ := strings.Cut(strings.TrimPrefix(out, "payload: "), "\n")
+	s := decodePayload(t, payload)
+	return &pullSender{VaultKeys: keys, Device: s.device, InboxAuth: s.kAuth}
+}
+
+func setupPullVault(t *testing.T, pass string) (vaultDir string, keys *pullSender, tokenFile string, token string) {
 	t.Helper()
 	tmp := t.TempDir()
 	vaultDir = filepath.Join(tmp, "vault")
@@ -70,11 +89,12 @@ func setupPullVault(t *testing.T, pass string) (vaultDir string, keys *core.Vaul
 	if err != nil {
 		t.Fatal(err)
 	}
-	keys, err = core.Unlock(cfg, pass)
+	vk, err := core.Unlock(cfg, pass)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { keys.Wipe() })
+	t.Cleanup(func() { vk.Wipe() })
+	keys = pairInProcess(t, vaultDir, pass, vk)
 
 	token = "0123456789abcdef0123456789abcdef-pull-token"
 	tokenFile = filepath.Join(tmp, "token.secret")
@@ -134,8 +154,8 @@ func (m *mockInboxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // TestPullEndToEndAndIdempotency tests ndes pull for a normal sealed file, an
-// empty 0-byte sealed file (D-R2 #3), stale .ndes-*.part cleanup in
-// <vault>/inbox/ (D-R2 #4), and idempotency when a valid file is re-pulled.
+// empty 0-byte sealed file (D-R2 #3), that nothing is staged in the vault,
+// idempotency when a valid file is re-pulled, and a replay after rm (M3).
 func TestPullEndToEndAndIdempotency(t *testing.T) {
 	pass := "correct-horse-battery"
 	vaultDir, keys, tokenFile, token := setupPullVault(t, pass)
@@ -145,7 +165,7 @@ func TestPullEndToEndAndIdempotency(t *testing.T) {
 
 	// Seal 1: empty file (0 bytes, D-R2 #3).
 	var emptyInb bytes.Buffer
-	emptyID, err := sealSized(&emptyInb, keys.InboxPub, keys.InboxAuth, core.Metadata{
+	emptyID, err := sealSized(&emptyInb, keys.InboxPub, keys.Device, keys.InboxAuth, core.Metadata{
 		Name:  "empty.txt",
 		Dir:   "",
 		MTime: 100,
@@ -159,7 +179,7 @@ func TestPullEndToEndAndIdempotency(t *testing.T) {
 	// Seal 2: multi-chunk file.
 	multiPlain := bytes.Repeat([]byte("pull-payload-"), 6000)
 	var multiInb bytes.Buffer
-	multiID, err := sealSized(&multiInb, keys.InboxPub, keys.InboxAuth, core.Metadata{
+	multiID, err := sealSized(&multiInb, keys.InboxPub, keys.Device, keys.InboxAuth, core.Metadata{
 		Name:  "report.bin",
 		Dir:   "docs/2026",
 		MTime: 200,
@@ -170,16 +190,6 @@ func TestPullEndToEndAndIdempotency(t *testing.T) {
 	}
 	mock.files[multiID.String()] = multiInb.Bytes()
 
-	// Plant a stale .ndes-*.part file inside <vault>/inbox/ to verify D-R2 #4 cleanup.
-	stalePart := filepath.Join(vaultDir, "inbox", ".ndes-0123456789abcdef.part")
-	if err := os.WriteFile(stalePart, []byte("stale partial download"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	old := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(stalePart, old, old); err != nil { // L10: only old leftovers are removed
-		t.Fatal(err)
-	}
-
 	// Run ndes pull.
 	code, stdout, stderr := runInProcess([]string{
 		"pull", "--vault", vaultDir, "--server", srvURL, "--token-file", tokenFile, "--passphrase-stdin",
@@ -187,13 +197,12 @@ func TestPullEndToEndAndIdempotency(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("pull failed (code %d): stdout=%s stderr=%s", code, stdout, stderr)
 	}
-	if !strings.Contains(stdout, "ingested 2, already ingested 0, failed 0") {
+	if !strings.Contains(stdout, "ingested 2, already ingested 0, replays removed 0, failed 0") {
 		t.Fatalf("unexpected stdout: %s", stdout)
 	}
-
-	// Stale .part file in <vault>/inbox/ must be cleaned up (D-R2 #4).
-	if _, err := os.Lstat(stalePart); !os.IsNotExist(err) {
-		t.Fatal("ndes pull did not clean up stale .ndes-*.part in <vault>/inbox/")
+	// Nothing is staged in the synced vault (SPEC 6.3).
+	if _, err := os.Lstat(filepath.Join(vaultDir, "inbox")); !os.IsNotExist(err) {
+		t.Fatal("pull made <vault>/inbox/")
 	}
 
 	// Both files must have been deleted from the server after verified ingest.
@@ -207,7 +216,7 @@ func TestPullEndToEndAndIdempotency(t *testing.T) {
 		t.Fatalf("verify failed: %s", stderr)
 	}
 
-	code, gotEmpty, stderr := runInProcess([]string{"get", emptyID.String(), "-o", "-", "--unverified-stream", "--vault", vaultDir, "--passphrase-stdin"}, pass+"\n")
+	code, gotEmpty, stderr := runInProcess([]string{"get", keys.IngestID(emptyID).String(), "-o", "-", "--unverified-stream", "--vault", vaultDir, "--passphrase-stdin"}, pass+"\n")
 	if code != 0 {
 		t.Fatalf("get empty failed: %s", stderr)
 	}
@@ -215,7 +224,7 @@ func TestPullEndToEndAndIdempotency(t *testing.T) {
 		t.Fatalf("expected 0 bytes, got %d", len(gotEmpty))
 	}
 
-	code, gotMulti, stderr := runInProcess([]string{"get", "docs/2026/report.bin", "-o", "-", "--unverified-stream", "--vault", vaultDir, "--passphrase-stdin"}, pass+"\n")
+	code, gotMulti, stderr := runInProcess([]string{"get", "Inbox/phone/docs/2026/report.bin", "-o", "-", "--unverified-stream", "--vault", vaultDir, "--passphrase-stdin"}, pass+"\n")
 	if code != 0 {
 		t.Fatalf("get multi failed: %s", stderr)
 	}
@@ -229,11 +238,73 @@ func TestPullEndToEndAndIdempotency(t *testing.T) {
 	code, stdout, stderr = runInProcess([]string{
 		"pull", "--vault", vaultDir, "--server", srvURL, "--token-file", tokenFile, "--passphrase-stdin",
 	}, pass+"\n")
-	if code != 0 || !strings.Contains(stdout, "ingested 0, already ingested 1, failed 0") {
+	if code != 0 || !strings.Contains(stdout, "ingested 0, already ingested 1, replays removed 0, failed 0") {
 		t.Fatalf("replay pull: code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}
 	if mock.deleted[multiID.String()] != 2 {
 		t.Fatalf("replay did not delete from server: count=%d", mock.deleted[multiID.String()])
+	}
+
+	// M3: after rm, the same inbox file is a replay: refused, nothing
+	// written, and deleted from the server.
+	oid := keys.IngestID(multiID).String()
+	if code, _, stderr := runInProcess([]string{"rm", oid, "--vault", vaultDir, "--passphrase-stdin"}, pass+"\n"); code != 0 {
+		t.Fatalf("rm: %s", stderr)
+	}
+	mock.files[multiID.String()] = multiInb.Bytes()
+	code, stdout, stderr = runInProcess([]string{"pull", "--json", "--vault", vaultDir, "--server", srvURL, "--token-file", tokenFile, "--passphrase-stdin"}, pass+"\n")
+	if code != 0 || !strings.Contains(stdout, `{"type":"replay","id":"`+multiID.String()+`"}`) || !strings.Contains(stdout, `"replays":1`) {
+		t.Fatalf("replay after rm: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if mock.deleted[multiID.String()] != 3 {
+		t.Fatal("replay not deleted from the server")
+	}
+	if _, err := os.Lstat(filepath.Join(vaultDir, filepath.FromSlash(core.ObjectPath(keys.IngestID(multiID))))); err == nil {
+		t.Fatal("the deleted object came back")
+	}
+}
+
+// L2: pull --token-stdin reads the token after the passphrase (or vault
+// key) line, so the app needs no token file.
+func TestPullTokenStdin(t *testing.T) {
+	pass := "correct-horse-battery"
+	vaultDir, keys, tokenFile, token := setupPullVault(t, pass)
+	mock := newMockInboxServer(token)
+	srvURL := withPullHandler(t, mock)
+	var inb bytes.Buffer
+	id, err := sealSized(&inb, keys.InboxPub, keys.Device, keys.InboxAuth, core.Metadata{Name: "t.txt", MTime: 1}, strings.NewReader("token on stdin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mock.files[id.String()] = inb.Bytes()
+	args := []string{"pull", "--json", "--vault", vaultDir, "--server", srvURL, "--token-stdin"}
+
+	// Both or neither token source: refused.
+	if code, _, _ := runInProcess(append(args, "--token-file", tokenFile), pass+"\n"+token+"\n"); code == 0 {
+		t.Fatal("--token-file and --token-stdin together")
+	}
+	if code, _, _ := runInProcess(args[:len(args)-1], pass+"\n"); code == 0 {
+		t.Fatal("no token source")
+	}
+	// A missing or bad token line.
+	code, out, _ := runInProcess(args, pass+"\n")
+	if code == 0 || !strings.Contains(out, `"code":"token-file"`) {
+		t.Fatalf("no token line: %s", out)
+	}
+	if code, _, _ := runInProcess(args, pass+"\nbad token\n"); code == 0 {
+		t.Fatal("a token with a space")
+	}
+	// Passphrase, then token: implies --passphrase-stdin.
+	code, out, errs := runInProcess(args, pass+"\n"+token+"\n")
+	if code != 0 || !strings.Contains(out, `{"type":"ingested","id":"`+id.String()+`"}`) {
+		t.Fatalf("pull: %d %s %s", code, out, errs)
+	}
+	// Vault key, then token.
+	mock.files[id.String()] = inb.Bytes()
+	rk := core.EncodeRecoveryKey(keys.VK)
+	code, out, errs = runInProcess(append(args, "--vault-key-stdin"), rk+"\n"+token+"\n")
+	if code != 0 || !strings.Contains(out, `"already":1`) {
+		t.Fatalf("pull with the vault key: %d %s %s", code, out, errs)
 	}
 }
 
@@ -251,7 +322,7 @@ func TestPullHostileServerNeverDeletesOnFailure(t *testing.T) {
 	var wrongKAuth [core.KeySize]byte
 	wrongKAuth[0] = 0xff
 	var forgedInb bytes.Buffer
-	forgedID, err := sealSized(&forgedInb, keys.InboxPub, wrongKAuth, core.Metadata{Name: "forged.txt", MTime: 1}, strings.NewReader("forged"))
+	forgedID, err := sealSized(&forgedInb, keys.InboxPub, keys.Device, wrongKAuth, core.Metadata{Name: "forged.txt", MTime: 1}, strings.NewReader("forged"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +330,7 @@ func TestPullHostileServerNeverDeletesOnFailure(t *testing.T) {
 
 	// 2. Valid header, tampered chunk 1 byte.
 	var tamperedInb bytes.Buffer
-	tamperedID, err := sealSized(&tamperedInb, keys.InboxPub, keys.InboxAuth, core.Metadata{Name: "tampered.bin", MTime: 1}, bytes.NewReader(bytes.Repeat([]byte("z"), core.ChunkSize+100)))
+	tamperedID, err := sealSized(&tamperedInb, keys.InboxPub, keys.Device, keys.InboxAuth, core.Metadata{Name: "tampered.bin", MTime: 1}, bytes.NewReader(bytes.Repeat([]byte("z"), core.ChunkSize+100)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +342,7 @@ func TestPullHostileServerNeverDeletesOnFailure(t *testing.T) {
 	// a corrupted/unauthenticated .inb with that same file_id.
 	// First, ingest a genuine inbox file into the vault so objects/<xx>/<q4ID>.obj exists.
 	var genuineInb bytes.Buffer
-	q4ID, err := sealSized(&genuineInb, keys.InboxPub, keys.InboxAuth, core.Metadata{Name: "q4.txt", MTime: 1}, strings.NewReader("genuine-q4"))
+	q4ID, err := sealSized(&genuineInb, keys.InboxPub, keys.Device, keys.InboxAuth, core.Metadata{Name: "q4.txt", MTime: 1}, strings.NewReader("genuine-q4"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,8 +361,8 @@ func TestPullHostileServerNeverDeletesOnFailure(t *testing.T) {
 		t.Fatalf("hostile files were deleted from server: %v", mock.deleted)
 	}
 	for _, id := range []core.FileID{forgedID, tamperedID} {
-		if _, err := os.Lstat(filepath.Join(vaultDir, "inbox", id.String()+".inb")); err == nil {
-			t.Fatalf("unauthentic download %s was stored in <vault>/inbox/", id)
+		if _, err := os.Lstat(filepath.Join(vaultDir, filepath.FromSlash(core.ObjectPath(keys.IngestID(id))))); err == nil {
+			t.Fatalf("unauthentic download %s was stored in the vault", id)
 		}
 	}
 	delete(mock.files, forgedID.String())
@@ -305,15 +376,15 @@ func TestPullHostileServerNeverDeletesOnFailure(t *testing.T) {
 	code, stdout, stderr := runInProcess([]string{
 		"pull", "--vault", vaultDir, "--server", srvURL, "--token-file", tokenFile, "--passphrase-stdin",
 	}, pass+"\n")
-	if code == 0 || !strings.Contains(stdout, "already ingested 0, failed 1") {
+	if code == 0 || !strings.Contains(stdout, "already ingested 0, replays removed 0, failed 1") {
 		t.Fatalf("Q4 corrupt replay was accepted as already ingested! code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}
 	if mock.deleted[q4ID.String()] != 1 {
 		t.Fatalf("Q4 corrupt replay triggered DELETE on server (count=%d)", mock.deleted[q4ID.String()])
 	}
-	// M2: the corrupt download is never stored in the vault; it stays on the server.
-	if _, err := os.Lstat(filepath.Join(vaultDir, "inbox", q4ID.String()+".inb")); err == nil {
-		t.Fatal("corrupt download was stored in <vault>/inbox/")
+	// The corrupt download is never stored in the vault; it stays on the server.
+	if _, err := os.Lstat(filepath.Join(vaultDir, "inbox")); err == nil {
+		t.Fatal("pull made <vault>/inbox/")
 	}
 }
 
@@ -366,7 +437,7 @@ func TestPullTransportAndTokenGuards(t *testing.T) {
 // TestPullOversizedAndStallingDownloads verifies REV2-01 (rejecting
 // oversized downloads both with known Content-Length and with chunked
 // ContentLength == -1) and REV2-02 (aborting downloads whose body stalls
-// past --io-timeout), ensuring no leftover .part or .inb files remain and
+// past --io-timeout), ensuring nothing lands in the vault and
 // DELETE is never called.
 func TestPullOversizedAndStallingDownloads(t *testing.T) {
 	pass := "correct-horse-battery"
@@ -380,7 +451,7 @@ func TestPullOversizedAndStallingDownloads(t *testing.T) {
 
 	assertInboxEmpty := func(t *testing.T) {
 		t.Helper()
-		entries, err := os.ReadDir(filepath.Join(vaultDir, "inbox"))
+		entries, err := os.ReadDir(filepath.Join(vaultDir, "objects"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -389,7 +460,7 @@ func TestPullOversizedAndStallingDownloads(t *testing.T) {
 			for _, e := range entries {
 				names = append(names, e.Name())
 			}
-			t.Fatalf("expected <vault>/inbox/ to have 0 files, found: %v", names)
+			t.Fatalf("expected <vault>/objects/ to be empty, found: %v", names)
 		}
 	}
 
@@ -675,7 +746,7 @@ func TestPullChecksRouteAtStartAndBeforeEachFile(t *testing.T) {
 	var ids []string
 	for i := 0; i < 2; i++ {
 		var b bytes.Buffer
-		id, err := sealSized(&b, keys.InboxPub, keys.InboxAuth, core.Metadata{Name: "f.txt", MTime: 1}, strings.NewReader("x"))
+		id, err := sealSized(&b, keys.InboxPub, keys.Device, keys.InboxAuth, core.Metadata{Name: "f.txt", MTime: 1}, strings.NewReader("x"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -777,7 +848,7 @@ func TestPullTransportIgnoresProxyEnvironment(t *testing.T) {
 	}
 }
 
-// L10: stale-part cleanup removes only old, unlocked temp files, so two runs on the same inbox
+// L10: stale-temp cleanup (sweepStaleTemps) removes only old, unlocked temp files, so two runs on the same inbox
 // cannot delete each other's work.
 func TestStaleCleanupSkipsLockedAndFreshParts(t *testing.T) {
 	dir := t.TempDir()
@@ -798,7 +869,7 @@ func TestStaleCleanupSkipsLockedAndFreshParts(t *testing.T) {
 	}
 	mk(".ndes-aaaaaaaaaaaaaaaa.part", old)        // leftover: removed
 	mk(".ndes-bbbbbbbbbbbbbbbb.part", time.Now()) // fresh: kept
-	cleanStaleInboxParts(d)
+	sweepStaleTemps(d)
 	if _, err := os.Lstat(filepath.Join(dir, ".ndes-aaaaaaaaaaaaaaaa.part")); err == nil {
 		t.Error("old unlocked part was not removed")
 	}
@@ -832,7 +903,7 @@ func TestStaleCleanupSkipsLockedAndFreshParts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d2.Close()
-	cleanStaleInboxParts(d2)
+	sweepStaleTemps(d2)
 	if _, err := os.Lstat(filepath.Join(dir, live)); err != nil {
 		t.Fatal("a locked temp file of a running write was deleted")
 	}

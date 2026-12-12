@@ -600,7 +600,10 @@ func (s *inboxServer) handlePutInbox(w http.ResponseWriter, r *http.Request) {
 	id, err := writeInboxAt(s.dir, s.reg, &s.quotaMu, s.opts.maxInboxFiles, &s.bytes, need, func(fileWriter io.Writer, budget int64) (core.FileID, int64, error) {
 		cw := &countingWriter{w: &budgetWriter{w: fileWriter, left: budget, limited: budget > 0}}
 		bw := bufio.NewWriterSize(cw, core.StoredChunkSize)
-		sealedID, err := core.SealInbox(bw, s.inboxPub, s.kAuth, meta, bodyReader)
+		// Minimal compile fix for format v4 only: server-side sealing is being
+		// removed in a parallel change. A zero device_id is no paired device,
+		// so ingest refuses what this path writes.
+		sealedID, err := core.SealInbox(bw, s.inboxPub, core.DeviceID{}, s.kAuth, meta, bodyReader)
 		if err != nil {
 			return core.FileID{}, 0, err
 		}

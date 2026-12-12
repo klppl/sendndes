@@ -110,7 +110,7 @@ func startTestServer(t *testing.T, opts serverOpts) *testServerEnv {
 
 	cfg := &serverConfig{
 		InboxPub: keys.InboxPub,
-		KAuth:    keys.InboxAuth,
+		KAuth:    testSenderKey(keys),
 		Token:    []byte(testBearerToken),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -277,19 +277,20 @@ func TestNdesdEndToEndAndEmptyUpload(t *testing.T) {
 				t.Fatalf("GET /inbox/%s: status %d", putResp.ID, getResp.StatusCode)
 			}
 			// For empty file: header (58 + 540 = 598) + 4096 bytes of padding + 16-byte tag = 4710 bytes.
-			if len(tc.plain) == 0 && len(inbBytes) != 58+540+4096+16 {
-				t.Fatalf("empty file .inb length = %d, want %d", len(inbBytes), 58+540+4096+16)
+			if len(tc.plain) == 0 && len(inbBytes) != 74+540+4096+16 {
+				t.Fatalf("empty file .inb length = %d, want %d", len(inbBytes), 74+540+4096+16)
 			}
 			var objBuf bytes.Buffer
-			meta, err := core.IngestInbox(bytes.NewReader(inbBytes), int64(len(inbBytes)), id, env.keys, &objBuf)
+			info, err := core.IngestInbox(bytes.NewReader(inbBytes), int64(len(inbBytes)), id, env.keys, testState(), &objBuf)
 			if err != nil {
 				t.Fatalf("IngestInbox: %v", err)
 			}
+			meta := info.Meta
 			if meta.Name != tc.wantName || meta.Dir != tc.wantDir || meta.MIME != tc.wantMIME || meta.MTime != tc.wantMTime || meta.Rev != 1 {
 				t.Fatalf("metadata = %+v, want name=%q dir=%q mime=%q mtime=%d rev=1", meta, tc.wantName, tc.wantDir, tc.wantMIME, tc.wantMTime)
 			}
 			var decBuf bytes.Buffer
-			if _, err := core.DecryptObject(bytes.NewReader(objBuf.Bytes()), int64(objBuf.Len()), id, env.keys, &decBuf); err != nil {
+			if _, err := core.DecryptObject(bytes.NewReader(objBuf.Bytes()), int64(objBuf.Len()), env.keys.IngestID(id), env.keys, &decBuf); err != nil {
 				t.Fatalf("DecryptObject: %v", err)
 			}
 			if !bytes.Equal(decBuf.Bytes(), tc.plain) {
@@ -1030,7 +1031,7 @@ func TestClientSealedUpload(t *testing.T) {
 	plain := []byte("this is a client-sealed secret plaintext that the server never sees in the clear")
 	meta.Size = int64(len(plain))
 	var inbBuf bytes.Buffer
-	id, err := core.SealInbox(&inbBuf, env.keys.InboxPub, env.keys.InboxAuth, meta, bytes.NewReader(plain))
+	id, err := core.SealInbox(&inbBuf, env.keys.InboxPub, core.DeviceID{}, testSenderKey(env.keys), meta, bytes.NewReader(plain))
 	if err != nil {
 		t.Fatalf("SealInbox: %v", err)
 	}
@@ -1110,15 +1111,16 @@ func TestClientSealedUpload(t *testing.T) {
 	}
 
 	var objBuf bytes.Buffer
-	ingestMeta, err := core.IngestInbox(bytes.NewReader(gotBytes), int64(len(gotBytes)), id, env.keys, &objBuf)
+	ingestInfo, err := core.IngestInbox(bytes.NewReader(gotBytes), int64(len(gotBytes)), id, env.keys, testState(), &objBuf)
 	if err != nil {
 		t.Fatalf("IngestInbox: %v", err)
 	}
+	ingestMeta := ingestInfo.Meta
 	if ingestMeta.Name != meta.Name || ingestMeta.Dir != meta.Dir {
 		t.Fatalf("metadata mismatch: got %+v, want %+v", ingestMeta, meta)
 	}
 	var plainBuf bytes.Buffer
-	if _, err := core.DecryptObject(bytes.NewReader(objBuf.Bytes()), int64(objBuf.Len()), id, env.keys, &plainBuf); err != nil {
+	if _, err := core.DecryptObject(bytes.NewReader(objBuf.Bytes()), int64(objBuf.Len()), env.keys.IngestID(id), env.keys, &plainBuf); err != nil {
 		t.Fatalf("DecryptObject: %v", err)
 	}
 	if !bytes.Equal(plainBuf.Bytes(), plain) {

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -137,33 +138,33 @@ func TestN3OutputDirectoryRefused(t *testing.T) {
 	noTemps(t, v.tmp)
 }
 
-// N4/N7 case 3: no objects, but a genuine inbox file confirms the key.
-func TestN4RecoverVerifiedByInbox(t *testing.T) {
+// N4/N7 case 1: no objects, but a state record confirms the key.
+func TestN4RecoverVerifiedByRecord(t *testing.T) {
 	v := newVault(t)
-	_, kAuth := v.serverConfig()
-	v.seal(kAuth, core.Metadata{Name: "scan.pdf", MTime: 1}, []byte("scan"))
 	os.Remove(filepath.Join(v.dir, "vault.json"))
 	r := ok(t, ndes(t, v.recoveryKey+"\ntrimming-robin-tamale-goofiness\n", "recover", "--passphrase-stdin", v.dir))
-	if !strings.Contains(r.stdout, "inbox file") {
+	if !strings.Contains(r.stdout, "verified against the vault's files") {
 		t.Fatalf("stdout: %s", r.stdout)
 	}
 	v.pass = "trimming-robin-tamale-goofiness\n"
-	ok(t, v.run("ingest"))
+	ok(t, v.run("verify"))
 }
 
 // N4/N7 case 4: a planted garbage inbox file, or only damaged objects, make
 // the key unverifiable: refused (never "wrong key") unless --unverified-key.
 func TestN4RecoverUnverifiable(t *testing.T) {
-	// Planted garbage inbox file on an otherwise empty vault.
+	// A planted garbage state record on an otherwise empty vault.
 	v := newVault(t)
+	os.RemoveAll(filepath.Join(v.dir, "state"))
+	os.Mkdir(filepath.Join(v.dir, "state"), 0o700)
 	var id core.FileID
 	rand.Read(id[:])
-	os.WriteFile(filepath.Join(v.dir, "inbox", core.InboxName(id)), randBytes(500), 0o600)
+	os.WriteFile(filepath.Join(v.dir, filepath.FromSlash(core.RecordPath(id))), randBytes(core.RecordFileSize), 0o600)
 	cfg := filepath.Join(v.dir, "vault.json")
 	os.Remove(cfg)
 	in := v.recoveryKey + "\ntrimming-robin-tamale-goofiness\n"
 	r := fails(t, ndes(t, in, "recover", "--passphrase-stdin", v.dir))
-	if !strings.Contains(r.stderr, "cannot be verified: 0 of 0 readable objects unwrap") {
+	if !strings.Contains(r.stderr, "0 of 0 readable objects unwrap") {
 		t.Fatalf("stderr: %s", r.stderr)
 	}
 	notExist(t, cfg)
@@ -174,6 +175,7 @@ func TestN4RecoverUnverifiable(t *testing.T) {
 
 	// Only damaged objects.
 	v2 := newVault(t)
+	os.RemoveAll(filepath.Join(v2.dir, "state"))
 	objID := v2.add("a.txt", []byte("data"))
 	p := v2.objectPath(objID)
 	os.WriteFile(p, mustRead(t, p)[:50], 0o600)
@@ -181,7 +183,7 @@ func TestN4RecoverUnverifiable(t *testing.T) {
 	os.Remove(cfg2)
 	in2 := v2.recoveryKey + "\ntrimming-robin-tamale-goofiness\n"
 	r = fails(t, ndes(t, in2, "recover", "--passphrase-stdin", v2.dir))
-	if !strings.Contains(r.stderr, "cannot be verified: 0 of 0 readable objects unwrap") {
+	if !strings.Contains(r.stderr, "0 of 0 readable objects unwrap") {
 		t.Fatalf("stderr: %s", r.stderr)
 	}
 	notExist(t, cfg2)
@@ -196,7 +198,7 @@ func TestN4RecoverUnverifiable(t *testing.T) {
 	rand.Read(wrong[:])
 	in3 := core.EncodeRecoveryKey(wrong) + "\ntrimming-robin-tamale-goofiness\n"
 	r = fails(t, ndes(t, in3, "recover", "--passphrase-stdin", v3.dir))
-	if !strings.Contains(r.stderr, "cannot be verified: 0 of 1 readable objects unwrap") {
+	if !strings.Contains(r.stderr, "0 of 1 readable objects unwrap") {
 		t.Fatalf("stderr: %s", r.stderr)
 	}
 	ok(t, ndes(t, in3, "recover", "--passphrase-stdin", "--unverified-key", v3.dir))
@@ -207,6 +209,7 @@ func TestN4RecoverRetypeInteractive(t *testing.T) {
 	v := newVault(t)
 	cfg := filepath.Join(v.dir, "vault.json")
 	os.Remove(cfg)
+	os.RemoveAll(filepath.Join(v.dir, "state")) // nothing but the checksum vouches for the key
 	run := func(answers ...string) (int, string) {
 		var out, errb bytes.Buffer
 		a := &app{stdin: strings.NewReader(""), stdout: &out, stderr: &errb, term: &fakeTerminal{answers: answers}}
@@ -305,7 +308,7 @@ func TestN6DefaultNamesAndPlatforms(t *testing.T) {
 	}
 }
 
-// N8: OS junk in the root, objects/, objects/xx/ and inbox/ gives notes and a
+// N8: OS junk in the root, objects/, objects/xx/ and state/ gives notes and a
 // passing verify; a junk-named symlink and an unlisted stray file still fail.
 func TestN8OSJunk(t *testing.T) {
 	v := newVault(t)
@@ -316,8 +319,8 @@ func TestN8OSJunk(t *testing.T) {
 		filepath.Join(v.dir, "objects", "Thumbs.db"),
 		filepath.Join(xx, ".DS_Store"),
 		filepath.Join(xx, "._"+filepath.Base(v.objectPath(id))),
-		filepath.Join(v.dir, "inbox", "desktop.ini"),
-		filepath.Join(v.dir, "inbox", ".localized"),
+		filepath.Join(v.dir, "state", "desktop.ini"),
+		filepath.Join(v.dir, "state", ".localized"),
 	}
 	for _, p := range junk {
 		os.WriteFile(p, []byte("junk"), 0o600)
@@ -333,14 +336,13 @@ func TestN8OSJunk(t *testing.T) {
 		t.Fatalf("verify notes:\n%s", r.stdout)
 	}
 	ok(t, v.run("ls"))
-	ok(t, v.run("ingest"))
 	for _, p := range junk {
 		if string(mustRead(t, p)) != "junk" {
 			t.Fatalf("%s changed", p)
 		}
 	}
 
-	link := filepath.Join(v.dir, "inbox", ".DS_Store")
+	link := filepath.Join(v.dir, "state", ".DS_Store")
 	os.Symlink("/etc/hosts", link)
 	fails(t, v.run("verify"))
 	os.Remove(link)
@@ -392,8 +394,8 @@ func TestN9SymlinkedDirectories(t *testing.T) {
 	notExist(t, filepath.Join(v.work, "out"), filepath.Join(v.work, "out2"))
 }
 
-// N10: server-config redirected to a regular file makes it mode 0600.
-func TestN10ServerConfigFileMode(t *testing.T) {
+// N10: a device payload redirected to a regular file makes it mode 0600.
+func TestN10PayloadFileMode(t *testing.T) {
 	v := newVault(t)
 	out := filepath.Join(v.work, "server.conf")
 	f, err := os.OpenFile(out, os.O_CREATE|os.O_WRONLY, 0o644)
@@ -401,12 +403,12 @@ func TestN10ServerConfigFileMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	r := ndesIn(t, v.pass, []runOpt{func(c *exec.Cmd) { c.Stdout = f }}, v.args("server-config")...)
+	r := ndesIn(t, v.pass, []runOpt{func(c *exec.Cmd) { c.Stdout = f }}, v.args("device", "add", "--label", "phone", "--server", "https://inbox.example.com")...)
 	if r.code != 0 || !strings.Contains(r.stderr, "secret") {
 		t.Fatalf("exit %d: %s", r.code, r.stderr)
 	}
 	st, _ := os.Stat(out)
-	if st.Mode().Perm() != 0o600 || !strings.Contains(string(mustRead(t, out)), "k_auth: ") {
+	if st.Mode().Perm() != 0o600 || !strings.Contains(string(mustRead(t, out)), "payload: ndes-sender3:") {
 		t.Fatalf("mode %v", st.Mode())
 	}
 }
@@ -416,7 +418,7 @@ func TestN10ServerConfigFileMode(t *testing.T) {
 func TestN11NormalizationTwins(t *testing.T) {
 	tmp := t.TempDir()
 	dir := filepath.Join(tmp, "vault")
-	os.MkdirAll(filepath.Join(dir, "inbox"), 0o700)
+	os.MkdirAll(dir, 0o700)
 	vectors := "../../testvectors"
 	os.WriteFile(filepath.Join(dir, "vault.json"), mustRead(t, filepath.Join(vectors, "vault/vault.json")), 0o600)
 	obj := mustRead(t, filepath.Join(vectors, "objects/nfd_name.obj"))
@@ -425,9 +427,18 @@ func TestN11NormalizationTwins(t *testing.T) {
 	p := filepath.Join(dir, filepath.FromSlash(core.ObjectPath(id)))
 	os.MkdirAll(filepath.Dir(p), 0o700)
 	os.WriteFile(p, obj, 0o600)
-	pass := "correct horse battery staple\n"
+	// The vault key: the vector vault.json costs 1 GiB per unlock.
+	var vf struct {
+		Vault struct {
+			RecoveryKey string `json:"recovery_key"`
+		} `json:"vault"`
+	}
+	if err := json.Unmarshal(mustRead(t, filepath.Join(vectors, "vectors.json")), &vf); err != nil {
+		t.Fatal(err)
+	}
+	pass := vf.Vault.RecoveryKey + "\n"
 	args := func(a ...string) []string {
-		return append([]string{a[0], "--vault", dir, "--passphrase-stdin"}, a[1:]...)
+		return append([]string{a[0], "--vault", dir, "--vault-key-stdin"}, a[1:]...)
 	}
 	src := filepath.Join(tmp, "src")
 	os.WriteFile(src, []byte("NFC twin"), 0o600)

@@ -128,8 +128,9 @@ func TestF2RecoverDecoysAndWrongKeys(t *testing.T) {
 	copy(data[34:82], randBytes(48))
 	os.WriteFile(p, data, 0o600)
 	os.Remove(filepath.Join(v.dir, "vault.json"))
+	os.RemoveAll(filepath.Join(v.dir, "state")) // the device record would confirm the key
 	r := fails(t, ndes(t, v.recoveryKey+"\n"+pass, "recover", "--passphrase-stdin", v.dir))
-	if !strings.Contains(r.stderr, "cannot be verified: 0 of 1 readable objects unwrap with this key; the key may be wrong or the objects damaged") {
+	if !strings.Contains(r.stderr, "cannot be verified: no state record authenticates and 0 of 1 readable objects unwrap with this key; the key may be wrong or the vault damaged") {
 		t.Fatalf("stderr: %s", r.stderr)
 	}
 	r = ok(t, ndes(t, v.recoveryKey+"\n"+pass, "recover", "--passphrase-stdin", "--unverified-key", v.dir))
@@ -146,9 +147,10 @@ func TestF2RecoverDecoysAndWrongKeys(t *testing.T) {
 	data2[40] ^= 1
 	os.WriteFile(p2, data2, 0o600)
 	os.Remove(filepath.Join(v2.dir, "vault.json"))
+	os.RemoveAll(filepath.Join(v2.dir, "state"))
 	r = ok(t, ndes(t, v2.recoveryKey+"\n"+pass, "recover", "--passphrase-stdin", v2.dir))
 	if !strings.Contains(r.stderr, "1 of 2 objects do not unwrap with this key; run verify after recovery") ||
-		!strings.Contains(r.stdout, "verified against an object") {
+		!strings.Contains(r.stdout, "verified against the vault's files") {
 		t.Fatalf("stdout %s stderr %s", r.stdout, r.stderr)
 	}
 

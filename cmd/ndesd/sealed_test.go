@@ -56,7 +56,7 @@ func (e *testServerEnv) sealedFile(n int) (core.FileID, []byte) {
 	var buf bytes.Buffer
 	data := make([]byte, n)
 	rand.Read(data)
-	id, err := core.SealInbox(&buf, e.keys.InboxPub, e.keys.InboxAuth, meta, bytes.NewReader(data))
+	id, err := core.SealInbox(&buf, e.keys.InboxPub, core.DeviceID{}, testSenderKey(e.keys), meta, bytes.NewReader(data))
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -300,7 +300,7 @@ func TestSealedUploadRejectsMalformedBodies(t *testing.T) {
 	// meta_len out of bounds, including a huge one.
 	for _, ml := range []uint32{0, 539, 541, 65565, 0xFFFFFFFF, 1 << 30} {
 		bad := bytes.Clone(file)
-		bad[54], bad[55], bad[56], bad[57] = byte(ml>>24), byte(ml>>16), byte(ml>>8), byte(ml)
+		bad[70], bad[71], bad[72], bad[73] = byte(ml>>24), byte(ml>>16), byte(ml>>8), byte(ml)
 		if code, _ := env.call("PUT", "/inbox/"+id.String(), uploadToken, bad, nil); code != 400 {
 			t.Fatalf("meta_len %d: %d", ml, code)
 		}

@@ -132,14 +132,14 @@ func TestRound4VaultSwappedAtPrompt(t *testing.T) {
 		_, inboxFile := v.seal(kAuth, core.Metadata{Name: "scan.pdf", MTime: 1}, []byte("scan"))
 		var orig, decoy string
 		term := &promptTerminal{answers: []string{pass}, onFirst: func() { orig, decoy = swapVault(t, v.dir) }}
-		if code, _, stderr := runPrompted(t, term, "ingest", "--vault", v.dir); code != 0 {
+		if code, _, stderr := runPrompted(t, term, "ingest", "--vault", v.dir, "--inbox", v.inbox); code != 0 {
 			t.Fatalf("ingest: %s", stderr)
 		}
 		emptyDir(t, decoy)
 		if countObjects(t, orig) != 1 {
 			t.Fatal("the object did not land in the original vault")
 		}
-		notExist(t, filepath.Join(orig, "inbox", filepath.Base(inboxFile)))
+		notExist(t, inboxFile)
 	})
 
 	t.Run("recover", func(t *testing.T) {
@@ -208,7 +208,7 @@ func TestRound4InterruptedInitMessage(t *testing.T) {
 	tmp := t.TempDir()
 	dir := filepath.Join(tmp, "half")
 	os.MkdirAll(filepath.Join(dir, "objects"), 0o700)
-	os.MkdirAll(filepath.Join(dir, "inbox"), 0o700)
+	os.MkdirAll(filepath.Join(dir, "state"), 0o700)
 	tmpFile := filepath.Join(dir, ".ndes-0123456789abcdef.part")
 	os.WriteFile(tmpFile, []byte("partial vault.json"), 0o600)
 	r := fails(t, ndes(t, pw, "init", "--passphrase-stdin", dir))
@@ -245,6 +245,7 @@ func TestRound4UnverifiedRecoveryAdvice(t *testing.T) {
 	copy(data[34:82], randBytes(48)) // decoy: nothing unwraps
 	os.WriteFile(p, data, 0o600)
 	os.Remove(filepath.Join(v.dir, "vault.json"))
+	os.RemoveAll(filepath.Join(v.dir, "state"))
 	r := ok(t, ndes(t, v.recoveryKey+"\ntrimming-robin-tamale-goofiness\n", "recover", "--passphrase-stdin", "--unverified-key", v.dir))
 	want := "Run `ndes ls`. If every file fails with an authentication error, the key was probably wrong: run recover again with the right key and --force. If only some files fail, those objects may be damaged: run `ndes verify`."
 	if !strings.Contains(r.stdout, want) {
@@ -252,9 +253,9 @@ func TestRound4UnverifiedRecoveryAdvice(t *testing.T) {
 	}
 }
 
-// L1: `recover` must not keep a per-file buffer for every inbox file. A host can plant tens of
-// thousands of files; before the fix each one pinned a 131 KB slice.
-func TestRecoverMemoryStaysBoundedWithManyInboxFiles(t *testing.T) {
+// L1: `recover` must not keep a large per-file buffer for every planted file. A host can plant
+// tens of thousands of state records; each is read only up to the record size.
+func TestRecoverMemoryStaysBoundedWithManyPlantedRecords(t *testing.T) {
 	pass := "vagabond-unshackle-emporium-acrobat"
 	tmp := t.TempDir()
 	dir := filepath.Join(tmp, "vault")
@@ -264,11 +265,13 @@ func TestRecoverMemoryStaysBoundedWithManyInboxFiles(t *testing.T) {
 	}
 	rk := recoveryKeyRE.FindString(out)
 	const planted = 20000
-	junk := make([]byte, 100)
+	os.RemoveAll(filepath.Join(dir, "state"))
+	os.Mkdir(filepath.Join(dir, "state"), 0o700)
+	junk := make([]byte, 64<<10) // larger than a record: only RecordFileSize+1 bytes are read
 	for i := 0; i < planted; i++ {
 		var id core.FileID
 		rand.Read(id[:])
-		if err := os.WriteFile(filepath.Join(dir, "inbox", core.InboxName(id)), junk, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(core.RecordPath(id))), junk[:100+i%2*(64<<10-100)], 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -308,6 +311,6 @@ func TestRecoverMemoryStaysBoundedWithManyInboxFiles(t *testing.T) {
 	grown := int64(peak.Load()) - int64(before.HeapInuse)
 	t.Logf("planted %d files: peak heap growth %d KiB, total allocated %d MiB", planted, grown>>10, (after.TotalAlloc-before.TotalAlloc)>>20)
 	if grown > 100<<20 {
-		t.Fatalf("heap grew by %d MiB for %d tiny inbox files", grown>>20, planted)
+		t.Fatalf("heap grew by %d MiB for %d planted records", grown>>20, planted)
 	}
 }

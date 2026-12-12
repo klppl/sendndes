@@ -72,8 +72,20 @@ func jsonErrCode(err error) string {
 	var hs *httpStatusError
 	var ue *url.Error
 	switch {
+	case errors.Is(err, errConfigChanged):
+		return "config_changed"
 	case errors.Is(err, core.ErrWrongPassphrase):
 		return "wrong-passphrase"
+	case errors.Is(err, core.ErrKDFMemory):
+		// Before ErrUnsupported: the KDF needs more memory than this Mac has
+		// to spare (R3-18).
+		return "kdf-memory"
+	case errors.Is(err, core.ErrUnknownDevice):
+		return "unknown-device"
+	case errors.Is(err, core.ErrDeviceRevoked):
+		return "revoked-device"
+	case errors.Is(err, core.ErrTombstoned):
+		return "tombstoned"
 	case errors.Is(err, core.ErrDeviceBound):
 		// Before ErrUnsupported: the app says "bound to another Mac" (SPEC 4.7).
 		return "device-bound"
@@ -84,9 +96,8 @@ func jsonErrCode(err error) string {
 	case errors.Is(err, core.ErrMetadata):
 		return "bad-name"
 	case errors.Is(err, core.ErrMalformed), errors.Is(err, core.ErrUnsupported),
-		errors.Is(err, core.ErrInboxKeyMismatch),
-		// --vault-key-stdin: vault.json no longer matches the session's key.
-		errors.Is(err, core.ErrWrongRecoveryKey), errors.Is(err, core.ErrVaultAltered):
+		// --vault-key-stdin: no file of the vault confirms the session's key.
+		errors.Is(err, core.ErrWrongRecoveryKey):
 		return "vault-unreadable"
 	case errors.As(err, &hs):
 		switch hs.status {

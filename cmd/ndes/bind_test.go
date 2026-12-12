@@ -33,8 +33,8 @@ func boundVault(t *testing.T) (*testVault, *core.DeviceSecret) {
 	s := core.NewDeviceSecret()
 	ok(t, v.bind(s, v.recoveryKey))
 	c := parseVault(t, v.dir)
-	if !c.Bound() || c.KID != s.KID() || c.KDF != testKDF {
-		t.Fatalf("bind wrote v%d %+v", c.V, c.KDF)
+	if !c.Bound || c.KID != s.KID() || c.KDF != testKDF {
+		t.Fatalf("bind wrote %+v", c.KDF)
 	}
 	noTemps(t, v.dir)
 	return v, s
@@ -108,29 +108,40 @@ func TestBoundVaultUnlock(t *testing.T) {
 	}
 }
 
-func TestBoundPasswdAndUpgradeKeepTheBinding(t *testing.T) {
+func TestBoundPasswdKeepsTheBinding(t *testing.T) {
 	v, s := boundVault(t)
 	vk := mustVK(t, v)
 	const next = "snowplow-canary-ivory-pancreas"
 	ok(t, ndes(t, secretLine(s)+pw+next+"\n", "passwd", "--vault", v.dir, "--device-secret-stdin"))
 	c := parseVault(t, v.dir)
-	if !c.Bound() || c.KID != s.KID() || c.KDF != testKDF {
-		t.Fatalf("passwd wrote v%d", c.V)
+	if !c.Bound || c.KID != s.KID() || c.KDF != testKDF {
+		t.Fatal("passwd dropped the binding")
 	}
 	boundUnlocksTo(t, v.dir, next, s, vk)
+	noTemps(t, v.dir)
+}
 
-	// upgrade-kdf raises the cost and keeps the binding.
-	r := ok(t, ndesIn(t, secretLine(s)+next+"\n", []runOpt{withEnv("NDES_TEST_KDF_MKIB=98304")},
-		"upgrade-kdf", "--vault", v.dir, "--device-secret-stdin", "--json"))
-	c = parseVault(t, v.dir)
-	if !strings.Contains(r.stdout, `"upgraded":true`) || !c.Bound() || c.KID != s.KID() || c.KDF.MKiB != 98304 {
-		t.Fatalf("upgrade: %s, v%d %+v", r.stdout, c.V, c.KDF)
+// R3-02: passwd after a vault-key unlock (the Mac app's session) keeps the
+// binding when the device secret is supplied; --unbind is refused then.
+func TestR302SessionPasswdKeepsTheBinding(t *testing.T) {
+	v, s := boundVault(t)
+	vk := mustVK(t, v)
+	const next = "snowplow-canary-ivory-pancreas"
+	pin := "--expect-config-sha256=" + configSHA256(v.config())
+	before := v.config()
+	r := fails(t, ndes(t, secretLine(s)+v.recoveryKey+"\n"+next+"\n", "passwd", "--vault", v.dir, "--device-secret-stdin", "--vault-key-stdin", pin, "--unbind"))
+	if !strings.Contains(r.stderr, "unbind") || !bytes.Equal(before, v.config()) {
+		t.Fatalf("--unbind with the device secret: %s", r.stderr)
+	}
+	r = ok(t, ndes(t, secretLine(s)+v.recoveryKey+"\n"+next+"\n", "passwd", "--vault", v.dir, "--device-secret-stdin", "--vault-key-stdin", pin, "--json"))
+	c := parseVault(t, v.dir)
+	if !c.Bound || c.KID != s.KID() {
+		t.Fatal("session passwd dropped the binding")
+	}
+	if !strings.Contains(r.stdout, `"bound":true`) || !strings.Contains(r.stdout, `"config_sha256":"`+configSHA256(v.config())+`"`) {
+		t.Fatalf("json: %s", r.stdout)
 	}
 	boundUnlocksTo(t, v.dir, next, s, vk)
-	r = fails(t, ndes(t, next+"\n", "upgrade-kdf", "--vault", v.dir, "--passphrase-stdin", "--json"))
-	if !strings.Contains(r.stdout, `"code":"device-bound"`) {
-		t.Fatalf("upgrade without the secret: %s", r.stdout)
-	}
 	noTemps(t, v.dir)
 }
 
@@ -141,17 +152,23 @@ func TestRecoveryOnAnotherMac(t *testing.T) {
 	vk := mustVK(t, v)
 	before := v.config()
 	const next = "snowplow-canary-ivory-pancreas"
-	r := fails(t, ndes(t, v.recoveryKey+"\n"+next+"\n", "passwd", "--vault", v.dir, "--vault-key-stdin"))
+	pin := "--expect-config-sha256=" + configSHA256(before)
+	r := fails(t, ndes(t, v.recoveryKey+"\n"+next+"\n", "passwd", "--vault", v.dir, "--vault-key-stdin", pin))
+	if !strings.Contains(r.stderr, "--unbind") {
+		t.Fatalf("hint: %s", r.stderr)
+	}
+	// Another Mac's secret is no better than none.
+	r = fails(t, ndes(t, secretLine(core.NewDeviceSecret())+v.recoveryKey+"\n"+next+"\n", "passwd", "--vault", v.dir, "--device-secret-stdin", "--vault-key-stdin", pin))
 	if !strings.Contains(r.stderr, "--unbind") {
 		t.Fatalf("hint: %s", r.stderr)
 	}
 	if !bytes.Equal(before, v.config()) {
 		t.Fatal("refused passwd changed vault.json")
 	}
-	ok(t, ndes(t, v.recoveryKey+"\n"+next+"\n", "passwd", "--vault", v.dir, "--vault-key-stdin", "--unbind"))
+	ok(t, ndes(t, v.recoveryKey+"\n"+next+"\n", "passwd", "--vault", v.dir, "--vault-key-stdin", pin, "--unbind"))
 	c := parseVault(t, v.dir)
-	if c.V != 2 || c.Bound() || c.KDF != testKDF {
-		t.Fatalf("passwd --unbind wrote v%d %+v", c.V, c.KDF)
+	if c.Bound || c.KDF != testKDF {
+		t.Fatalf("passwd --unbind wrote %+v", c.KDF)
 	}
 	unlocksTo(t, v.dir, next, vk)
 	// Binding again on "this" Mac, with a new secret.
@@ -191,8 +208,8 @@ func TestUnbindAndRebind(t *testing.T) {
 	}
 	r = ok(t, ndes(t, secretLine(s)+pw, "unbind", "--vault", v.dir, "--device-secret-stdin", "--json"))
 	c := parseVault(t, v.dir)
-	if !strings.Contains(r.stdout, `"bound":false`) || c.V != 2 || c.Bound() || c.KDF != testKDF {
-		t.Fatalf("unbind: %s v%d", r.stdout, c.V)
+	if !strings.Contains(r.stdout, `"bound":false`) || c.Bound || c.KDF != testKDF {
+		t.Fatalf("unbind: %s", r.stdout)
 	}
 	unlocksTo(t, v.dir, strings.TrimSuffix(pw, "\n"), vk)
 	ok(t, v.run("ls"))
@@ -226,19 +243,19 @@ func boundUnlocksTo(t *testing.T, dir, pass string, s *core.DeviceSecret, vk [co
 	}
 }
 
-// Review follow-ups: an interactive upgrade-kdf on a bound vault without
-// the device key refuses before prompting; a malformed recovery key in bind
-// is reported as wrong-recovery-key.
+// Review follow-ups: an interactive command on a bound vault without the
+// device key refuses before prompting; a malformed recovery key in bind is
+// reported as wrong-recovery-key.
 func TestBoundReviewFollowUps(t *testing.T) {
 	v, s := boundVault(t)
 	term := &fakeTerminal{answers: []string{strings.TrimSuffix(pw, "\n")}}
 	var out, errb bytes.Buffer
 	a := &app{stdin: strings.NewReader(""), stdout: &out, stderr: &errb, term: term}
-	if code := a.run([]string{"upgrade-kdf", "--vault", v.dir}); code == 0 {
-		t.Fatal("upgrade-kdf without the device key succeeded")
+	if code := a.run([]string{"passwd", "--vault", v.dir}); code == 0 {
+		t.Fatal("passwd without the device key succeeded")
 	}
 	if len(term.answers) != 1 {
-		t.Fatal("upgrade-kdf asked for the passphrase before refusing")
+		t.Fatal("passwd asked for the passphrase before refusing")
 	}
 	if !strings.Contains(errb.String(), "bound to a Mac") {
 		t.Fatalf("message: %s", errb.String())
