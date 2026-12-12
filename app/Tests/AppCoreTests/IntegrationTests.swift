@@ -47,7 +47,7 @@ final class IntegrationTests: XCTestCase {
         await m.waitForAdds()
         await m.verifyVault()
         XCTAssertNil(m.verifyMessage)
-        XCTAssertEqual(m.verifyReport, VerifyReport(objects: 1, inboxFiles: 0, problems: 0, junk: 0, warnings: 0))
+        XCTAssertEqual(m.verifyReport, VerifyReport(objects: 1, stateRecords: 1, problems: 0, junk: 0, warnings: 0))
         XCTAssertEqual(m.verifyReport?.clean, true)
         // Damage the stored object: verify reports it.
         let objects = env.vault + "/objects"
@@ -253,14 +253,14 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(env.model.pullItems.allSatisfy { $0.kind == .ingested })
         XCTAssertTrue(env.model.pullSummary?.hasPrefix("3 added") == true, env.model.pullSummary ?? "nil")
         XCTAssertEqual(env.inboxFiles.count, 0, "server inbox must be empty after a verified pull")
-        XCTAssertEqual(env.tokenDirs, [], "token file directory must be gone")
+        XCTAssertEqual(env.tokenDirs, [], "pull writes no token file")
         XCTAssertTrue(env.model.listingStale)
 
         await env.model.rebuildListing()
         XCTAssertEqual(env.model.entries.count, 3)
         let big = try XCTUnwrap(env.model.entries.first { $0.name.hasPrefix("Räksm") })
         XCTAssertEqual(big.size, Int64(payload.count))
-        XCTAssertTrue(env.model.entries.contains { $0.name == "n.txt" && $0.dir == "Folder/sub" })
+        XCTAssertTrue(env.model.entries.contains { $0.name == "n.txt" && $0.dir.hasPrefix("Inbox/") && $0.dir.hasSuffix("/Folder/sub") })
 
         let out = env.tmp + "/exported.bin"
         let r = runTool(env.helper, ["get", "--vault=\(env.vault)", "--passphrase-stdin", "-o=\(out)", "--", big.id], stdin: passphrase + "\n")
@@ -270,6 +270,14 @@ final class IntegrationTests: XCTestCase {
         // Pulling again with nothing waiting is fine.
         await env.model.pull()
         XCTAssertEqual(env.model.pullSummary?.hasPrefix("0 added"), true)
+
+        // Relocking discards the in-memory sealer. The existing vault sender is reused after unlock.
+        let first = await env.model.sendCredentials()?.2.deviceID
+        XCTAssertNotNil(first)
+        env.model.lock()
+        await env.unlock()
+        let next = await env.model.sendCredentials()?.2.deviceID
+        XCTAssertEqual(first, next)
     }
 
     func testWrongTokenPausesQueueAndFailsPull() async throws {
@@ -295,23 +303,38 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(env.inboxFiles.count, 2, "files stay on the server")
     }
 
-    func testPullWithWrongPassphraseCleansUp() async throws {
-        // Unlock with the right passphrase, then hand the runner a different one by re-unlocking is not possible;
-        // instead point the model at a second vault whose passphrase differs.
-        let other = env.tmp + "/other"
-        XCTAssertEqual(runTool(env.helper, ["init", other, "--passphrase-stdin", "--allow-weak-passphrase"], stdin: "another-passphrase\n").status, 0)
-        // Server address, token and keys belong to the vault that is open: switch to the second vault, then give it its own.
-        try env.model.saveSettings(serverURL: "http://127.0.0.1:\(env.port)", token: nil, vaultPath: other)
-        try env.model.saveSettings(serverURL: "http://127.0.0.1:\(env.port)", token: goodToken, vaultPath: other)
-        await env.model.unlock(passphrase: "another-passphrase")
-        XCTAssertEqual(env.model.lockState, .unlocked)
-        env.model.sendQueue.add(urls: [env.writeSource("p.txt", Data("p".utf8))])
-        await env.model.sendQueue.waitUntilIdle()
-        await env.model.pull() // sealed with the first vault's keys: not authentic here
-        XCTAssertEqual(env.model.pullItems.map(\.kind), [.notAuthentic])
-        XCTAssertTrue(env.model.pullSummary?.contains("not authentic and left on the server") == true, env.model.pullSummary ?? "nil")
+    func testPullRejectsAnUnregisteredSender() async throws {
+        let path = "http://127.0.0.1:\(env.port)"
+        let file = env.writeSource("p.txt", Data("p".utf8))
+        let sent = await ServerClient().upload(file: file, name: "p.txt", dir: "",
+                                               server: try URLPolicy.parse(path), token: goodToken, sealer: testSealer)
+        XCTAssertNoThrow(try sent.get())
+        await env.unlock()
+        await env.model.pull()
+        XCTAssertEqual(env.model.pullItems.map(\.kind), [.unknownDevice])
         XCTAssertEqual(env.inboxFiles.count, 1)
-        XCTAssertEqual(env.tokenDirs, [])
+        XCTAssertEqual(env.tokenDirs, [], "pull passes its token through stdin")
+    }
+
+    func testDeletePreventsAReplayFromRestoringTheObject() async throws {
+        await env.unlock()
+        let model = env.model
+        model.sendQueue.add(urls: [env.writeSource("remove.txt", Data("delete".utf8))])
+        await model.sendQueue.waitUntilIdle()
+        let name = try XCTUnwrap(env.inboxFiles.first)
+        let inboxFile = URL(fileURLWithPath: env.inbox + "/" + name)
+        let sealed = try Data(contentsOf: inboxFile)
+        await model.pullAndRefresh()
+        let entry = try XCTUnwrap(model.entries.first)
+        XCTAssertEqual(model.arrivedIDs, [entry.id], "arrival uses the vault object ID")
+        await model.delete(entry)
+        XCTAssertTrue(model.entries.isEmpty)
+        XCTAssertNil(model.vaultMessage)
+        try sealed.write(to: inboxFile)
+        await model.pullAndRefresh()
+        XCTAssertEqual(model.pullItems.map(\.kind), [.replay])
+        XCTAssertTrue(model.entries.isEmpty)
+        XCTAssertTrue(env.inboxFiles.isEmpty)
     }
 
     func testTooLargeFailsOnlyThatFile() async throws {
@@ -361,7 +384,7 @@ final class IntegrationTests: XCTestCase {
         await env.model.pull()
         XCTAssertEqual(env.model.pullSummary?.hasPrefix("1 added"), true, env.model.pullMessage ?? "")
         // Unlock runs the KDF once (recovery-key), then ls; the pull gets the session's vault key.
-        XCTAssertEqual(box.snaps.count, 3)
+        XCTAssertEqual(box.snaps.count, 5)
         for (ps, lsof) in box.snaps {
             XCTAssertFalse(ps.contains(passphrase), "passphrase in argv/env")
             XCTAssertFalse(ps.contains(goodToken), "token in argv/env")
@@ -381,9 +404,9 @@ final class IntegrationTests: XCTestCase {
         }
         XCTAssertTrue(box.snaps[0].0.contains(" recovery-key --json --passphrase-stdin"))
         XCTAssertTrue(box.snaps[1].0.contains(" ls --json --vault-key-stdin"))
-        XCTAssertTrue(box.snaps[2].0.contains("--token-file="))
-        XCTAssertTrue(box.snaps[2].0.contains("--vault-key-stdin"))
-        XCTAssertFalse(box.snaps[2].0.contains("--passphrase-stdin"))
+        XCTAssertTrue(try XCTUnwrap(box.snaps.last).0.contains("--token-stdin"))
+        XCTAssertTrue(try XCTUnwrap(box.snaps.last).0.contains("--vault-key-stdin"))
+        XCTAssertFalse(try XCTUnwrap(box.snaps.last).0.contains("--passphrase-stdin"))
     }
 
     func testHelperIntegrityChecks() async throws {
@@ -440,7 +463,7 @@ final class HostileServerTests: XCTestCase {
         let f = URL(fileURLWithPath: dir + "/f.txt")
         try! Data("payload".utf8).write(to: f)
         let s = try! URLPolicy.parse("http://127.0.0.1:\(port)")
-        return (await ServerClient().upload(file: f, name: "f.txt", dir: "", server: s, token: goodToken, keys: testSealingKeys), f)
+        return (await ServerClient().upload(file: f, name: "f.txt", dir: "", server: s, token: goodToken, sealer: testSealer), f)
     }
 
     func testUploadWithoutKeysNeverContactsServer() async throws {
@@ -539,7 +562,7 @@ final class UploadTOCTOUTests: XCTestCase {
             symlink("/etc/hosts", path)
         }
         let s = try! URLPolicy.parse("http://127.0.0.1:\(srv.port)")
-        let r = await client.upload(file: URL(fileURLWithPath: path), name: "f.bin", dir: "", server: s, token: goodToken, keys: testSealingKeys)
+        let r = await client.upload(file: URL(fileURLWithPath: path), name: "f.bin", dir: "", server: s, token: goodToken, sealer: testSealer)
         XCTAssertNoThrow(try r.get())
         XCTAssertTrue(cap.body.starts(with: Data("NDES".utf8)))
         XCTAssertGreaterThan(cap.body.count, original.count)
@@ -553,7 +576,7 @@ final class UploadTOCTOUTests: XCTestCase {
         let s = try! URLPolicy.parse("http://127.0.0.1:\(srv.port)")
         let empty = dir + "/empty"
         FileManager.default.createFile(atPath: empty, contents: Data())
-        let r0 = await ServerClient().upload(file: URL(fileURLWithPath: empty), name: "e", dir: "", server: s, token: goodToken, keys: testSealingKeys)
+        let r0 = await ServerClient().upload(file: URL(fileURLWithPath: empty), name: "e", dir: "", server: s, token: goodToken, sealer: testSealer)
         XCTAssertNoThrow(try r0.get())
         XCTAssertTrue(cap.body.starts(with: Data("NDES".utf8)))
         let prior = cap.body
@@ -566,7 +589,7 @@ final class UploadTOCTOUTests: XCTestCase {
             let h = FileHandle(forWritingAtPath: grow)!
             h.seekToEndOfFile(); h.write(Data(repeating: 2, count: 500)); try? h.close()
         }
-        let r1 = await client.upload(file: URL(fileURLWithPath: grow), name: "g", dir: "", server: s, token: goodToken, keys: testSealingKeys)
+        let r1 = await client.upload(file: URL(fileURLWithPath: grow), name: "g", dir: "", server: s, token: goodToken, sealer: testSealer)
         XCTAssertEqual(cap.body, prior, "the growing file must never reach the server")
         if case .failure(.fileChanged) = r1 {} else { XCTFail("expected fileChanged, got \(r1)") }
     }
@@ -582,7 +605,7 @@ final class StorageStatusTests: XCTestCase {
         let dir = realTemp()
         let f = URL(fileURLWithPath: dir + "/f.txt")
         try! Data("payload".utf8).write(to: f)
-        return await ServerClient().upload(file: f, name: "f.txt", dir: "", server: try! URLPolicy.parse("http://127.0.0.1:\(s.port)"), token: goodToken, keys: testSealingKeys)
+        return await ServerClient().upload(file: f, name: "f.txt", dir: "", server: try! URLPolicy.parse("http://127.0.0.1:\(s.port)"), token: goodToken, sealer: testSealer)
     }
 
     func test507And400Bodies() async {
@@ -618,11 +641,8 @@ final class OutOfSpaceIntegrationTests: XCTestCase {
 }
 
 final class ClientSealedUploadTests: XCTestCase {
-    private let pub = Data((0..<32).map { UInt8($0) }).base64EncodedString()
-    private let auth = Data(repeating: 0xAB, count: 32).base64EncodedString()
 
     func testClientSealedUploadSendsSealedInboxFileWithoutMetadataHeaders() async throws {
-        let keys = try XCTUnwrap(ServerKeys(inboxPub: pub, kAuth: auth))
         let cap = UploadTOCTOUTests.Captured()
         let srv = FakeServer { fd, s in
             let head = s.lastHead
@@ -654,7 +674,7 @@ final class ClientSealedUploadTests: XCTestCase {
 
         let serverURL = try URLPolicy.parse("http://127.0.0.1:\(srv.port)")
         let client = ServerClient()
-        let result = await client.upload(file: fileURL, name: "secret.txt", dir: "my/subfolder", server: serverURL, token: goodToken, keys: keys)
+        let result = await client.upload(file: fileURL, name: "secret.txt", dir: "my/subfolder", server: serverURL, token: goodToken, sealer: testSealer)
 
         guard case .success(let uploadedID) = result else {
             XCTFail("upload failed: \(result)")
@@ -670,17 +690,16 @@ final class ClientSealedUploadTests: XCTestCase {
         XCTAssertFalse(lowerHead.contains("x-ndes-mtime"), "no plaintext mtime header")
         XCTAssertFalse(lowerHead.contains("x-ndes-mime"), "no plaintext mime header")
 
-        // Verify body: it is a valid inbox file starting with NDES\x02\x02 and the 16-byte fileID matches receivedID
+        // Verify body: it is a valid inbox file starting with NDES\x03\x02 and the 16-byte fileID matches receivedID
         XCTAssertGreaterThan(cap.body.count, 58)
         XCTAssertEqual(Array(cap.body.prefix(4)), Array("NDES".utf8))
-        XCTAssertEqual(cap.body[4], 2) // version
+        XCTAssertEqual(cap.body[4], 3) // version
         XCTAssertEqual(cap.body[5], 2) // KindInbox
         let idHex = cap.body[6..<22].map { String(format: "%02x", $0) }.joined()
         XCTAssertEqual(idHex, cap.id)
     }
 
     func testClientSealedUploadIdempotentResponse200Accepted() async throws {
-        let keys = try XCTUnwrap(ServerKeys(inboxPub: pub, kAuth: auth))
         let srv = FakeServer { fd, s in
             let line = s.lastHead.components(separatedBy: "\r\n").first ?? ""
             let path = line.split(separator: " ")[1]
@@ -694,7 +713,7 @@ final class ClientSealedUploadTests: XCTestCase {
         try Data("payload".utf8).write(to: fileURL)
 
         let serverURL = try URLPolicy.parse("http://127.0.0.1:\(srv.port)")
-        let r = await ServerClient().upload(file: fileURL, name: "retry.txt", dir: "", server: serverURL, token: goodToken, keys: keys)
+        let r = await ServerClient().upload(file: fileURL, name: "retry.txt", dir: "", server: serverURL, token: goodToken, sealer: testSealer)
         guard case .success(let id) = r else {
             XCTFail("200 OK retry was not treated as success: \(r)")
             return
@@ -703,7 +722,6 @@ final class ClientSealedUploadTests: XCTestCase {
     }
 
     func testClientSealedUploadConflict409Rejected() async throws {
-        let keys = try XCTUnwrap(ServerKeys(inboxPub: pub, kAuth: auth))
         let srv = FakeServer { fd, s in
             s.write(fd, "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         }
@@ -714,7 +732,7 @@ final class ClientSealedUploadTests: XCTestCase {
         try Data("payload".utf8).write(to: fileURL)
 
         let serverURL = try URLPolicy.parse("http://127.0.0.1:\(srv.port)")
-        let r = await ServerClient().upload(file: fileURL, name: "conflict.txt", dir: "", server: serverURL, token: goodToken, keys: keys)
+        let r = await ServerClient().upload(file: fileURL, name: "conflict.txt", dir: "", server: serverURL, token: goodToken, sealer: testSealer)
         XCTAssertEqual(r, .failure(.uploadRejected))
     }
 }

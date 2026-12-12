@@ -1,4 +1,5 @@
 import XCTest
+import NdesCore
 @testable import AppCore
 
 /// The inbox watcher: files arrive in the vault by themselves while it is unlocked.
@@ -18,24 +19,36 @@ final class InboxWatcherTests: XCTestCase {
 
     var server: ServerURL { try! URLPolicy.parse("http://127.0.0.1:\(env.port)") }
 
-    func send(_ name: String) async {
+    private var phoneSealer: InboxSealer?
+
+    func send(_ name: String) async throws {
+        if phoneSealer == nil {
+            let result = runTool(env.helper, ["device", "add", "--json", "--passphrase-stdin",
+                                             "--vault=\(env.vault)", "--label=test-phone", "--server=https://inbox.example.com"],
+                                 stdin: passphrase + "\n")
+            XCTAssertEqual(result.status, 0)
+            let acc = PairingAccumulator()
+            for line in result.out.split(separator: 10) { XCTAssertTrue(acc.feed(Data(line))) }
+            let payload = try XCTUnwrap(acc.result(label: "test-phone", server: "https://inbox.example.com", expires: Date()))
+            phoneSealer = try PairingPayload.parse(payload.payload).makeSealer()
+        }
         let f = env.writeSource(name, Data("hello \(name)".utf8))
-        let r = await ServerClient().upload(file: f, name: name, dir: "", server: server, token: goodToken, keys: env.secrets.keys)
+        let r = await ServerClient().upload(file: f, name: name, dir: "", server: server, token: goodToken, sealer: phoneSealer)
         guard case .success = r else { return XCTFail("upload: \(r)") }
     }
 
-    func testListAndWaitCalls() async {
+    func testListAndWaitCalls() async throws {
         let c = ServerClient()
         guard case .success(let empty) = await c.listInbox(server: server, token: goodToken) else { return XCTFail("list") }
         XCTAssertEqual(empty, [])
-        await send("a.txt")
+        try await send("a.txt")
         guard case .success(let one) = await c.listInbox(server: server, token: goodToken) else { return XCTFail("list") }
         XCTAssertEqual(one.count, 1)
         if case .success = await c.listInbox(server: server, token: "wrong-token-wrong-token-wrong-token-1234") { XCTFail("a wrong token listed") }
         // The long poll wakes on an upload that completes while it waits.
         let waiting = Task { await ServerClient().waitInbox(server: server, token: goodToken) }
         await nap(0.5)
-        await send("b.txt")
+        try await send("b.txt")
         guard case .success(let w) = await waiting.value else { return XCTFail("wait") }
         XCTAssertTrue(w.supported)
         XCTAssertTrue(w.arrived)
@@ -43,8 +56,8 @@ final class InboxWatcherTests: XCTestCase {
         XCTAssertTrue(Set(w.ids).isSuperset(of: one))
     }
 
-    func testFileWaitingAtUnlockAndFileSentWhileOpenComeInByThemselves() async {
-        await send("before.txt")
+    func testFileWaitingAtUnlockAndFileSentWhileOpenComeInByThemselves() async throws {
+        try await send("before.txt")
         env.model.autoPull = true
         await env.unlock()
         XCTAssertTrue(env.model.inboxWatching)
@@ -53,7 +66,7 @@ final class InboxWatcherTests: XCTestCase {
         // Now the watcher long-polls; a new file comes in well before the server's 50 s timeout.
         await nap(1)
         let sent = Date()
-        await send("later.txt")
+        try await send("later.txt")
         await waitFor("the new file came in", timeout: 30) { self.env.model.entries.contains { $0.name == "later.txt" } }
         XCTAssertLessThan(Date().timeIntervalSince(sent), 30)
         XCTAssertEqual(env.inboxFiles.count, 0)
@@ -62,13 +75,13 @@ final class InboxWatcherTests: XCTestCase {
         XCTAssertTrue(env.model.arrivedIDsForTest.count == 1, "the arrival is marked new")
     }
 
-    func testStopsOnLockAndWhenTurnedOff() async {
+    func testStopsOnLockAndWhenTurnedOff() async throws {
         env.model.autoPull = true
         await env.unlock()
         XCTAssertTrue(env.model.inboxWatching)
         env.model.lock()
         XCTAssertFalse(env.model.inboxWatching)
-        await send("x.txt")
+        try await send("x.txt")
         await nap(1.5)
         XCTAssertEqual(env.inboxFiles.count, 1, "nothing pulled while locked")
         XCTAssertNil(env.model.pullMessage, "no interruption note for background work")
@@ -78,7 +91,7 @@ final class InboxWatcherTests: XCTestCase {
         await waitFor("came in after unlock") { self.env.inboxFiles.isEmpty }
         env.model.autoPull = false
         XCTAssertFalse(env.model.inboxWatching)
-        await send("y.txt")
+        try await send("y.txt")
         await nap(1.5)
         XCTAssertEqual(env.inboxFiles.count, 1)
         XCTAssertEqual(UserDefaults(suiteName: env.defaultsName)!.object(forKey: AppModel.autoPullKey) as? Bool, false)

@@ -2,8 +2,7 @@ import AppCore
 import AppKit
 import SwiftUI
 
-/// Settings tab: pair a phone. Makes an upload-only token and shows its QR code in a window that the screen
-/// cannot capture (`sharingType = .none`), for one minute.
+/// Settings tab for vault senders and the server’s access tokens.
 struct DevicesTab: View {
     @Bindable var model: AppModel
     @State private var label = "iphone"
@@ -25,32 +24,44 @@ struct DevicesTab: View {
             } header: {
                 Text("Add a phone")
             } footer: {
-                Text("The phone scans the code, then asks your server to connect and shows a code; you approve it here when the codes match. It gets its own upload-only access and can't read or delete anything. The QR code holds the server address and the vault’s sealing credentials, so show it only to the phone you are pairing. It disappears after a minute, when you close its window, when you lock the vault, or when this app loses focus. The app asks macOS to keep the window out of screen sharing and screenshots, but macOS does not always honour that.")
+                Text("The phone scans the code, then asks your server to connect and shows a code; you approve it here when the codes match. It gets its own upload-only access and can't read or delete anything. The QR code holds the server address and the phone’s sender key, so show it only to the phone you are pairing. It disappears after a minute, when you close its window, when you lock the vault, or when this app loses focus. The app asks macOS to keep the window out of screen sharing and screenshots, but macOS does not always honour that.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section {
-                if model.deviceList.isEmpty {
-                    Text("No devices yet.").foregroundStyle(.secondary)
+            Section("Vault senders") {
+                if model.lockState != .unlocked {
+                    Text("Unlock the vault to see its senders.").foregroundStyle(.secondary)
+                } else if model.vaultDevices.isEmpty {
+                    Text("No senders registered.").foregroundStyle(.secondary)
                 }
-                ForEach(model.deviceList) { d in
+                ForEach(model.vaultDevices) { device in
                     LabeledContent {
-                        Button("Remove", role: .destructive) { Task { await model.revokeDevice(d.label) } }
+                        if device.revoked {
+                            Text("Revoked").foregroundStyle(.secondary)
+                        } else {
+                            Button("Revoke", role: .destructive) { Task { await model.revokeDevice(device) } }
+                                .disabled(model.revokingDevice)
+                        }
+                    } label: { Text(verbatim: device.label) }
+                }
+            }
+            Section("Server access") {
+                ForEach(model.deviceList) { device in
+                    LabeledContent {
+                        Button("Revoke", role: .destructive) { Task { await model.revokeServerToken(device.label) } }
+                            .disabled(model.revokingDevice || model.lockState != .unlocked)
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: d.label)
-                            Text(d.role == "both" ? "A Mac with full access" : d.role == "upload" ? "Can only send files" : "Can read the inbox").font(.caption).foregroundStyle(.secondary)
+                            Text(verbatim: device.label)
+                            Text(device.role == "both" ? "Send and pull" : device.role == "upload" ? "Send only" : "Pull only")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
-                if let m = model.devicesMessage { Text(verbatim: m).font(.callout) }
-            } header: {
-                Text("Connected devices")
-            } footer: {
-                Text("Remove a device when you lose it: it stops working at once.").font(.caption).foregroundStyle(.secondary)
+                if let message = model.devicesMessage ?? model.deviceAccessMessage { Text(verbatim: message).font(.callout) }
             }
         }
         .formStyle(.grouped)
-        .task { while !Task.isCancelled { if model.lockState == .unlocked || model.tokenIsSet { await model.refreshDevices() }; try? await Task.sleep(nanoseconds: 5_000_000_000) } }
+        .task { while !Task.isCancelled { if model.pairing == nil, model.lockState == .unlocked || model.tokenIsSet { await model.refreshDevices() }; try? await Task.sleep(nanoseconds: 5_000_000_000) } }
         .onAppear { if server.isEmpty, model.serverURLText.hasPrefix("https://") { server = model.serverURLText } }
         .onChange(of: model.pairing) { _, new in
             if new != nil { PairingWindow.shared.show(model: model) } else { PairingWindow.shared.close() }
@@ -114,20 +125,11 @@ final class PairingWindow: NSObject, NSWindowDelegate {
 
 private struct PairingView: View {
     @Bindable var model: AppModel
-    @State private var privilegedRequest: PendingPair?
 
     var body: some View {
         Group {
             if let p = model.pairing { content(p) } else { Text("This code has been cleared.").label(.body).padding(40) }
         }
-        .alert("Approve elevated inbox access?", isPresented: Binding(
-            get: { privilegedRequest != nil }, set: { if !$0 { privilegedRequest = nil } }),
-            presenting: privilegedRequest) { request in
-                Button("Approve \(request.role) access") { approve(request) }
-                Button("Cancel", role: .cancel) {}
-            } message: { request in
-                Text("\(request.label) requested the \(request.role) role. Only approve it if you recognize this device and intend to grant that role.")
-            }
         .frame(width: 440)
         .background(Theme.paper)
         .tint(Theme.pink)
@@ -164,7 +166,7 @@ private struct PairingView: View {
                 Text("Then approve the phone here").label(.callout, weight: .bold).foregroundStyle(Theme.ink)
                 Text("After you scan, the phone shows a code. When the same code appears below, press Approve.")
                     .label(.caption, weight: .medium).foregroundStyle(Theme.inkSoft)
-                if let reqs = model.phonePairing?.requests, !reqs.isEmpty {
+                if let reqs = model.phonePairing?.requests.filter({ $0.isPhone && $0.label == p.label }), !reqs.isEmpty {
                     ForEach(reqs) { r in
                         HStack(spacing: 10) {
                             Text(verbatim: r.spacedCode).font(.system(size: 26, weight: .heavy, design: .rounded)).monospacedDigit().foregroundStyle(Theme.ink)
@@ -172,7 +174,7 @@ private struct PairingView: View {
                             Text("Role: \(r.role)").font(.caption)
                             Spacer()
                             Button("Approve") {
-                                if r.isPhone { approve(r) } else { privilegedRequest = r }
+                                approve(r)
                             }.buttonStyle(.chunkySmall)
                             Button("Deny") { Task { await model.decidePair(r.id, approve: false) } }.buttonStyle(.chunkyQuietSmall)
                         }
@@ -183,7 +185,7 @@ private struct PairingView: View {
                 } else {
                     Text("Waiting for the phone…").label(.caption, weight: .medium).foregroundStyle(Theme.inkSoft)
                 }
-                if let m = model.devicesMessage { Text(verbatim: m).label(.caption, weight: .medium).foregroundStyle(Theme.tomatoText) }
+                if let m = model.devicesMessage ?? model.deviceAccessMessage { Text(verbatim: m).label(.caption, weight: .medium).foregroundStyle(Theme.tomatoText) }
             }
             Button("Done") { model.clearPairing() }.buttonStyle(.chunkyPrimary)
         }

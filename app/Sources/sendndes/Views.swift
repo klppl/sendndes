@@ -65,7 +65,6 @@ extension AppModel {
     var serverConfigured: Bool { tokenIsSet && !tokenNeedsReentry && !serverURLText.isEmpty }
 
     /// Ids added by the last pull; cleared on lock.
-    var arrivedIDs: Set<String> { Set(pullItems.filter { $0.kind == .ingested }.map(\.id)) }
 }
 
 /// Open panels shared by the views and the menu bar.
@@ -135,10 +134,6 @@ struct ContentView: View {
             RecoveryKeyView(model: model).background(RecoveryWindowProtection()).interactiveDismissDisabled()
         }
         .sheet(isPresented: $showCreate) { CreateVaultView(model: model, close: { showCreate = false }) }
-        .sheet(isPresented: Binding(get: { model.kdfUpgrade != .hidden && !model.kdfUpgradeFromSettings && model.recoveryKey == nil },
-                                    set: { _ in })) {
-            KDFUpgradeView(model: model)
-        }
         .sheet(isPresented: Binding(get: { model.newPassphraseOffered && model.recoveryKey == nil }, set: { _ in })) {
             NewPassphraseSheet(model: model)
         }

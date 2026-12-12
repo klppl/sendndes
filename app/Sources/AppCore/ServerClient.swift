@@ -6,7 +6,7 @@ public enum UploadFailure: Error, Equatable {
     case tokenRejected, tooLarge, rateLimited, inboxFull, badName, serverError
     case unreachable, timedOut, fileChanged(deleted: Bool), cantRead, unexpectedResponse, redirected, notTailscaleRoute, dateOutOfRange, serverOutOfSpace, uploadRejected
     /// The server has server-side sealing off (it holds no keys): files must be sealed here first.
-    case sealingNeeded
+    case sealingNeeded, ownerViaProxy
 
     /// Failures after which the next file would fail the same way: the queue pauses.
     public var pausesQueue: Bool {
@@ -35,7 +35,8 @@ public enum UploadFailure: Error, Equatable {
         case .notTailscaleRoute: return RouteGuard.routeMessage
         case .serverOutOfSpace: return "The server is out of space."
         case .uploadRejected: return "The server could not store this file."
-        case .sealingNeeded: return "Unlock the vault and connect to the server to load the sealing keys."
+        case .sealingNeeded: return "Unlock the vault and connect to the server to load the Mac’s sender key."
+        case .ownerViaProxy: return PairFailure.ownerViaProxy.message
         case .dateOutOfRange: return "This file's modification date is out of range (before 1677 or after 2262)."
         }
     }
@@ -56,10 +57,10 @@ public struct ServerClient {
             || after.st_mtimespec.tv_sec != before.st_mtimespec.tv_sec || after.st_mtimespec.tv_nsec != before.st_mtimespec.tv_nsec
     }
 
-    public func upload(file: URL, name: String, dir: String, server: ServerURL, token: String, keys: ServerKeys? = nil) async -> Result<String, UploadFailure> {
+    public func upload(file: URL, name: String, dir: String, server: ServerURL, token: String, sealer: InboxSealer? = nil) async -> Result<String, UploadFailure> {
         // H1: checked again for every file (the route can change after sleep); never falls back.
         guard route.allows(server) else { return .failure(.notTailscaleRoute) }
-        guard let keys else { return .failure(.sealingNeeded) }
+        guard let sealer else { return .failure(.sealingNeeded) }
         let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return .failure(.cantRead) }
         defer { close(fd) }
@@ -83,13 +84,6 @@ public struct ServerClient {
             meta = try Metadata(name: name, dir: dir, mtime: ns, mime: mime ?? "", rev: 1, size: Int64(before.st_size))
         } catch {
             return .failure(.badName)
-        }
-
-        let sealer: InboxSealer
-        do {
-            sealer = try keys.makeSealer()
-        } catch {
-            return .failure(.uploadRejected)
         }
 
         let sealedPath = pdir.path + "/sealed.inb"
@@ -186,7 +180,7 @@ public struct ServerClient {
         case .success(let r):
             switch r.status {
             case 200: return Self.parseIDs(r.data).map { .success($0) } ?? .failure(.unexpectedResponse)
-            default: return .failure(Self.inboxFailure(r.status))
+            default: return .failure(Self.inboxFailure(r.status, publicAddress: !server.isPrivate))
             }
         }
     }
@@ -201,7 +195,7 @@ public struct ServerClient {
                 guard let ids = Self.parseIDs(r.data) else { return .failure(.unexpectedResponse) }
                 return .success(InboxWait(ids: ids, arrived: r.headers["x-ndes-arrived"] == "1", supported: true))
             case 404: return .success(InboxWait(ids: [], arrived: false, supported: false))
-            default: return .failure(Self.inboxFailure(r.status))
+            default: return .failure(Self.inboxFailure(r.status, publicAddress: !server.isPrivate))
             }
         }
     }
@@ -216,8 +210,9 @@ public struct ServerClient {
         return await Transfer.exchange(request: req, body: nil, bodyCap: Self.listCap, timeout: timeout)
     }
 
-    static func inboxFailure(_ status: Int) -> UploadFailure {
+    static func inboxFailure(_ status: Int, publicAddress: Bool = false) -> UploadFailure {
         switch status {
+        case 403 where publicAddress: return .ownerViaProxy
         case 401, 403: return .tokenRejected
         case 429: return .rateLimited
         case 408, 500...599: return .serverError

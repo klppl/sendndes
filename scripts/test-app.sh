@@ -9,4 +9,4 @@ mkdir -p build/test-bin
 go build -trimpath -tags ndes_testkdf -o build/test-bin/ndes ./cmd/ndes
 go build -trimpath -o build/test-bin/ndesd ./cmd/ndesd
 cd app
-NDES_TEST_BIN="$(cd ../build/test-bin && pwd)" swift test "$@"
+NDES_TEST_BIN="$(cd ../build/test-bin && pwd)" swift test --scratch-path "${TMPDIR:-/tmp}/sendndes-test-app" -Xswiftc -DNDES_TESTVECTORS "$@"

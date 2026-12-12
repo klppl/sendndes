@@ -15,7 +15,7 @@ struct ConnectBox: View {
                 Banner(kind: .success, text: "Connected to \(model.serverURLText.replacingOccurrences(of: "https://", with: "")).")
             }
             FieldLabel(title: "Server address") {
-                TextField("Server address", text: $address, prompt: Text(verbatim: "https://inbox.example.com"))
+                TextField("Server address", text: $address, prompt: Text(verbatim: "https://inbox.your-tailnet.ts.net"))
                     .textFieldStyle(StickerFieldStyle(icon: "network")).labelsHidden().autocorrectionDisabled()
                     .onSubmit(start)
             }
@@ -27,8 +27,8 @@ struct ConnectBox: View {
                 HStack { ProgressView().controlSize(.small); Text("Asking the server…").label(.callout) }
             case .waitingForWindow:
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack { ProgressView().controlSize(.small); Text("Waiting for you to press Add a device on the server…").label(.callout, weight: .semibold) }
-                    Text("Open the server's web page and press Add a device. This Mac keeps asking for 5 minutes.")
+                    HStack { ProgressView().controlSize(.small); Text("Waiting for a Send and pull pairing window…").label(.callout, weight: .semibold) }
+                    Text("Open a Send and pull pairing window in the server’s admin page. This Mac keeps asking for 5 minutes.")
                         .label(.callout, weight: .medium).foregroundStyle(Theme.inkSoft)
                     Button("Cancel") { model.cancelConnect() }.buttonStyle(.chunkyQuietSmall)
                 }
@@ -38,7 +38,7 @@ struct ConnectBox: View {
                     Text(verbatim: code).font(.system(size: 40, weight: .heavy, design: .rounded)).monospacedDigit().foregroundStyle(Theme.ink)
                         .padding(.horizontal, 16).padding(.vertical, 6).sticker(radius: 14, shadow: 3)
                         .accessibilityLabel("Code " + code.filter(\.isNumber).map(String.init).joined(separator: " "))
-                    Text("Open the server's web page, press Add a device if it is closed, and press Approve next to this same code. Waiting up to 5 minutes…")
+                    Text("Open the server’s admin page and approve the request with this code. Waiting up to 5 minutes…")
                         .label(.callout, weight: .medium).foregroundStyle(Theme.inkSoft)
                     Button("Cancel") { model.cancelConnect() }.buttonStyle(.chunkyQuietSmall)
                 }

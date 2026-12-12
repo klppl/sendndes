@@ -14,7 +14,7 @@ public enum PairFailure: Error, Equatable {
     case denied, expired
     case notOffered    // a server without pairing (turned off, or an older version)
     case adminPage     // the address of the server's admin page, not the one for devices
-    case tokenRejected, notTailscaleRoute, randomUnavailable
+    case ownerViaProxy, tokenRejected, notTailscaleRoute, randomUnavailable
 
     public var message: String {
         switch self {
@@ -30,6 +30,7 @@ public enum PairFailure: Error, Equatable {
         case .adminPage: return "That looks like the server's admin page. Use the address the server shows for devices (port 8485, or your https address)."
         case .notTailscaleRoute: return RouteGuard.routeMessage
         case .randomUnavailable: return "Could not generate a pairing secret."
+        case .ownerViaProxy: return "Pulling and device management need a private or Tailscale address, or NDESD_OWNER_VIA_PROXY=1 on the server."
         case .tokenRejected: return "The server rejected this device's token. Connect again."
         }
     }
@@ -149,13 +150,17 @@ enum PairClient {
         }
     }
 
+    private static func ownerAuthFailure(_ status: Int, server: ServerURL) -> PairFailure {
+        status == 403 && !server.isPrivate ? .ownerViaProxy : .tokenRejected
+    }
+
     // MARK: Owner calls (a token with full access)
 
     static func pairingState(server: ServerURL, token: String, route: RouteGuard = RouteGuard()) async -> Result<PairingState, PairFailure> {
         switch await call(server, "GET", "/v1/pair/pending", token: token, route: route) {
         case .failure(let f): return .failure(f)
         case .success(let (status, data)):
-            if status == 401 || status == 403 { return .failure(.tokenRejected) }
+            if status == 401 || status == 403 { return .failure(ownerAuthFailure(status, server: server)) }
             guard status == 200, let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return .failure(status == 404 ? .notOffered : .unexpected) }
             let reqs: [PendingPair] = ((o["requests"] as? [[String: Any]]) ?? []).compactMap {
                 guard let id = $0["id"] as? String, isValidID(id), let l = $0["label"] as? String, let r = $0["role"] as? String, let c = $0["code"] as? String else { return nil }
@@ -169,8 +174,8 @@ enum PairClient {
         switch await call(server, method, path, token: token, json: json, route: route) {
         case .failure(let f): return .failure(f)
         case .success(let (status, _)):
-            if status == 200 { return .success(()) }
-            return .failure(status == 401 || status == 403 ? .tokenRejected : status == 404 ? .expired : .unexpected)
+            if status == 200 || status == 204 { return .success(()) }
+            return .failure(status == 401 || status == 403 ? ownerAuthFailure(status, server: server) : status == 404 ? .expired : .unexpected)
         }
     }
 
@@ -179,7 +184,7 @@ enum PairClient {
         case .failure(let f): return .failure(f)
         case .success(let (status, data)):
             guard status == 200, let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let list = o["devices"] as? [[String: Any]] else {
-                return .failure(status == 401 || status == 403 ? .tokenRejected : .unexpected)
+                return .failure(status == 401 || status == 403 ? ownerAuthFailure(status, server: server) : .unexpected)
             }
             return .success(list.compactMap { d in (d["label"] as? String).flatMap { l in (d["role"] as? String).map { DeviceEntry(label: l, role: $0) } } })
         }

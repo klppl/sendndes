@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 
 /// A private 0700 directory `<T>/sendndes-<pid>-<128-bit hex>/` holding one decrypted copy that is
 /// opened in another app. Removed on lock, quit, signals and (for dead processes) at next launch by
-/// `TokenFile.sweep`, which matches the same directory pattern.
+/// `PrivateDir.sweep`, which matches the same directory pattern.
 public final class PrivateDir {
     public let path: String
     let randomHex: String
@@ -12,8 +12,39 @@ public final class PrivateDir {
     private static let activeLock = NSLock()
     private static var active: [PrivateDir] = []
 
+    /// confstr(_CS_DARWIN_USER_TEMP_DIR): the per-user temp dir; $TMPDIR is ignored.
+    public static var userTempDir: String {
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        if confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 {
+            var s = String(cString: buf)
+            while s.count > 1 && s.hasSuffix("/") { s.removeLast() }
+            return s
+        }
+        return NSTemporaryDirectory()
+    }
+
+    /// At launch: remove `sendndes-<pid>-*` directories whose pid is gone.
+    /// lstat only, no following; a live instance's directory is never touched.
+    public static func sweep(base: String? = nil) {
+        let root = base ?? userTempDir
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: root) else { return }
+        for n in names where n.hasPrefix("sendndes-") {
+            let parts = n.split(separator: "-", omittingEmptySubsequences: false)
+            guard parts.count == 3, let pid = Int32(parts[1]), pid > 0 else { continue }
+            if kill(pid, 0) == 0 || errno != ESRCH { continue }
+            let dir = "\(root)/\(n)"
+            var st = stat()
+            guard lstat(dir, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == geteuid() else { continue }
+            for e in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] {
+                var es = stat()
+                if lstat("\(dir)/\(e)", &es) == 0, (es.st_mode & S_IFMT) != S_IFDIR { unlink("\(dir)/\(e)") }
+            }
+            rmdir(dir)
+        }
+    }
+
     public static func create(base: String? = nil) throws -> PrivateDir {
-        let root = base ?? TokenFile.userTempDir
+        let root = base ?? userTempDir
         var rnd = [UInt8](repeating: 0, count: 16)
         guard SecRandomCopyBytes(kSecRandomDefault, rnd.count, &rnd) == errSecSuccess else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)) }
         let randomHex = rnd.map { String(format: "%02x", $0) }.joined()

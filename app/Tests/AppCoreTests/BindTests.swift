@@ -85,7 +85,6 @@ final class BindTests: XCTestCase {
     func testBoundVaultUnlocksWithTheDeviceKeyAndKeepsItThroughPasswd() async throws {
         _ = try await bind()
         let cfg = try config()
-        XCTAssertEqual(cfg.version, 3)
         XCTAssertEqual(model.vaultBound, true)
         XCTAssertTrue(model.deviceKeyHere)
         XCTAssertEqual(env.deviceKeys.items.count, 1)
@@ -146,7 +145,6 @@ final class BindTests: XCTestCase {
         let set = await model.setPassphraseAfterRecovery(new: next, repeated: next, bindAgain: false)
         XCTAssertTrue(set, model.newPassphraseMessage ?? "nil")
         XCTAssertFalse(model.sessionFromRecoveryKey)
-        XCTAssertEqual(try config().version, 2)
         XCTAssertEqual(model.vaultBound, false)
         model.lock()
         await model.unlock(passphrase: next)
@@ -163,7 +161,6 @@ final class BindTests: XCTestCase {
         let set = await model.setPassphraseAfterRecovery(new: next, repeated: next, bindAgain: true)
         XCTAssertTrue(set)
         let cfg = try config()
-        XCTAssertEqual(cfg.version, 3, model.bindMessage ?? "nil")
         XCTAssertEqual(cfg.bindKID, oldKID)
         XCTAssertEqual(Array(env.deviceKeys.items.keys), [cfg.bindKID!], "the original binding's key is kept")
         model.lock()
@@ -175,11 +172,9 @@ final class BindTests: XCTestCase {
         _ = try await bind()
         var ok = await model.unbindFromThisMac(passphrase: "wrong")
         XCTAssertFalse(ok)
-        XCTAssertEqual(try config().version, 3)
         XCTAssertEqual(env.deviceKeys.items.count, 1)
         ok = await model.unbindFromThisMac(passphrase: passphrase)
         XCTAssertTrue(ok, model.bindMessage ?? "nil")
-        XCTAssertEqual(try config().version, 2)
         XCTAssertTrue(env.deviceKeys.items.isEmpty, "the key goes only after vault.json is unbound")
         XCTAssertEqual(model.vaultBound, false)
         model.lock()
@@ -232,50 +227,51 @@ final class BindTests: XCTestCase {
         XCTAssertNotNil(env.deviceKeys.items[kid])
     }
 
-    func testKDFUpgradeKeepsTheBinding() async throws {
-        // A v1 vault from the vectors, bound, then upgraded through the sheet.
-        let v1 = env.tmp + "/v1vault"
-        for d in ["", "/objects", "/inbox"] {
-            try FileManager.default.createDirectory(atPath: v1 + d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        }
-        try Data(contentsOf: KDFSessionTests.vectors.appendingPathComponent("vault/vault.json")).write(to: URL(fileURLWithPath: v1 + "/vault.json"))
-        try model.saveSettings(serverURL: "http://127.0.0.1:\(env.port)", token: nil, vaultPath: v1)
-        let pass = KDFSessionTests.v1Pass
-        let rk = String(decoding: runTool(env.helper, ["recovery-key", "--vault=\(v1)", "--passphrase-stdin"], stdin: pass + "\n").out, as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        await model.unlock(passphrase: pass)
-        XCTAssertEqual(model.lockState, .unlocked)
-        XCTAssertTrue(model.kdfUpgradeAvailable)
-        model.declineKDFUpgrade(dontAskAgain: false)
-        let ok = await model.bindToThisMac(passphrase: pass, recoveryKey: rk)
-        XCTAssertTrue(ok, model.bindMessage ?? "nil")
-        let kid = try VaultConfig.parse(Data(contentsOf: URL(fileURLWithPath: v1 + "/vault.json"))).bindKID
-        model.offerKDFUpgrade()
-        await model.upgradeKDF()
-        XCTAssertEqual(model.kdfUpgrade, .succeeded)
-        let after = try VaultConfig.parse(Data(contentsOf: URL(fileURLWithPath: v1 + "/vault.json")))
-        XCTAssertEqual(after.version, 3)
-        XCTAssertEqual(after.bindKID, kid)
-        XCTAssertNil(after.upgradeTarget(KDFParams.minimum))
-    }
-
-    /// Review: a recovery-key unlock reports a vault below the current cost, and a key typed with extra
-    /// spaces (past the key box's 128 bytes) still unlocks: the canonical form is stored.
-    func testRecoveryUnlockOfAV1VaultWithSpacedKey() async throws {
-        let v1 = env.tmp + "/v1vault"
-        for d in ["", "/objects", "/inbox"] {
-            try FileManager.default.createDirectory(atPath: v1 + d, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        }
-        try Data(contentsOf: KDFSessionTests.vectors.appendingPathComponent("vault/vault.json")).write(to: URL(fileURLWithPath: v1 + "/vault.json"))
-        try model.saveSettings(serverURL: "http://127.0.0.1:\(env.port)", token: nil, vaultPath: v1)
-        let rk = String(decoding: runTool(env.helper, ["recovery-key", "--vault=\(v1)", "--passphrase-stdin"], stdin: KDFSessionTests.v1Pass + "\n").out,
-                        as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    func testRecoveryUnlockWithSpacedKey() async throws {
+        let rk = recoveryKey()
         let spaced = rk.replacingOccurrences(of: "-", with: "   -   ")
         XCTAssertGreaterThan(spaced.utf8.count, VaultKeyBox.capacity)
         await model.unlock(recoveryKey: spaced)
         XCTAssertEqual(model.lockState, .unlocked, model.vaultMessage ?? "nil")
         XCTAssertEqual(model.keyBox.get(), rk)
-        XCTAssertTrue(model.kdfUpgradeAvailable, "a 64 MiB vault must not show as Strong")
+    }
+
+    func testSessionWritersRefuseAConfigReplacedAfterUnlock() async throws {
+        let recovery = recoveryKey()
+        await env.unlock()
+        let replacement = "vagabond-unshackle-emporium-acrobat"
+        let change = runTool(env.helper, ["passwd", "--vault=\(env.vault)", "--passphrase-stdin"],
+                             stdin: passphrase + "\n" + replacement + "\n")
+        XCTAssertEqual(change.status, 0)
+        let bytes = try vaultJSON()
+        let bound = await model.bindToThisMac(passphrase: passphrase, recoveryKey: recovery)
+        XCTAssertFalse(bound)
+        XCTAssertTrue(model.bindMessage?.contains("Lock and unlock") == true)
+        let changed = await model.changePassphrase(current: passphrase, new: "satchel-postage-exposure-macaw",
+                                                   repeated: "satchel-postage-exposure-macaw")
+        XCTAssertFalse(changed)
+        XCTAssertTrue(model.passphraseMessage?.contains("Lock and unlock") == true)
+        XCTAssertEqual(try vaultJSON(), bytes)
+        XCTAssertTrue(env.deviceKeys.items.isEmpty)
+    }
+
+    func testPassphraseWriterChecksPinAfterItStarts() async throws {
+        let configURL = URL(fileURLWithPath: env.vault + "/vault.json")
+        let original = try vaultJSON()
+        let replacement = "vagabond-unshackle-emporium-acrobat"
+        let change = runTool(env.helper, ["passwd", "--vault=\(env.vault)", "--passphrase-stdin"],
+                             stdin: passphrase + "\n" + replacement + "\n")
+        XCTAssertEqual(change.status, 0)
+        let updated = try vaultJSON()
+        try original.write(to: configURL, options: .atomic)
+        await env.unlock()
+        env.runner.beforeSpawn = { try? updated.write(to: configURL, options: .atomic) }
+        defer { env.runner.beforeSpawn = nil }
+        let changed = await model.changePassphrase(current: passphrase, new: "satchel-postage-exposure-macaw",
+                                                   repeated: "satchel-postage-exposure-macaw")
+        XCTAssertFalse(changed)
+        XCTAssertEqual(model.passphraseMessage, "The vault settings changed on disk. Lock and unlock the vault again.")
+        XCTAssertEqual(try vaultJSON(), updated)
     }
 
     func testDeviceSecretBoxWipes() {

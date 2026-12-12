@@ -1,56 +1,58 @@
 import CoreImage
 import Foundation
+import NdesCore
 
-/// What `ndes sender-config --json` produced for one phone: the secret payload for the QR code, the fingerprint
-/// to compare on the phone, and the line the server's tokens file needs. Held in memory only, for a minute.
+/// A short-lived QR code and its check value.
 public struct DevicePairing: Equatable, Sendable {
-    /// `ndes-sender1:` + base64url(JSON). Holds the upload token and k_auth: never shown as text, saved or copied.
     public let payload: String
     public let fingerprint: String
-    /// Only for the older flow that makes the token here (`upload <label> <sha256-hex>`); empty when the phone asks the server to pair.
-    public let tokenLine: String
     public let label: String
     public let server: String
     public let expires: Date
 }
 
-/// Reads the records of `ndes sender-config --json`: `payload`, `token-line`, then `end`, or one `error`.
+/// A sender registered in the vault, independently of server access.
+public struct VaultDevice: Decodable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let label: String
+    public let revoked: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id = "device_id"
+        case label, revoked
+    }
+}
+
+/// Reads the records of `ndes device add --json`.
 final class PairingAccumulator: @unchecked Sendable {
     private let lock = NSLock()
     private var payload: String?
-    private var fp: String?
-    private var line: String?
+    private var parsed: PairingPayload?
     private var ended = false
     private(set) var errorCode: String?
-    private var bad = false
 
     func feed(_ d: Data) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any], let type = o["type"] as? String else {
-            bad = true; return false
-        }
+        guard !ended, errorCode == nil,
+              let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any], let type = o["type"] as? String else { return false }
         switch type {
         case "payload":
-            guard let p = o["payload"] as? String, p.hasPrefix("ndes-sender1:") || p.hasPrefix("ndes-sender2:"), p.utf8.count < 4096,
-                  let f = o["fp"] as? String, f.count == 8, f.allSatisfy({ $0.isHexDigit && !$0.isUppercase }), payload == nil else { bad = true; return false }
-            payload = p; fp = f
-        case "token-line":
-            guard let l = o["line"] as? String, l.hasPrefix("upload "), line == nil else { bad = true; return false }
-            line = l
+            guard payload == nil, let p = o["payload"] as? String,
+                  let decoded = try? PairingPayload.parse(p), decoded.fingerprint == o["fp"] as? String,
+                  decoded.deviceID.hex == o["device_id"] as? String, decoded.label == o["label"] as? String else { return false }
+            payload = p
+            parsed = decoded
         case "end": ended = true
         case "error": errorCode = o["code"] as? String ?? "other"
-        default: bad = true; return false
+        default: return false
         }
         return true
     }
 
     func result(label: String, server: String, expires: Date) -> DevicePairing? {
         lock.lock(); defer { lock.unlock() }
-        guard !bad, ended, errorCode == nil, let p = payload, let f = fp else { return nil }
-        // A v1 payload (token made here) needs its token line; a v2 payload (pairing by approval) has none.
-        if p.hasPrefix("ndes-sender1:"), line == nil { return nil }
-        if p.hasPrefix("ndes-sender2:"), line != nil { return nil }
-        return DevicePairing(payload: p, fingerprint: f, tokenLine: line ?? "", label: label, server: server, expires: expires)
+        guard ended, errorCode == nil, let payload, let parsed, parsed.label == label, parsed.url == server else { return nil }
+        return DevicePairing(payload: payload, fingerprint: parsed.fingerprint, label: label, server: server, expires: expires)
     }
 }
 
