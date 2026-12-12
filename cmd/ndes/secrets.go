@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"crypto/subtle"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -148,11 +149,49 @@ func (a *app) confirmRecoveryKey(vk *[core.KeySize]byte) error {
 	return nil
 }
 
+// readDeviceSecret reads the device secret of a bound vault (SPEC 4.7) from
+// the first stdin line when --device-secret-stdin is set: canonical base64
+// of exactly 32 bytes. Every later secret then comes from stdin too. It does
+// nothing without the flag or when the secret has been read already.
+func (a *app) readDeviceSecret() error {
+	if !a.deviceSecretStdin || a.deviceSecret != nil {
+		return nil
+	}
+	a.passStdin = true
+	line, err := a.readSecret("")
+	if err != nil {
+		return err
+	}
+	b, err := base64.StdEncoding.Strict().DecodeString(line)
+	if err != nil || len(b) != core.DeviceSecretSize {
+		clear(b)
+		return fmt.Errorf("%w: --device-secret-stdin needs base64 of %d bytes", core.ErrMalformed, core.DeviceSecretSize)
+	}
+	a.deviceSecret = new(core.DeviceSecret)
+	copy(a.deviceSecret[:], b)
+	clear(b)
+	return nil
+}
+
+func (a *app) wipeDeviceSecret() {
+	if a.deviceSecret != nil {
+		clear(a.deviceSecret[:])
+		a.deviceSecret = nil
+	}
+}
+
+// errBoundHint explains what works for a bound vault without its device key.
+func errBoundHint(err error) error {
+	return fmt.Errorf("%w (the recovery key opens it anywhere: pass it to --vault-key-stdin, or set a new passphrase with `ndes passwd --unbind --vault-key-stdin`, which removes the binding)", err)
+}
+
 // unlock reads vault.json through the vault handle and unlocks it: with the
 // passphrase (never rewriting vault.json; an interactive unlock of a vault
-// below newVaultKDF gets a hint to run upgrade-kdf, SPEC 4.6), or with
-// --vault-key-stdin from the vault key in recovery-key form, which
-// runs no KDF (SPEC 4.3 recovery-key unlock).
+// below newVaultKDF gets a hint to run upgrade-kdf, SPEC 4.6), and for a
+// vault bound to a Mac with the device secret from --device-secret-stdin
+// (SPEC 4.7), or with --vault-key-stdin from the vault key in recovery-key
+// form, which runs no KDF and needs no device secret (SPEC 4.3 recovery-key
+// unlock).
 func (a *app) unlock(v *dirHandle) (*core.VaultKeys, error) {
 	data, err := v.readConfig()
 	if err != nil {
@@ -166,6 +205,9 @@ func (a *app) unlock(v *dirHandle) (*core.VaultKeys, error) {
 		return nil, err
 	}
 	a.config, a.configBytes = c, data
+	if err := a.readDeviceSecret(); err != nil {
+		return nil, err
+	}
 	if a.vaultKeyStdin {
 		a.passStdin = true // every later secret comes from stdin too
 		key, err := a.readSecret("")
@@ -174,12 +216,19 @@ func (a *app) unlock(v *dirHandle) (*core.VaultKeys, error) {
 		}
 		return core.UnlockWithRecoveryKey(c, key, nil)
 	}
+	if c.Bound() && a.deviceSecret == nil {
+		// Before asking for a passphrase that cannot work on its own.
+		return nil, errBoundHint(core.ErrDeviceBound)
+	}
 	pass, err := a.readSecret("Passphrase: ")
 	if err != nil {
 		return nil, err
 	}
-	keys, err := core.Unlock(c, pass)
+	keys, err := core.UnlockBound(c, pass, a.deviceSecret)
 	if err != nil {
+		if errors.Is(err, core.ErrDeviceBound) {
+			return nil, errBoundHint(err)
+		}
 		return nil, err
 	}
 	if a.interactive() && a.kdfUpgradeAvailable() {

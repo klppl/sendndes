@@ -9,7 +9,9 @@
 //	ndes ingest [--inbox <dir>]
 //	ndes pull --server <url> --token-file <file>
 //	ndes verify
-//	ndes passwd
+//	ndes passwd [--unbind]
+//	ndes bind --device-secret-stdin
+//	ndes unbind --device-secret-stdin
 //	ndes recover <vault-dir> [--force]
 //	ndes server-config
 //
@@ -48,12 +50,16 @@ commands:
   ingest [--inbox <dir>]                 move sealed inbox files into the vault
   pull --server <url> --token-file <f>   pull and ingest sealed files from a ndesd server
   verify                                 authenticate every file in the vault
-  passwd                                 change the passphrase
+  passwd [--unbind]                      change the passphrase (--unbind: of a vault bound
+                                         to a Mac, after unlocking with --vault-key-stdin)
   recover <vault-dir> [--force] [--unverified-key]
                                          rebuild vault.json from the recovery key
   recovery-key                           print the recovery key (needs the passphrase)
   upgrade-kdf                            raise vault.json's passphrase protection to
                                          Argon2id 1 GiB (older ndes versions can't read it)
+  bind --device-secret-stdin             bind vault.json to a device key (Mac app; stdin:
+                                         device key, passphrase, recovery key)
+  unbind --device-secret-stdin           remove the binding (stdin: device key, passphrase)
   server-config                          print the inbox server's inbox_pub and K_auth
   sender-config --server <https-url> --label <name> [--json]
                                          pair a phone: print a QR payload and the server tokens-file line
@@ -68,7 +74,11 @@ common flags:
   --vault <dir>             vault directory (default $NDES_VAULT, then .)
   --passphrase-stdin        read passphrases from stdin, one per line
   --vault-key-stdin         read the vault key (recovery-key form) from stdin
-                            instead of the passphrase; no KDF runs (Mac app)
+                            instead of the passphrase; no KDF runs (Mac app). The
+                            recovery key is the vault key, so this also opens a vault
+                            bound to another Mac
+  --device-secret-stdin     the first stdin line is the device key (base64, 32 bytes)
+                            of a vault bound to this Mac (Mac app; SPEC 4.7)
   --generate-passphrase    generate and show a new passphrase once (init, passwd, recover)
   --allow-weak-passphrase   bypass the strength check for a new passphrase (tests)
 `
@@ -91,6 +101,10 @@ type app struct {
 	// --vault-key-stdin: the first stdin line is the vault key (recovery-key
 	// form) instead of the passphrase, so no KDF runs (the Mac app's session).
 	vaultKeyStdin bool
+	// --device-secret-stdin: the first stdin line is the device secret of a
+	// device-bound vault (SPEC 4.7), read by readDeviceSecret.
+	deviceSecretStdin bool
+	deviceSecret      *core.DeviceSecret
 	// What unlock read and parsed.
 	config      *core.Config
 	configBytes []byte
@@ -118,6 +132,8 @@ func (a *app) run(args []string) int {
 		"pull":          a.cmdPull,
 		"verify":        a.cmdVerify,
 		"passwd":        a.cmdPasswd,
+		"bind":          a.cmdBind,
+		"unbind":        a.cmdUnbind,
 		"recover":       a.cmdRecover,
 		"recovery-key":  a.cmdRecoveryKey,
 		"upgrade-kdf":   a.cmdUpgradeKDF,
@@ -134,6 +150,7 @@ func (a *app) run(args []string) int {
 		fmt.Fprintf(a.stderr, "ndes: unknown command %q (see ndes help)\n", name)
 		return 1
 	}
+	defer a.wipeDeviceSecret()
 	if err := cmd(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(a.stdout, usage)
@@ -160,6 +177,7 @@ func (a *app) flags(name string, withVault, newPass bool) *flag.FlagSet {
 	if withVault {
 		fs.StringVar(&a.vault, "vault", "", "vault directory")
 		fs.BoolVar(&a.vaultKeyStdin, "vault-key-stdin", false, "read the vault key instead of the passphrase from stdin")
+		fs.BoolVar(&a.deviceSecretStdin, "device-secret-stdin", false, "read the device key of a bound vault from stdin first")
 	}
 	fs.BoolVar(&a.passStdin, "passphrase-stdin", false, "read passphrases from stdin")
 	if newPass {

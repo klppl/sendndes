@@ -105,6 +105,9 @@ func (a *app) cmdUpgradeKDF(args []string) (retErr error) {
 		return err
 	}
 	defer v.Close()
+	if err := a.readDeviceSecret(); err != nil {
+		return err
+	}
 	pass, err := a.readSecret("Passphrase: ")
 	if err != nil {
 		return err
@@ -125,21 +128,22 @@ func (a *app) cmdUpgradeKDF(args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
-	keys, err := core.Unlock(c, pass)
+	keys, err := core.UnlockBound(c, pass, a.deviceSecret)
 	if err != nil {
+		if errors.Is(err, core.ErrDeviceBound) {
+			return errBoundHint(err)
+		}
 		return err
 	}
 	defer keys.Wipe()
 	target, need := core.UpgradeTarget(c, newVaultKDF)
 	if need {
-		if err := upgradeConfig(v, data, target, pass, keys); err != nil {
-			if errors.Is(err, errConfigChanged) {
-				return fmt.Errorf("%w; nothing written, run upgrade-kdf again", err)
-			}
-			if errors.Is(err, unix.EROFS) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
-				return fmt.Errorf("the vault is read-only (%w); nothing written", err)
-			}
-			return fmt.Errorf("%w; vault.json is unchanged", err)
+		// A bound vault stays bound (SPEC 4.7).
+		err := rewriteConfig(v, data, func() ([]byte, error) {
+			return core.UpgradeVaultKey(keys, pass, c, target, a.deviceSecret)
+		})
+		if err != nil {
+			return rewriteErr("upgrade-kdf", err)
 		}
 	} else {
 		target = c.KDF
@@ -158,7 +162,8 @@ func (a *app) cmdUpgradeKDF(args []string) (retErr error) {
 	return err
 }
 
-// upgradeErrCode is jsonErrCode plus the upgrade's own failures.
+// upgradeErrCode is jsonErrCode plus the failures of a vault.json rewrite
+// (upgrade-kdf, bind, unbind).
 func upgradeErrCode(err error) string {
 	switch {
 	case errors.Is(err, errConfigChanged):
@@ -169,16 +174,18 @@ func upgradeErrCode(err error) string {
 	return jsonErrCode(err)
 }
 
-// upgradeConfig replaces vault.json like passwd does (SPEC 4.4). The caller
-// holds the vault lock. Argon2id runs before the temp file exists (so a kill
-// or an out-of-memory during the minutes-long worst case leaves nothing
-// behind): WrapVaultKey derives the new KEK once and checks the new bytes
-// open with it to the same VK and inbox_pub. The temp file is then written,
-// fsynced, read back and compared byte for byte with those checked bytes,
-// vault.json is re-read to check it is still the file unlocked, and one
-// rename replaces it. A signal before the rename removes the temp file and
-// leaves vault.json as it was; after it, the new file is complete.
-func upgradeConfig(v *dirHandle, read []byte, target core.KDFParams, pass string, keys *core.VaultKeys) error {
+// rewriteConfig replaces vault.json like passwd does (SPEC 4.4), for
+// upgrade-kdf (SPEC 4.6), bind and unbind (SPEC 4.7). The caller holds the
+// vault lock and read the bytes read. Argon2id runs in build, before the
+// temp file exists (so a kill or an out-of-memory during the minutes-long
+// worst case leaves nothing behind): build derives the new KEK once and
+// checks the new bytes open with it to the same VK and inbox_pub. The temp
+// file is then written, fsynced, read back and compared byte for byte with
+// those checked bytes, vault.json is re-read to check it is still the file
+// unlocked, and one rename replaces it. A signal before the rename removes
+// the temp file and leaves vault.json as it was; after it, the new file is
+// complete.
+func rewriteConfig(v *dirHandle, read []byte, build func() ([]byte, error)) error {
 	still := unchangedSince(v, read)
 	if err := still(); err != nil {
 		return err
@@ -188,7 +195,7 @@ func upgradeConfig(v *dirHandle, read []byte, target core.KDFParams, pass string
 		return err
 	}
 	sweepStaleTemps(v)
-	data, err := core.WrapVaultKey(keys, pass, target)
+	data, err := build()
 	if err != nil {
 		return err
 	}

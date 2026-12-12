@@ -74,6 +74,9 @@ func jsonErrCode(err error) string {
 	switch {
 	case errors.Is(err, core.ErrWrongPassphrase):
 		return "wrong-passphrase"
+	case errors.Is(err, core.ErrDeviceBound):
+		// Before ErrUnsupported: the app says "bound to another Mac" (SPEC 4.7).
+		return "device-bound"
 	case errors.Is(err, errNotAVault), errors.Is(err, os.ErrNotExist):
 		return "not-a-vault"
 	case errors.Is(err, errSourceChanged):

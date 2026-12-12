@@ -1,0 +1,227 @@
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/klppl/sendndes/core"
+)
+
+// SPEC 4.7: binding vault.json to a device secret (bind, unbind, passwd
+// --unbind, --device-secret-stdin).
+
+func secretLine(s *core.DeviceSecret) string {
+	return base64.StdEncoding.EncodeToString(s[:]) + "\n"
+}
+
+func (v *testVault) bind(secret *core.DeviceSecret, rk string, flags ...string) result {
+	v.t.Helper()
+	return ndes(v.t, secretLine(secret)+pw+rk+"\n",
+		append([]string{"bind", "--vault", v.dir, "--device-secret-stdin"}, flags...)...)
+}
+
+func (v *testVault) config() []byte {
+	return mustRead(v.t, filepath.Join(v.dir, "vault.json"))
+}
+
+func boundVault(t *testing.T) (*testVault, *core.DeviceSecret) {
+	t.Helper()
+	v := newVault(t)
+	s := core.NewDeviceSecret()
+	ok(t, v.bind(s, v.recoveryKey))
+	c := parseVault(t, v.dir)
+	if !c.Bound() || c.KID != s.KID() || c.KDF != testKDF {
+		t.Fatalf("bind wrote v%d %+v", c.V, c.KDF)
+	}
+	noTemps(t, v.dir)
+	return v, s
+}
+
+func TestBindNeedsTheRecoveryKey(t *testing.T) {
+	v := newVault(t)
+	before := v.config()
+	other := newVault(t)
+	s := core.NewDeviceSecret()
+
+	r := fails(t, v.bind(s, other.recoveryKey, "--json"))
+	if !strings.Contains(r.stdout, `"code":"wrong-recovery-key"`) {
+		t.Fatalf("another vault's key: %s", r.stdout)
+	}
+	typo := []byte(v.recoveryKey)
+	typo[0] ^= 'A' ^ 'B'
+	if typo[0] == v.recoveryKey[0] {
+		t.Fatal("no typo")
+	}
+	r = fails(t, v.bind(s, string(typo), "--json"))
+	if !strings.Contains(r.stdout, `"code":"recovery-typo"`) {
+		t.Fatalf("typo: %s", r.stdout)
+	}
+	r = fails(t, ndes(t, secretLine(s)+"wrong passphrase\n"+v.recoveryKey+"\n", "bind", "--vault", v.dir, "--device-secret-stdin", "--json"))
+	if !strings.Contains(r.stdout, `"code":"wrong-passphrase"`) {
+		t.Fatalf("wrong passphrase: %s", r.stdout)
+	}
+	fails(t, ndes(t, pw+v.recoveryKey+"\n", "bind", "--vault", v.dir, "--passphrase-stdin"))
+	fails(t, ndes(t, "notbase64\n"+pw+v.recoveryKey+"\n", "bind", "--vault", v.dir, "--device-secret-stdin"))
+	if !bytes.Equal(before, v.config()) {
+		t.Fatal("a refused bind changed vault.json")
+	}
+	noTemps(t, v.dir)
+}
+
+func TestBoundVaultUnlock(t *testing.T) {
+	v, s := boundVault(t)
+	before := v.config()
+	other := core.NewDeviceSecret()
+
+	// The passphrase alone: refused before any prompt or KDF, with a hint.
+	r := fails(t, v.run("ls"))
+	if !strings.Contains(r.stderr, "bound to a Mac") || !strings.Contains(r.stderr, "recovery key") {
+		t.Fatalf("message: %s", r.stderr)
+	}
+	r = fails(t, ndes(t, pw, "recovery-key", "--json", "--vault", v.dir, "--passphrase-stdin"))
+	if !strings.Contains(r.stdout, `"code":"device-bound"`) {
+		t.Fatalf("json code: %s", r.stdout)
+	}
+	r = fails(t, ndes(t, secretLine(other)+pw, "recovery-key", "--json", "--vault", v.dir, "--device-secret-stdin"))
+	if !strings.Contains(r.stdout, `"code":"device-bound"`) {
+		t.Fatalf("other secret: %s", r.stdout)
+	}
+	r = fails(t, ndes(t, secretLine(s)+"wrong passphrase\n", "recovery-key", "--json", "--vault", v.dir, "--device-secret-stdin"))
+	if !strings.Contains(r.stdout, `"code":"wrong-passphrase"`) {
+		t.Fatalf("wrong passphrase: %s", r.stdout)
+	}
+	// Passphrase and device secret: the session unlock.
+	r = ok(t, ndes(t, secretLine(s)+pw, "recovery-key", "--json", "--vault", v.dir, "--device-secret-stdin"))
+	if !strings.Contains(r.stdout, v.recoveryKey) {
+		t.Fatalf("session unlock: %s", r.stdout)
+	}
+	// The recovery key (= the session key) needs no device secret.
+	ok(t, ndes(t, v.recoveryKey+"\n", "ls", "--vault", v.dir, "--vault-key-stdin"))
+	// An unbound vault ignores a device secret.
+	u := newVault(t)
+	ok(t, ndes(t, secretLine(s)+pw, "ls", "--vault", u.dir, "--device-secret-stdin"))
+	if !bytes.Equal(before, v.config()) {
+		t.Fatal("unlocking rewrote vault.json")
+	}
+}
+
+func TestBoundPasswdAndUpgradeKeepTheBinding(t *testing.T) {
+	v, s := boundVault(t)
+	vk := mustVK(t, v)
+	const next = "snowplow-canary-ivory-pancreas"
+	ok(t, ndes(t, secretLine(s)+pw+next+"\n", "passwd", "--vault", v.dir, "--device-secret-stdin"))
+	c := parseVault(t, v.dir)
+	if !c.Bound() || c.KID != s.KID() || c.KDF != testKDF {
+		t.Fatalf("passwd wrote v%d", c.V)
+	}
+	boundUnlocksTo(t, v.dir, next, s, vk)
+
+	// upgrade-kdf raises the cost and keeps the binding.
+	r := ok(t, ndesIn(t, secretLine(s)+next+"\n", []runOpt{withEnv("NDES_TEST_KDF_MKIB=98304")},
+		"upgrade-kdf", "--vault", v.dir, "--device-secret-stdin", "--json"))
+	c = parseVault(t, v.dir)
+	if !strings.Contains(r.stdout, `"upgraded":true`) || !c.Bound() || c.KID != s.KID() || c.KDF.MKiB != 98304 {
+		t.Fatalf("upgrade: %s, v%d %+v", r.stdout, c.V, c.KDF)
+	}
+	boundUnlocksTo(t, v.dir, next, s, vk)
+	r = fails(t, ndes(t, next+"\n", "upgrade-kdf", "--vault", v.dir, "--passphrase-stdin", "--json"))
+	if !strings.Contains(r.stdout, `"code":"device-bound"`) {
+		t.Fatalf("upgrade without the secret: %s", r.stdout)
+	}
+	noTemps(t, v.dir)
+}
+
+// TestRecoveryOnAnotherMac: without the device secret, the recovery key opens
+// the vault and passwd --unbind sets a passphrase that works alone.
+func TestRecoveryOnAnotherMac(t *testing.T) {
+	v, _ := boundVault(t)
+	vk := mustVK(t, v)
+	before := v.config()
+	const next = "snowplow-canary-ivory-pancreas"
+	r := fails(t, ndes(t, v.recoveryKey+"\n"+next+"\n", "passwd", "--vault", v.dir, "--vault-key-stdin"))
+	if !strings.Contains(r.stderr, "--unbind") {
+		t.Fatalf("hint: %s", r.stderr)
+	}
+	if !bytes.Equal(before, v.config()) {
+		t.Fatal("refused passwd changed vault.json")
+	}
+	ok(t, ndes(t, v.recoveryKey+"\n"+next+"\n", "passwd", "--vault", v.dir, "--vault-key-stdin", "--unbind"))
+	c := parseVault(t, v.dir)
+	if c.V != 2 || c.Bound() || c.KDF != testKDF {
+		t.Fatalf("passwd --unbind wrote v%d %+v", c.V, c.KDF)
+	}
+	unlocksTo(t, v.dir, next, vk)
+	// Binding again on "this" Mac, with a new secret.
+	v.pass = next + "\n"
+	s2 := core.NewDeviceSecret()
+	ok(t, ndes(t, secretLine(s2)+next+"\n"+v.recoveryKey+"\n", "bind", "--vault", v.dir, "--device-secret-stdin"))
+	if c := parseVault(t, v.dir); c.KID != s2.KID() {
+		t.Fatal("not bound to the new secret")
+	}
+}
+
+func TestUnbindAndRebind(t *testing.T) {
+	v, s := boundVault(t)
+	vk := mustVK(t, v)
+	other := core.NewDeviceSecret()
+
+	// Binding again: same secret is a no-op, another one is refused.
+	before := v.config()
+	r := ok(t, v.bind(s, v.recoveryKey, "--json"))
+	if !strings.Contains(r.stdout, `"changed":false`) || !bytes.Equal(before, v.config()) {
+		t.Fatalf("rebind to the same secret: %s", r.stdout)
+	}
+	r = fails(t, v.bind(other, v.recoveryKey, "--json"))
+	if !strings.Contains(r.stdout, `"code":"bound-elsewhere"`) || !bytes.Equal(before, v.config()) {
+		t.Fatalf("bind to another secret: %s", r.stdout)
+	}
+
+	// unbind needs the right secret and passphrase.
+	r = fails(t, ndes(t, secretLine(other)+pw, "unbind", "--vault", v.dir, "--device-secret-stdin", "--json"))
+	if !strings.Contains(r.stdout, `"code":"device-bound"`) {
+		t.Fatalf("unbind with another secret: %s", r.stdout)
+	}
+	fails(t, ndes(t, secretLine(s)+"wrong passphrase\n", "unbind", "--vault", v.dir, "--device-secret-stdin"))
+	fails(t, ndes(t, v.recoveryKey+"\n", "unbind", "--vault", v.dir, "--vault-key-stdin"))
+	if !bytes.Equal(before, v.config()) {
+		t.Fatal("refused unbind changed vault.json")
+	}
+	r = ok(t, ndes(t, secretLine(s)+pw, "unbind", "--vault", v.dir, "--device-secret-stdin", "--json"))
+	c := parseVault(t, v.dir)
+	if !strings.Contains(r.stdout, `"bound":false`) || c.V != 2 || c.Bound() || c.KDF != testKDF {
+		t.Fatalf("unbind: %s v%d", r.stdout, c.V)
+	}
+	unlocksTo(t, v.dir, strings.TrimSuffix(pw, "\n"), vk)
+	ok(t, v.run("ls"))
+	// Unbinding an unbound vault changes nothing.
+	before = v.config()
+	r = ok(t, ndes(t, secretLine(s)+pw, "unbind", "--vault", v.dir, "--device-secret-stdin", "--json"))
+	if !strings.Contains(r.stdout, `"changed":false`) || !bytes.Equal(before, v.config()) {
+		t.Fatalf("second unbind: %s", r.stdout)
+	}
+	noTemps(t, v.dir)
+}
+
+func mustVK(t *testing.T, v *testVault) [core.KeySize]byte {
+	t.Helper()
+	vk, err := core.DecodeRecoveryKey(v.recoveryKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return vk
+}
+
+func boundUnlocksTo(t *testing.T, dir, pass string, s *core.DeviceSecret, vk [core.KeySize]byte) {
+	t.Helper()
+	k, err := core.UnlockBound(parseVault(t, dir), pass, s)
+	if err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+	defer k.Wipe()
+	if k.VK != vk {
+		t.Fatal("vault.json unlocks to another VK")
+	}
+}

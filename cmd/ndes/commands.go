@@ -134,7 +134,7 @@ func (a *app) cmdInit(args []string) (retErr error) {
 		}
 		h.Close()
 	}
-	check := configChecker(pass, keys)
+	check := configChecker(pass, nil, keys)
 	err = writeAt(vd, core.ConfigFile, writeOpts{check: func(r *os.File) error {
 		if initTestHook != nil {
 			if err := initTestHook(); err != nil {
@@ -250,7 +250,7 @@ func (a *app) openVault(dir string) (*dirHandle, error) {
 // configChecker returns a writeAt check that reads the temp vault.json back
 // through the directory handle, unlocks it with pass and requires the
 // expected VK (SPEC 4.4).
-func configChecker(pass string, want *core.VaultKeys) func(*os.File) error {
+func configChecker(pass string, secret *core.DeviceSecret, want *core.VaultKeys) func(*os.File) error {
 	return func(r *os.File) error {
 		data, err := io.ReadAll(io.LimitReader(r, maxConfigSize+1))
 		if err != nil {
@@ -263,7 +263,7 @@ func configChecker(pass string, want *core.VaultKeys) func(*os.File) error {
 		if err != nil {
 			return err
 		}
-		got, err := core.Unlock(c, pass)
+		got, err := core.UnlockBound(c, pass, secret)
 		if err != nil {
 			return fmt.Errorf("written vault.json does not unlock: %w", err)
 		}
@@ -887,6 +887,7 @@ func (a *app) cmdVerify(args []string) error {
 
 func (a *app) cmdPasswd(args []string) error {
 	fs := a.flags("passwd", true, true)
+	unbind := fs.Bool("unbind", false, "write the new vault.json unbound (a vault bound to a Mac, opened with the recovery key)")
 	if _, err := parse(fs, args, 0, 0); err != nil {
 		return err
 	}
@@ -906,7 +907,22 @@ func (a *app) cmdPasswd(args []string) error {
 	}
 	// The new file keeps the old one's version and cost (SPEC 4.4): raising
 	// the cost is upgrade-kdf's job, and needs the user's say-so (SPEC 4.6).
-	data, err := core.RewrapKeepingCost(keys, pass, a.config)
+	// A bound vault stays bound, which needs its device secret; without it
+	// (opened with the recovery key on another Mac) only --unbind writes it,
+	// as version 2 at the same cost (SPEC 4.7).
+	var data []byte
+	var secret *core.DeviceSecret
+	switch {
+	case a.config.Bound() && *unbind:
+		data, err = core.UnbindVaultKey(keys, pass, a.config)
+	case a.config.Bound():
+		if data, err = core.RewrapKeepingCost(keys, pass, a.config, a.deviceSecret); errors.Is(err, core.ErrDeviceBound) {
+			return fmt.Errorf("%w; passphrase not changed (pass --unbind to set a new passphrase that works without that Mac)", err)
+		}
+		secret = a.deviceSecret
+	default:
+		data, err = core.RewrapKeepingCost(keys, pass, a.config, nil)
+	}
 	if err != nil {
 		return err
 	}
@@ -922,7 +938,7 @@ func (a *app) cmdPasswd(args []string) error {
 	if err := a.showGeneratedPassphrase(pass, false); err != nil {
 		return err
 	}
-	if err := replaceConfigIfUnchanged(v, data, pass, keys, a.configBytes); err != nil {
+	if err := replaceConfigIfUnchanged(v, data, pass, secret, keys, a.configBytes); err != nil {
 		if errors.Is(err, errConfigChanged) {
 			return fmt.Errorf("%w; passphrase not changed, run passwd again", err)
 		}
@@ -935,14 +951,14 @@ func (a *app) cmdPasswd(args []string) error {
 // replaceConfig writes vault.json through a temp file that is read back and
 // unlocked before it replaces the old one. No backup is kept (SPEC 4.4).
 func replaceConfig(v *dirHandle, data []byte, pass string, keys *core.VaultKeys) error {
-	return replaceConfigIfUnchanged(v, data, pass, keys, nil)
+	return replaceConfigIfUnchanged(v, data, pass, nil, keys, nil)
 }
 
 // replaceConfigIfUnchanged is replaceConfig that, when read is not nil, also
 // refuses (errConfigChanged) if vault.json is no longer those bytes just
 // before the rename.
-func replaceConfigIfUnchanged(v *dirHandle, data []byte, pass string, keys *core.VaultKeys, read []byte) error {
-	opts := writeOpts{overwrite: true, check: configChecker(pass, keys)}
+func replaceConfigIfUnchanged(v *dirHandle, data []byte, pass string, secret *core.DeviceSecret, keys *core.VaultKeys, read []byte) error {
+	opts := writeOpts{overwrite: true, check: configChecker(pass, secret, keys)}
 	if read != nil {
 		opts.beforeRename = unchangedSince(v, read)
 	}
