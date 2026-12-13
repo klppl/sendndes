@@ -25,9 +25,16 @@ public final class ReaderModel {
         hasKey = keys.hasKey()
     }
 
+    /// One reader per pairing: it keeps the vault's state from the last listing, which opening a file still
+    /// waiting in the inbox needs.
+    private var cachedReader: (server: String, token: String, reader: VaultReader)?
+
     private func reader() -> (VaultReader, Pairing)? {
         guard let p = pairing() else { return nil }
-        return (VaultReader(transport: HTTPReaderTransport(server: p.server, token: p.token)), p)
+        if let c = cachedReader, c.server == p.server.canonical, c.token == p.token { return (c.reader, p) }
+        let r = VaultReader(transport: HTTPReaderTransport(server: p.server, token: p.token))
+        cachedReader = (p.server.canonical, p.token, r)
+        return (r, p)
     }
 
     /// A scanned `ndes-reader1:` code: collect the key from the server, keep it, open the vault.
@@ -82,7 +89,7 @@ public final class ReaderModel {
             let l = try await reader.list(v)
             guard gen == generation else { return }
             listing = l
-            message = l.unreadable > 0 ? "\(l.unreadable) file(s) on the server did not open with this key." : nil
+            message = l.unreadable > 0 ? "\(l.unreadable) file(s) on the server did not open with this key. If a phone was paired again, files it sent before can't be read." : nil
         } catch let f as ReaderFailure {
             if gen == generation { message = f.message }
         } catch {
@@ -105,6 +112,8 @@ public final class ReaderModel {
     /// Drops the key from memory and the list. Called on going to the background.
     public func lock() {
         generation += 1
+        cachedReader?.reader.dropCache()
+        cachedReader = nil
         vault = nil
         listing = nil
         busy = false

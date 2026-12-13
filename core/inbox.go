@@ -398,3 +398,21 @@ func ObjectHeaderSize(fixed []byte) (int64, error) {
 
 // ObjectFixedHeaderSize is the part of an object header before meta_blob (SPEC 5.1).
 const ObjectFixedHeaderSize = objectFixedHeader
+
+// InboxHeaderSize is ObjectHeaderSize for an inbox file: 74 + meta_len (SPEC 6.1).
+func InboxHeaderSize(fixed []byte) (int64, error) {
+	if len(fixed) < inboxFixedHeader {
+		return 0, fmt.Errorf("%w: file ends early", ErrMalformed)
+	}
+	if _, err := checkPrefix(fixed, KindInbox); err != nil {
+		return 0, err
+	}
+	n := binary.BigEndian.Uint32(fixed[70:74])
+	if !validMetaLen(n) {
+		return 0, fmt.Errorf("%w: meta_len %d", ErrMalformed, n)
+	}
+	return inboxFixedHeader + int64(n), nil
+}
+
+// InboxFixedHeaderSize is the part of an inbox file header before meta_blob (SPEC 6.1).
+const InboxFixedHeaderSize = inboxFixedHeader

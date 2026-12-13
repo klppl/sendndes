@@ -93,6 +93,10 @@ private struct FolderView: View {
     var body: some View {
         List {
             if let m = model.reader.message { Text(verbatim: m).font(.callout).foregroundStyle(Theme.tomatoText) }
+            if dir.isEmpty, listing.pending > 0 {
+                Text("\(listing.pending) file(s) are still in the server's inbox. You can open them here; they move into the vault the next time your Mac is unlocked.")
+                    .font(.caption).foregroundStyle(Theme.inkSoft)
+            }
             ForEach(subfolders, id: \.self) { f in
                 NavigationLink {
                     FolderView(model: model, listing: listing, dir: dir.isEmpty ? f : dir + "/" + f)
@@ -106,6 +110,9 @@ private struct FolderView: View {
                         Label(e.name, systemImage: FileKind(entry: e).icon).lineLimit(1)
                         Text(verbatim: ByteCountFormatter.string(fromByteCount: e.size, countStyle: .file) + " · " + e.mtime.formatted(date: .abbreviated, time: .omitted))
                             .font(.caption).foregroundStyle(Theme.inkSoft)
+                        if e.pending {
+                            Label("Waiting for your Mac", systemImage: "tray.and.arrow.down").font(.caption2).foregroundStyle(Theme.inkSoft)
+                        }
                     }
                 }
             }

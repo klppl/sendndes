@@ -231,6 +231,13 @@ func (s *inboxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// canReadInbox: list and fetch inbox files. A pulling token may; in storage mode vault so may a reader device
+// (SPEC 8.1), which holds the vault key and so can open the files still waiting for the Mac, and show them
+// before they reach the vault copy. Only a pulling token may delete them.
+func (s *inboxServer) canReadInbox(role tokenRole) bool {
+	return role.canPull() || (s.vault != nil && role.canReadVault())
+}
+
 func (s *inboxServer) serve(w http.ResponseWriter, r *http.Request, releaseSlot func()) {
 	// Nothing here may be cached by a proxy (an authenticated GET must never be served to someone else).
 	w.Header().Set("Cache-Control", "no-store")
@@ -301,7 +308,7 @@ func (s *inboxServer) serve(w http.ResponseWriter, r *http.Request, releaseSlot 
 		// to PUT /inbox/{id}.
 		switch r.Method {
 		case http.MethodGet:
-			if !role.canPull() {
+			if !s.canReadInbox(role) {
 				forbidden(w)
 				return
 			}
@@ -318,7 +325,7 @@ func (s *inboxServer) serve(w http.ResponseWriter, r *http.Request, releaseSlot 
 		}
 		switch r.Method {
 		case http.MethodGet:
-			if !role.canPull() {
+			if !s.canReadInbox(role) {
 				forbidden(w)
 				return
 			}

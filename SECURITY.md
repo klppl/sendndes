@@ -74,6 +74,8 @@ A phone reads only after you allow it (Mac app: Settings > Devices > "Can read t
 
 **A phone with the vault key can read the whole vault**, like the recovery key. Someone who has the phone and its passcode can too. Unticking "Can read the vault" stops the server from serving the phone, but does not take back the key; "Forget the vault key" on the phone deletes it there. If a reader phone is lost, untick it, remove its server token, and treat the vault key as exposed: only a new vault replaces it.
 
+A reader also sees files still waiting in the server's inbox, decrypted on the phone with the same key, so a photo sent from the phone shows up before the Mac has brought it into the vault. Readers can't delete inbox files.
+
 By default reading works only over Tailscale or your own network (vault routes are owner routes, SPEC §8).
 
 ## In scope

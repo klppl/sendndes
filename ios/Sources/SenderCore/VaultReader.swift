@@ -86,8 +86,13 @@ public struct ReaderEntry: Identifiable, Hashable, Sendable {
     public let mtime: Date
     let storedSize: Int64
     let header: Data
+    /// Still in the server's inbox, waiting for the owner's Mac to bring it into the vault (`path` is
+    /// "<id>.inb"). `name` and `dir` are as the vault will show them (under the sending device's label).
+    public var pending = false
+    /// The device that sent a pending file.
+    public var sender: String?
 
-    public static func == (a: ReaderEntry, b: ReaderEntry) -> Bool { a.fileID == b.fileID && a.storedSize == b.storedSize }
+    public static func == (a: ReaderEntry, b: ReaderEntry) -> Bool { a.fileID == b.fileID && a.storedSize == b.storedSize && a.pending == b.pending }
     public func hash(into h: inout Hasher) { h.combine(fileID) }
 }
 
@@ -95,6 +100,22 @@ public struct ReaderListing: Sendable {
     public var entries: [ReaderEntry] = []
     /// Objects whose header did not open with this key (damaged, or not from this vault).
     public var unreadable = 0
+    /// Files waiting in the inbox (also in `entries`, marked `pending`).
+    public var pending: Int { entries.filter(\.pending).count }
+}
+
+/// The header of a file, reporting the whole file's length: opening a file only reads its header.
+final class HeaderOnlyInput: NdesInput {
+    private let data: Data
+    private var offset = 0
+    private let total: Int64
+    init(_ data: Data, total: Int64) { self.data = data; self.total = total }
+    func read(upTo count: Int) throws -> Data {
+        let n = min(count, data.count - offset)
+        defer { offset += n }
+        return data.subdata(in: data.startIndex + offset..<data.startIndex + offset + n)
+    }
+    func totalLength() throws -> Int64 { total }
 }
 
 /// Reads the server's copy of the vault with the vault key (SPEC 8.1). Nothing it decrypts touches the disk.
@@ -107,6 +128,11 @@ public final class VaultReader: @unchecked Sendable {
     public static let chunksPerRequest: Int64 = 16
 
     private let transport: ReaderTransport
+    private let lock = NSLock()
+    /// The vault's state from the last listing: opening an inbox file needs it (the sender's device record).
+    private var state = VaultState()
+    /// The last pending file decrypted, so a player asking for ranges of it does not download it again.
+    private var pendingCache: (id: FileID, data: Data)?
 
     public init(transport: ReaderTransport) { self.transport = transport }
 
@@ -145,6 +171,8 @@ public final class VaultReader: @unchecked Sendable {
         let config: String?
         let records: [Blob]
         let objects: [Object]
+        /// Older servers send none.
+        let inbox: [Object]?
     }
 
     /// Lists the vault: every object whose header opens with `vault` and that no tombstone deletes.
@@ -152,11 +180,13 @@ public final class VaultReader: @unchecked Sendable {
         let (status, body) = try await transport.get("/v1/vault/index", range: nil, limit: Self.indexLimit)
         try Self.check(status)
         guard let idx = try? JSONDecoder().decode(Index.self, from: body), idx.objects.count <= Self.maxObjects,
-              idx.records.count <= Self.maxObjects else { throw ReaderFailure.unexpected }
-        return Self.listing(idx, vault: vault)
+              idx.records.count <= Self.maxObjects, (idx.inbox?.count ?? 0) <= Self.maxObjects else { throw ReaderFailure.unexpected }
+        let (listing, state) = Self.listing(idx, vault: vault)
+        setState(state)
+        return listing
     }
 
-    static func listing(_ idx: Index, vault: Vault) -> ReaderListing {
+    static func listing(_ idx: Index, vault: Vault) -> (ReaderListing, VaultState) {
         let candidates = idx.records.compactMap { r -> RecoveryCandidate? in
             guard let d = Data(base64Encoded: r.data) else { return nil }
             return RecoveryCandidate(path: r.path) { DataInput(d) }
@@ -175,8 +205,57 @@ public final class VaultReader: @unchecked Sendable {
                                            mtime: Date(timeIntervalSince1970: TimeInterval(m.mtime / 1_000_000_000)),
                                            storedSize: o.size, header: header))
         }
+        // Files still in the inbox: opened with the vault key as ingest would (a known, unrevoked sender, an
+        // authentic header), shown where the vault will put them. One that is already in the vault copy (the Mac
+        // brought it in but has not deleted it from the server yet) is shown once.
+        let inVault = Set(out.entries.map(\.fileID))
+        for o in idx.inbox ?? [] {
+            guard let id = try? FileID(inboxPath: o.path), let header = Data(base64Encoded: o.header),
+                  let r = try? vault.openInbox(HeaderOnlyInput(header, total: o.size), expected: id, state: state) else {
+                out.unreadable += 1; continue
+            }
+            let oid = r.objectID
+            if inVault.contains(oid) || state.isTombstoned(oid) { continue }
+            let m = r.metadata
+            let dir = m.dir.isEmpty ? r.sender.label : r.sender.label + "/" + m.dir
+            var e = ReaderEntry(fileID: id, path: o.path, name: m.name, dir: dir, mime: m.mime, size: m.size,
+                                mtime: Date(timeIntervalSince1970: TimeInterval(m.mtime / 1_000_000_000)),
+                                storedSize: o.size, header: header)
+            e.pending = true
+            e.sender = r.sender.label
+            out.entries.append(e)
+        }
         out.entries.sort { ($0.dir, $0.name, $0.id) < ($1.dir, $1.name, $1.id) }
-        return out
+        return (out, state)
+    }
+
+    /// A pending file, whole: downloaded from the inbox and decrypted in memory, every chunk checked. The last
+    /// one is kept, so a player's range requests do not download it again.
+    func pendingData(_ entry: ReaderEntry, vault: Vault) async throws -> Data {
+        let (cached, st) = snapshot(entry.fileID)
+        if let cached { return cached }
+        guard entry.storedSize <= Self.wholeFileLimit + (4 << 20) else { throw ReaderFailure.tooLarge }
+        let (status, body) = try await transport.get("/inbox/" + entry.fileID.hex, range: nil, limit: Int(entry.storedSize))
+        try Self.check(status)
+        guard body.count == Int(entry.storedSize) else { throw ReaderFailure.damaged }
+        let out = DataOutput()
+        do { try vault.openInbox(DataInput(body), expected: entry.fileID, state: st).decryptAll(to: out) } catch {
+            throw ReaderFailure.damaged
+        }
+        remember(entry.fileID, out.data)
+        return out.data
+    }
+
+    private func setState(_ s: VaultState) { lock.lock(); state = s; lock.unlock() }
+    private func snapshot(_ id: FileID) -> (Data?, VaultState) {
+        lock.lock(); defer { lock.unlock() }
+        return (pendingCache?.id == id ? pendingCache?.data : nil, state)
+    }
+    private func remember(_ id: FileID, _ d: Data) { lock.lock(); pendingCache = (id, d); lock.unlock() }
+
+    /// Forgets the decrypted pending file kept in memory.
+    public func dropCache() {
+        lock.lock(); pendingCache = nil; lock.unlock()
     }
 
     // MARK: Content
@@ -191,6 +270,11 @@ public final class VaultReader: @unchecked Sendable {
     /// Bytes past the end are not returned. Streaming players use this; a file cut short on the server is only
     /// noticed when its last chunk is read (SPEC 5.3).
     public func read(_ entry: ReaderEntry, vault: Vault, range: Range<Int64>) async throws -> Data {
+        if entry.pending {
+            let all = try await pendingData(entry, vault: vault)
+            let lo = Int(min(max(0, range.lowerBound), Int64(all.count))), hi = Int(min(range.upperBound, Int64(all.count)))
+            return lo < hi ? all.subdata(in: lo..<hi) : Data()
+        }
         let s = try seeker(entry, vault: vault)
         let end = min(range.upperBound, s.plaintextLength)
         // A read that reaches the end also reads the final chunk (which may hold only padding), so a file the

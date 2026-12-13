@@ -338,3 +338,44 @@ func httptestRequest(method, path, token string) *http.Request {
 	r.Header.Set("Authorization", "Bearer "+token)
 	return r
 }
+
+// In storage mode vault a reader may list and fetch inbox files (it holds the vault key, so it can show files
+// still waiting for the Mac), but never delete them; the sender-only phone may do neither.
+func TestReaderSeesTheInbox(t *testing.T) {
+	env, _ := vaultEnv(t)
+	id, file := env.sealedFile(50_000)
+	if code, _ := env.call("PUT", "/inbox/"+id.String(), uploadToken, file, nil); code != 201 {
+		t.Fatalf("upload: %d", code)
+	}
+	for tok, want := range map[string]int{readerToken: 200, pullToken: 200, testBearerToken: 200, uploadToken: 403} {
+		if code, body := env.call("GET", "/inbox", tok, nil, nil); code != want || (want == 200 && !strings.Contains(body, id.String())) {
+			t.Fatalf("list with %s: %d %s", tok[:6], code, body)
+		}
+		if code, body := env.call("GET", "/inbox/"+id.String(), tok, nil, nil); code != want || (want == 200 && body != string(file)) {
+			t.Fatalf("get with %s: %d", tok[:6], code)
+		}
+	}
+	if code, _ := env.call("DELETE", "/inbox/"+id.String(), readerToken, nil, nil); code != 403 {
+		t.Fatalf("a reader deleted an inbox file: %d", code)
+	}
+	// The index carries the waiting file's header, so a reader can list it without downloading it.
+	code, body := env.call("GET", "/v1/vault/index", readerToken, nil, nil)
+	var idx vaultIndex
+	if code != 200 || json.Unmarshal([]byte(body), &idx) != nil || len(idx.Inbox) != 1 {
+		t.Fatalf("index: %d %s", code, body)
+	}
+	h, _ := base64.StdEncoding.DecodeString(idx.Inbox[0].Header)
+	n, err := core.InboxHeaderSize(file)
+	if err != nil || idx.Inbox[0].Path != id.String()+".inb" || idx.Inbox[0].Size != int64(len(file)) || !bytes.Equal(h, file[:n]) {
+		t.Fatalf("inbox entry: %+v (header %d bytes, want %d: %v)", idx.Inbox[0], len(h), n, err)
+	}
+}
+
+// Without the vault copy, read access means nothing for the inbox either.
+func TestReaderSeesNoInboxInInboxMode(t *testing.T) {
+	env := sealedEnv(t, nil)
+	env.srv.setTokens(mustTokens(t, "upload+read reader "+hashHex(readerToken)))
+	if code, _ := env.call("GET", "/inbox", readerToken, nil, nil); code != 403 {
+		t.Fatalf("inbox mode reader list: %d", code)
+	}
+}

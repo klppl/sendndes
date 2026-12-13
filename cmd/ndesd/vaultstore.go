@@ -386,6 +386,10 @@ type vaultIndex struct {
 	Config  string            `json:"config,omitempty"` // base64 of vault.json
 	Records []vaultIndexBlob  `json:"records"`
 	Objects []vaultIndexEntry `json:"objects"`
+	// Inbox: sealed uploads still waiting for the owner's Mac, each with its header (74 + meta_len bytes:
+	// sender device, ephemeral key and encrypted metadata). A reader holds the vault key and can show them
+	// before they reach the vault copy (SPEC 8.1). Path is "<id>.inb".
+	Inbox []vaultIndexEntry `json:"inbox"`
 }
 
 type vaultIndexBlob struct {
@@ -404,7 +408,7 @@ func (v *vaultStore) index() (vaultIndex, error) {
 	if err != nil {
 		return vaultIndex{}, err
 	}
-	idx := vaultIndex{Records: []vaultIndexBlob{}, Objects: []vaultIndexEntry{}}
+	idx := vaultIndex{Records: []vaultIndexBlob{}, Objects: []vaultIndexEntry{}, Inbox: []vaultIndexEntry{}}
 	b64 := base64.StdEncoding
 	for _, p := range paths {
 		k, _, _ := vaultPath(p)
@@ -748,6 +752,7 @@ func (s *inboxServer) serveVault(w http.ResponseWriter, r *http.Request, role to
 			httpError(w, http.StatusInternalServerError, "cannot read the vault copy")
 			return
 		}
+		idx.Inbox = s.inboxHeaders()
 		rc := http.NewResponseController(w)
 		_ = rc.SetWriteDeadline(time.Now().Add(s.opts.writeTimeout))
 		writeJSON(w, http.StatusOK, idx)
@@ -971,4 +976,49 @@ func apiErrForRead(w http.ResponseWriter, err error) {
 	default:
 		apiErr(w, http.StatusInternalServerError, "could not save the device")
 	}
+}
+
+// inboxHeaders lists the inbox files waiting for the owner's Mac with their headers, for the vault index. A file
+// that cannot be read or is not an inbox file is left out, as a reader would skip it.
+func (s *inboxServer) inboxHeaders() []vaultIndexEntry {
+	out := []vaultIndexEntry{}
+	ids, _, err := s.dir.listInboxIDs()
+	if err != nil {
+		return out
+	}
+	for _, idStr := range ids {
+		id, err := core.ParseFileID(idStr)
+		if err != nil {
+			continue
+		}
+		name := core.InboxName(id)
+		h, size, err := s.readInboxHeader(name)
+		if err != nil {
+			continue
+		}
+		out = append(out, vaultIndexEntry{Path: name, Size: size, Header: base64.StdEncoding.EncodeToString(h)})
+	}
+	return out
+}
+
+func (s *inboxServer) readInboxHeader(name string) ([]byte, int64, error) {
+	f, size, err := s.dir.openFile(name)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	fixed := make([]byte, core.InboxFixedHeaderSize)
+	if _, err := io.ReadFull(f, fixed); err != nil {
+		return nil, 0, err
+	}
+	n, err := core.InboxHeaderSize(fixed)
+	if err != nil || n > size {
+		return nil, 0, fmt.Errorf("%w: inbox header", core.ErrMalformed)
+	}
+	h := make([]byte, n)
+	copy(h, fixed)
+	if _, err := io.ReadFull(f, h[len(fixed):]); err != nil {
+		return nil, 0, err
+	}
+	return h, size, nil
 }

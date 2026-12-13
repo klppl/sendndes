@@ -171,6 +171,41 @@ final class ReaderEnv: @unchecked Sendable {
         #expect(!(200...299).contains(refused))
     }
 
+    /// A file the phone sent shows up for a reader at once, from the inbox, before the Mac brings it into the
+    /// vault; afterwards it is a normal vault file, shown once.
+    @Test func filesWaitingInTheInboxAreShown() async throws {
+        guard let env = try ReaderEnv() else { return }
+        let payload = try Env.deviceAdd(bin: env.bin, vault: env.vault, pass: env.pass, label: "phone")
+        try env.push()
+        let content = pattern(150_000, seed: 9)
+        let sealer = InboxSealer(inboxPub: payload.inboxPub, deviceID: payload.deviceID, kAuthBytes: payload.kAuth)
+        let out = DataOutput()
+        let id = try sealer.seal(plaintext: DataInput(content), metadata: try Metadata(name: "beach.jpg", dir: "camera", mtime: 1_700_000_000_000_000_000, mime: "image/jpeg", rev: 1, size: Int64(content.count)), to: out)
+        var put = URLRequest(url: URL(string: env.base + "/inbox/" + id.hex)!)
+        put.httpMethod = "PUT"
+        put.setValue("Bearer " + env.phoneToken, forHTTPHeaderField: "Authorization")
+        let (_, resp) = try await URLSession(configuration: .ephemeral).upload(for: put, from: out.data)
+        #expect((resp as! HTTPURLResponse).statusCode == 201)
+
+        let vault = try env.ownerVault()
+        let reader = try env.reader()
+        let waiting = try await reader.list(vault)
+        #expect(waiting.unreadable == 0)
+        let e = try #require(waiting.entries.first)
+        #expect(waiting.entries.count == 1 && e.pending && e.name == "beach.jpg" && e.dir == "phone/camera" && e.sender == "phone")
+        #expect(try await reader.readAll(e, vault: vault) == content)
+        #expect(try await reader.read(e, vault: vault, range: 1000..<2000) == content.subdata(in: 1000..<2000))
+
+        // The Mac brings it in and pushes: the same file, now from the vault copy.
+        try Env.run(env.bin + "/ndes", ["pull", "--vault", env.vault.path, "--server", env.base, "--passphrase-stdin", "--token-stdin"],
+                    stdin: env.pass + "\n" + env.macToken + "\n").ok()
+        try env.push()
+        let after = try await reader.list(vault)
+        let f = try #require(after.entries.first)
+        #expect(after.entries.count == 1 && !f.pending && f.name == "beach.jpg" && f.dir == "phone/camera")
+        #expect(try await reader.readAll(f, vault: vault) == content)
+    }
+
     @Test func keyStoreFake() async throws {
         let s = MemoryReaderKey()
         #expect(!s.hasKey())
