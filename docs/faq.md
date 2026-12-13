@@ -92,11 +92,7 @@ No. The iPhone app removes location and camera details before sending, unless yo
 
 No. There's no account, no analytics and no tracking. The apps talk only to your own server. See the [privacy policy](https://klppl.github.io/sendndes/privacy/).
 
-## Compared with other tools
-
-### How is this different from Cryptomator?
-
-Both encrypt a folder you can sync anywhere. send n\*des adds a self-hosted inbox your phone can send to while the vault stays locked, and it opens files in its own viewer rather than mounting a drive. Cryptomator is far more mature, cross-platform and widely used. If you need Windows, Android, or a tool with a published third-party audit, use that.
+## The format
 
 ### Why its own format instead of something standard?
 

@@ -80,7 +80,7 @@ The full story, in plain words: [Security model](docs/security-model.md). Found 
 ## Status
 
 - **Made for one person**, shared in case it suits you too. The Mac app is a signed, notarized download. The server runs from a prebuilt Docker image.
-- **The iPhone app** is built from source for now. An App Store listing is drafted, not submitted.
+- **The iPhone app** is built from source for now.
 - **The file format (v4) is frozen.** Vaults made by 0.1.6 or earlier don't open in current versions, and there's no migration.
 - **Not planned:** Windows, Android, shared vaults.
 
