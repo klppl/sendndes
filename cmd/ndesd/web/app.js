@@ -481,7 +481,7 @@ function pairingPanel(opts) {
           const allow = e.currentTarget.checked;
           if (allow && !confirm("Let " + d.label + " read the vault copy? With the vault key from your Mac it can then open every file in the vault.")) { e.currentTarget.checked = false; return; }
           act2(e.currentTarget, () => api("POST", "/api/devices/" + encodeURIComponent(d.label) + "/read", { allow }));
-        } }), " Can read the vault") : null,
+        } }), "Can read the vault") : null,
       h("button", { class: "btn quiet small danger", type: "button", "aria-label": "Remove " + d.label, onclick: (e) => act2(e.currentTarget, async () => {
         if (!confirm("Remove " + d.label + "? It can't send files until it connects again.")) return S.pairing;
         return api("DELETE", "/api/devices/" + encodeURIComponent(d.label));
@@ -489,10 +489,13 @@ function pairingPanel(opts) {
     fill(root,
       p.open
         ? h("div", { class: "banner wait", role: "status" }, h("i", { class: "spinner", "aria-hidden": "true" }),
-            h("span", {}, "Ready for " + what + " (" + mmss(p.seconds_left) + " left). Open send n*des on it and press Connect; it shows a code. When the same code appears here, check it is the device you expect, then press Approve."),
+            h("span", {}, "Ready for " + what + " (" + mmss(p.seconds_left) + " left). " + (p.role === "both"
+              ? "Open send n*des on the Mac, type this server's address and press Connect; it shows a code."
+              : "On your Mac open send n*des → Settings → Devices → Show QR code, and scan it with the phone; the phone then shows a code.")
+              + " When the same code appears here, check it is the device you expect, then press Approve."),
             btn("Close", "small", (e) => act2(e.currentTarget, () => api("POST", "/api/pairing/close"))))
         : h("div", { class: "actions" }, btn("Add a phone", "primary", openFor("upload")), btn("Add a Mac", "", openFor("both")),
-            h("span", { class: "soft small" }, "Opens a 10 minute window for that kind of device only. Nothing can connect while it is closed.")),
+            h("span", { class: "soft small" }, "Opens a 10 minute window for that kind of device only. Nothing can connect while it is closed. A phone's QR code comes from the Mac app (Settings → Devices), because it carries a key only your vault has; this page only approves it.")),
       reqs.length ? h("ul", { class: "pairreqs" }, reqs) : (p.open ? h("p", { class: "soft small" }, "No requests yet.") : null),
       opts && opts.hideDevices ? null : h("div", {},
         h("span", { class: "field-label" }, "Connected devices"),
