@@ -1,6 +1,6 @@
 # Security
 
-send n\*des was designed and written by AI and has not been audited by a human cryptographer. Read the note at the top of the [README](README.md) before trusting it with anything you can't lose.
+send n\*des was designed and written by AI and has not been audited by a human cryptographer. Read [Is it safe?](README.md#is-it-safe) in the README before trusting it with anything you can't lose. For a plain-language overview of what is and isn't protected, see [docs/security-model.md](docs/security-model.md). This file is the fine print.
 
 ## Reporting a vulnerability
 

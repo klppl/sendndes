@@ -1,12 +1,12 @@
-# send n*des for iPhone (send-only, version 1.0)
+# send n*des for iPhone
 
-Share anything from the iPhone share sheet to "send n*des". The phone locks it on the device and uploads the locked file to your own `ndesd`. The phone has no vault key and no File Provider, cannot browse or decrypt anything, and does not talk to anyone but your server. Larger files than 90 MiB go through the Mac app.
+Share anything from the iPhone share sheet to "send n*des". The phone locks it on the device and uploads the locked file to your own `ndesd`. By default the phone has no vault key and no File Provider, cannot browse or decrypt anything, and does not talk to anyone but your server. It can read the vault only if you allow it (see [Read the vault](#read-the-vault-optional)). Larger files than 90 MiB go through the Mac app.
 
 Code: `ios/` (SwiftPM package `SendndesIOS`: `SenderCore` = all logic, tested on macOS; `SenderUI` = SwiftUI screens in the Mac app's look; `App/` and `ShareExtension/` = thin entry points). Spec of the upload API: `SPEC.md` section 8. Server setup: [cmd/ndesd/DEPLOY.md](../cmd/ndesd/DEPLOY.md) (sealed-only mode) and, if you use Cloudflare, [cmd/ndesd/CLOUDFLARE.md](../cmd/ndesd/CLOUDFLARE.md).
 
 ## Build and install on your iPhone
 
-You need a Mac with Xcode, signed in to your Apple ID (Xcode > Settings > Accounts; a free account works), and the iPhone plugged in, unlocked, trusting the Mac and with Developer Mode on (Settings > Privacy & Security > Developer Mode). Then:
+You need a Mac with Xcode, signed in to a paid Apple Developer account (Xcode > Settings > Accounts; a free Personal Team cannot register the App Group and shared Keychain group the app uses), and the iPhone plugged in, unlocked, trusting the Mac and with Developer Mode on (Settings > Privacy & Security > Developer Mode). Then:
 
 ```
 scripts/build-ios.sh install

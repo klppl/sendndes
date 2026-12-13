@@ -143,7 +143,7 @@ pick_team() {
 	n=$(printf '%s\n' "$ids" | sed '/^$/d' | wc -l | tr -d ' ')
 	if [ "$n" -eq 0 ]; then
 		die "no signing team found (no Apple Development certificate, no account in Xcode)." \
-			"open Xcode > Settings > Accounts, add your Apple ID (a free one works), select the team > Manage Certificates > + > Apple Development; then run this again"
+			"open Xcode > Settings > Accounts, add your paid Apple Developer account (a free Personal Team cannot register the App Group), select the team > Manage Certificates > + > Apple Development; then run this again"
 	elif [ "$n" -eq 1 ]; then
 		echo "$ids"
 	elif is_tty; then

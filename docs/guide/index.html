@@ -8,13 +8,27 @@
 <meta name="color-scheme" content="light dark">
 <meta property="og:title" content="Get send n*des running">
 <meta property="og:description" content="Install it, make a vault, run the inbox server, connect your Mac and iPhone.">
-<meta property="og:image" content="https://klppl.github.io/sendndes/screenshots/mac-vault.png">
+<link rel="canonical" href="https://klppl.github.io/sendndes/guide/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="send n*des">
+<meta property="og:url" content="https://klppl.github.io/sendndes/guide/">
+<meta property="og:image" content="https://klppl.github.io/sendndes/social-preview.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="send n*des: Send n*des. Nobody in between can look. An encrypted vault that's just a folder, and a self-hosted inbox.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Get send n*des running">
+<meta name="twitter:description" content="Install it, make a vault, run the inbox server, connect your Mac and iPhone.">
+<meta name="twitter:image" content="https://klppl.github.io/sendndes/social-preview.png">
+<meta name="theme-color" content="#FBF3E4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1C1923" media="(prefers-color-scheme: dark)">
 <link rel="preload" href="../fonts/nunito-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="../site.css">
 <link rel="stylesheet" href="guide.css">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-6 -6 112 112'%3E%3Cg fill='%23241B2F'%3E%3Crect x='-0.5' y='34.75' width='101' height='30.5' rx='15.25' transform='rotate(30 50 50)'/%3E%3Crect x='-0.5' y='34.75' width='101' height='30.5' rx='15.25' transform='rotate(90 50 50)'/%3E%3Crect x='-0.5' y='34.75' width='101' height='30.5' rx='15.25' transform='rotate(150 50 50)'/%3E%3C/g%3E%3Cg fill='%23FF5C8A'%3E%3Crect x='3' y='38.25' width='94' height='23.5' rx='11.75' transform='rotate(30 50 50)'/%3E%3Crect x='3' y='38.25' width='94' height='23.5' rx='11.75' transform='rotate(90 50 50)'/%3E%3Crect x='3' y='38.25' width='94' height='23.5' rx='11.75' transform='rotate(150 50 50)'/%3E%3C/g%3E%3C/svg%3E">
 </head>
 <body>
+<a class="skip" href="#top">Skip to content</a>
 <svg width="0" height="0" class="sprite" aria-hidden="true">
   <symbol id="i-server" viewBox="0 0 24 24"><rect x="4" y="3.5" width="16" height="7" rx="2"/><rect x="4" y="13.5" width="16" height="7" rx="2"/><path d="M8 7h.01M8 17h.01"/></symbol>
   <symbol id="i-vault" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="3"/><circle cx="12" cy="12" r="3.2"/><path d="M12 8.8V7M15.2 12H17"/></symbol>
@@ -29,6 +43,7 @@
     <a href="../">Home</a>
     <a href="../#security">Security</a>
     <a href="../#selfhost">Self-host</a>
+    <a href="https://github.com/klppl/sendndes/blob/main/docs/index.md">Docs</a>
   </nav>
   <a class="btn small" href="https://github.com/klppl/sendndes">GitHub <svg class="ic"><use href="#i-arrow"/></svg></a>
 </header>
@@ -118,7 +133,7 @@
         <ol class="steps">
           <li>
             <span class="st">Create it</span>
-            <p>Open the app, choose <b>Create a vault</b>, pick a folder and set a passphrase of at least 12 characters. If the folder already has files in it, the app makes a new subfolder for the vault.</p>
+            <p>Open the app, choose <b>Create a vault</b>, pick a folder and type a passphrase, or let the app generate one. It warns if the passphrase looks weak but leaves the choice to you: aim for 12 characters or more, or four unrelated words. If the folder already has files in it, the app makes a new subfolder for the vault.</p>
           </li>
           <li>
             <span class="st">Write down the recovery key</span>
@@ -207,7 +222,7 @@
 
       <section id="iphone">
         <h2>The iPhone app<a class="anchor" href="#iphone" aria-label="Link to this section">#</a></h2>
-        <p class="lead">Send-only. The phone has an upload-only key: it can send files, but it can't read or delete anything. It needs a connected inbox server, reached over Tailscale.</p>
+        <p class="lead">Sends first. The phone has an upload-only key: it can send files, but it can't read or delete anything, unless you later let it <a href="#read">read the vault</a>. It needs a connected inbox server, reached over Tailscale.</p>
 
         <h3>Build and install<a class="anchor" href="#iphone-build" id="iphone-build" aria-label="Link to this section">#</a></h3>
         <ol class="steps">
@@ -392,7 +407,8 @@
       <section id="next">
         <h2>Where to go next<a class="anchor" href="#next" aria-label="Link to this section">#</a></h2>
         <ul class="plain">
-          <li><a href="../#security">What it protects, and what it doesn't</a>, in plain words.</li>
+          <li><a href="https://github.com/klppl/sendndes/blob/main/docs/index.md">The docs</a>: the same steps in Markdown, plus the command line, architecture, development and an FAQ.</li>
+          <li><a href="https://github.com/klppl/sendndes/blob/main/docs/security-model.md">Security model</a>: what it protects, and what it doesn't, in plain words.</li>
           <li><a href="https://github.com/klppl/sendndes/blob/main/SPEC.md">SPEC.md</a>: the file format and threat model, with independent Go, Swift and Python implementations that agree byte for byte.</li>
           <li><a href="https://github.com/klppl/sendndes/blob/main/cmd/ndesd/DEPLOY.md">Server reference</a>: flags, environment variables, systemd, tokens file, limits.</li>
           <li><a href="https://github.com/klppl/sendndes/blob/main/cmd/ndesd/CLOUDFLARE.md">Cloudflare notes</a>: tunnel setup and what Cloudflare can see.</li>
@@ -414,7 +430,9 @@
 
 <footer class="foot">
   <span class="wordmark small">send n<span class="ast">*</span>des</span>
-  <span>Open format · Go and Swift · macOS and Linux</span>
+  <span>Open format · Go and Swift · macOS, Linux and iPhone</span>
+  <a href="https://github.com/klppl/sendndes/blob/main/docs/index.md">Docs</a>
+  <a href="../privacy/">Privacy</a>
   <a href="https://github.com/klppl/sendndes">github.com/klppl/sendndes</a>
 </footer>
 

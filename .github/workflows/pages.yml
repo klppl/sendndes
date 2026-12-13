@@ -27,8 +27,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      # docs/ also holds the Markdown docs, which GitHub renders in the repo. Publish only the site:
+      # everything but *.md, the internal notes and the social-preview source page.
+      - name: Stage the site
+        run: rsync -a --exclude '*.md' --exclude 'internal/' --exclude 'social-preview.html' --exclude '.DS_Store' docs/ _site/
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
-          path: docs
+          path: _site
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
