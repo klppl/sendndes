@@ -14,7 +14,7 @@ services:
   ndesd:
     # A release tag, never :latest. Upgrade by changing it on purpose. For a stricter pin use the digest:
     #   image: ghcr.io/klppl/sendndes@sha256:<digest from `docker buildx imagetools inspect ghcr.io/klppl/sendndes:<tag>`>
-    image: ghcr.io/klppl/sendndes:0.2.0
+    image: ghcr.io/klppl/sendndes:0.3.1
     restart: unless-stopped
     # Runs as the image's unprivileged user from the start, with no capabilities, no privilege gain and a
     # read-only root file system; only the data volume is writable. A fresh named volume already belongs to
