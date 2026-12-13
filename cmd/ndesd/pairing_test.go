@@ -447,7 +447,7 @@ func TestDeviceListIsNeverNull(t *testing.T) {
 		t.Fatalf("an empty list must be [], not null: %s", b)
 	}
 	r := newPairRig(t)
-	if c, out := r.owner("GET", "/v1/devices", nil); c != 200 || !strings.Contains(out, `"devices":[{"label":"owner","role":"both"}]`) {
+	if c, out := r.owner("GET", "/v1/devices", nil); c != 200 || !strings.Contains(out, `"devices":[{"label":"owner","role":"both","read":true}]`) {
 		t.Fatalf("%d %s", c, out)
 	}
 	if c, out := r.owner("GET", "/v1/pair/pending", nil); c != 200 || !strings.Contains(out, `"requests":[]`) {

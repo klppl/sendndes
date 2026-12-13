@@ -178,6 +178,30 @@ final class OpenPolicyTests: XCTestCase {
     }
 }
 
+final class ExternalOpenTests: XCTestCase {
+    func testCopyPathNeverCarriesThePlaintextName() throws {
+        let base = NSTemporaryDirectory() + "ndes-copypath-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        let d = try PrivateDir.create(base: base)
+        defer { d.remove() }
+        for (name, ext) in [("Kvitto Läkare 2026.JPEG", ".JPEG"), ("secret-holiday.pdf", ".pdf"), ("notes.txt", ".txt"),
+                            ("noext", ""), ("odd.ex t", ""), ("../../evil.png", ".png")] {
+            let p = d.copyPath(forFileName: name)
+            XCTAssertTrue(p.hasPrefix(d.path + "/"), name)
+            let leaf = String(p.dropFirst(d.path.count + 1))
+            XCTAssertEqual(leaf, d.randomHex + ext, name)
+            let stem = ((name as NSString).lastPathComponent as NSString).deletingPathExtension
+            XCTAssertFalse(p.contains(stem), "\(name) leaked into \(p)")
+        }
+    }
+
+    @MainActor
+    func testOpenConfigurationStaysOutOfRecentItems() {
+        XCTAssertFalse(ExternalOpen.configuration().addsToRecentItems)
+    }
+}
+
 final class RouteGuardTests: XCTestCase {
     func guardFor(_ iface: String?, extra: [String] = [], looked: UnsafeMutablePointer<Int>? = nil) -> RouteGuard {
         RouteGuard(lookup: { _ in looked?.pointee += 1; return iface }, extraInterfaces: { extra })

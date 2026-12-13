@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
@@ -59,6 +60,15 @@ public final class PrivateDir {
 
     private init(path: String, randomHex: String) { self.path = path; self.randomHex = randomHex }
 
+    /// Where the decrypted copy of `fileName` goes: `<dir>/<random hex>.<ext>`. Only the extension of the real
+    /// name survives (the default app needs it), so recents lists, the QuickLook cache index and other
+    /// path-based OS records never see the plaintext name. An extension that isn't plain alphanumeric is dropped.
+    public func copyPath(forFileName fileName: String) -> String {
+        let ext = (fileName as NSString).pathExtension
+        let safe = !ext.isEmpty && ext.count <= 16 && ext.unicodeScalars.allSatisfy { $0.isASCII && CharacterSet.alphanumerics.contains($0) }
+        return path + "/" + randomHex + (safe ? "." + ext : "")
+    }
+
     /// Idempotent. The directory only ever holds regular files made by the helper; anything else is left alone.
     public func remove() {
         lock.lock(); defer { lock.unlock() }
@@ -93,5 +103,24 @@ public enum OpenPolicy {
         if allowedExact.contains(where: { t == $0 }) { return true }
         if t.conforms(to: .image) || t.conforms(to: .audiovisualContent) { return true }
         return false
+    }
+}
+
+/// Hands a decrypted copy to its default app.
+public enum ExternalOpen {
+    /// `addsToRecentItems = false` keeps the launch itself out of the system Recent Items. It does not stop the
+    /// opened app from recording the document itself: Preview, for one, still adds it to its own recents list
+    /// and to the system's recent documents (tested on macOS 26), which is why the copy has a random name.
+    @MainActor
+    public static func configuration() -> NSWorkspace.OpenConfiguration {
+        let c = NSWorkspace.OpenConfiguration()
+        c.addsToRecentItems = false
+        c.activates = true
+        return c
+    }
+
+    @MainActor
+    public static func open(_ url: URL) {
+        NSWorkspace.shared.open(url, configuration: configuration())
     }
 }

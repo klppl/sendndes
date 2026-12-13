@@ -23,7 +23,12 @@ public struct SenderRootView: View {
             }
         }
         .tint(Theme.pink)
-        .onChange(of: phase) { _, p in if p == .active { model.didBecomeActive() } }
+        .fullScreenCoverCompat(isPresented: $model.showVault) { VaultBrowser(model: model) }
+        .onChange(of: phase) { _, p in
+            if p == .active { model.didBecomeActive() }
+            // Inactive also happens under the Face ID sheet; only leaving the screen drops the open key.
+            if p == .background { model.reader.lock(); model.showVault = false }
+        }
         .onAppear { model.didBecomeActive() }
     }
 }
@@ -141,6 +146,7 @@ struct HomeView: View {
                 header
                 if let e = model.pairingError { Banner(kind: .error, text: e) }
                 connectionCard
+                VaultCard(model: model)
                 queueCard
                 howToCard
                 if !model.history.isEmpty { historyCard }
@@ -302,8 +308,17 @@ struct SettingsView: View {
                 } header: { Text("This phone") } footer: {
                     Text("Pairing again stops every upload and deletes the files still waiting to send. Removing also deletes the keys, the saved address and the history from this phone. To stop this phone from sending at all, also remove the device named \"Name on server\" on the server.")
                 }
+                if model.reader.hasKey {
+                    Section {
+                        Button("Forget the vault key", role: .destructive) { model.reader.forget() }
+                    } header: { Text("Vault on this phone") } footer: {
+                        Text("This phone holds the vault key behind Face ID and can read every file in the vault from the server. Forgetting it deletes the key here. To also stop the server from serving this phone, untick “Can read the vault” on your Mac.")
+                    }
+                }
                 Section {
-                    Text("send n*des is made by AI for one person and has had no human security audit. This phone can't read or delete anything on your server. Nothing here talks to anyone but your own server: no analytics, no third-party code.")
+                    Text(model.reader.hasKey
+                        ? "send n*des is made by AI for one person and has had no human security audit. This phone can read your vault from the server but can't change or delete anything there. Nothing here talks to anyone but your own server: no analytics, no third-party code."
+                        : "send n*des is made by AI for one person and has had no human security audit. This phone can't read or delete anything on your server. Nothing here talks to anyone but your own server: no analytics, no third-party code.")
                         .font(.footnote)
                 }
             }
@@ -334,6 +349,14 @@ extension View {
         navigationBarTitleDisplayMode(.inline)
         #else
         self
+        #endif
+    }
+    /// Full screen on iOS, a sheet on macOS (the package also builds there for its tests).
+    @ViewBuilder func fullScreenCoverCompat<C: View>(isPresented: Binding<Bool>, @ViewBuilder content: @escaping () -> C) -> some View {
+        #if os(iOS)
+        fullScreenCover(isPresented: isPresented, content: content)
+        #else
+        sheet(isPresented: isPresented, content: content)
         #endif
     }
     /// No automatic capitals or corrections for a folder name (iOS only).

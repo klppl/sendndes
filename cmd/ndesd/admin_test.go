@@ -524,3 +524,89 @@ func TestRunManagedRefusesShortEnvPassword(t *testing.T) {
 		t.Fatalf("expected refusal, got %d %q", code, errb.String())
 	}
 }
+
+// Storage mode from the web GUI: vault turns on /v1/vault on the sync port, a phone can be allowed to read,
+// the copy can be deleted, and NDESD_STORAGE locks the setting.
+func TestAdminStorageMode(t *testing.T) {
+	e := newAdminEnv(t)
+	e.m.setPassword("correct horse battery")
+	e.ok("POST", "/api/login", map[string]string{"password": "correct horse battery"})
+	e.ok("POST", "/api/settings", map[string]any{"listen": freeAddr(t), "max_upload_bytes": 10 << 20, "max_inbox_files": 5, "max_concurrent_uploads": 2})
+	var st syncStatus
+	json.Unmarshal(e.ok("POST", "/api/server/start", nil).Body.Bytes(), &st)
+	mac := e.pairMac("mac")
+	get := func(path, tok string) int {
+		req, _ := http.NewRequest("GET", "http://"+st.Addr+path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if c := get("/v1/vault/files", mac); c != 404 {
+		t.Fatalf("inbox mode: vault route %d, want 404", c)
+	}
+	if w := e.do("POST", "/api/storage", "127.0.0.1:1", map[string]string{"mode": "everything"}, nil); w.Code != 409 {
+		t.Fatalf("bad mode: %d", w.Code)
+	}
+	json.Unmarshal(e.ok("POST", "/api/storage", map[string]string{"mode": "vault"}).Body.Bytes(), &st)
+	if st.Storage != "vault" || !st.Running {
+		t.Fatalf("after switch: %+v", st)
+	}
+	if c := get("/v1/vault/files", mac); c != 200 {
+		t.Fatalf("vault mode: %d", c)
+	}
+
+	// A phone, then read access for it.
+	e.m.pair.open(time.Hour, roleUpload)
+	id, _, err := e.m.pair.request("phone", "upload", secretHash("s-phone"), "c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.m.pair.approve(id); err != nil {
+		t.Fatal(err)
+	}
+	ps, _ := e.m.pair.status(id, "s-phone", true)
+	if c := get("/v1/vault/files", ps.Token); c != 403 {
+		t.Fatalf("phone before read: %d", c)
+	}
+	w := e.ok("POST", "/api/devices/phone/read", map[string]bool{"allow": true})
+	if !strings.Contains(w.Body.String(), `"read":true`) {
+		t.Fatalf("device list: %s", w.Body.String())
+	}
+	if c := get("/v1/vault/files", ps.Token); c != 200 {
+		t.Fatalf("phone after read: %d", c)
+	}
+	if w := e.do("POST", "/api/devices/mac/read", "127.0.0.1:1", map[string]bool{"allow": false}, nil); w.Code == 200 {
+		t.Fatal("the owner's Mac must keep reading")
+	}
+
+	// Something in the copy, then delete it.
+	if err := os.WriteFile(filepath.Join(e.dir, vaultDirName, "vault.json"), []byte(`{"v":4}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	json.Unmarshal(e.ok("GET", "/api/status", nil).Body.Bytes(), &struct{ Sync *syncStatus }{&st})
+	if st.VaultFiles != 1 {
+		t.Fatalf("usage: %+v", st)
+	}
+	json.Unmarshal(e.ok("POST", "/api/vault/delete", nil).Body.Bytes(), &st)
+	if st.VaultFiles != 0 {
+		t.Fatalf("after delete: %+v", st)
+	}
+
+	// Back to inbox: the vault routes go away.
+	e.ok("POST", "/api/storage", map[string]string{"mode": "inbox"})
+	if c := get("/v1/vault/files", mac); c != 404 {
+		t.Fatalf("inbox again: %d", c)
+	}
+
+	// Set by the environment: the GUI can't change it.
+	e.m.mu.Lock()
+	e.m.envStorage = storageVault
+	e.m.mu.Unlock()
+	if w := e.do("POST", "/api/storage", "127.0.0.1:1", map[string]string{"mode": "inbox"}, nil); w.Code != 409 {
+		t.Fatalf("env-locked: %d", w.Code)
+	}
+}

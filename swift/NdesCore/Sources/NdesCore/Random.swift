@@ -8,6 +8,7 @@ enum RandomPurpose: Sendable {
     case fileID, fk, fkWrapNonce, metaNonce
     case ephemeralKey
     case deviceID, recordID, recordNonce
+    case handoverKey, handoverNonce
 }
 
 /// The only source of randomness in NdesCore: the OS CSPRNG.

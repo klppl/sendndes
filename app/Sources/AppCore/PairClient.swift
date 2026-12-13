@@ -67,6 +67,10 @@ public struct DeviceEntry: Equatable, Identifiable, Sendable {
     public var id: String { label }
     public let label: String
     public let role: String
+    /// May read the server's copy of the vault (the owner's Mac always may).
+    public var read: Bool = false
+    /// A phone or another device, not the owner's Mac or a pull-only token: one that read access can be given to.
+    public var canBeReader: Bool { role == "upload" || role == "upload+read" || role == "read" }
 }
 
 public struct PairingState: Equatable, Sendable {
@@ -178,7 +182,7 @@ enum PairClient {
         switch await call(server, method, path, token: token, json: json, route: route) {
         case .failure(let f): return .failure(f)
         case .success(let (status, _)):
-            if status == 200 || status == 204 { return .success(()) }
+            if (200...299).contains(status) { return .success(()) }
             if status == 409, path.hasSuffix("/approve") { return .failure(.labelInUse) }
             return .failure(status == 401 || status == 403 ? ownerAuthFailure(status, server: server) : status == 404 ? .expired : .unexpected)
         }
@@ -191,7 +195,10 @@ enum PairClient {
             guard status == 200, let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let list = o["devices"] as? [[String: Any]] else {
                 return .failure(status == 401 || status == 403 ? ownerAuthFailure(status, server: server) : .unexpected)
             }
-            return .success(list.compactMap { d in (d["label"] as? String).flatMap { l in (d["role"] as? String).map { DeviceEntry(label: l, role: $0) } } })
+            return .success(list.compactMap { d in
+                guard let l = d["label"] as? String, let r = d["role"] as? String else { return nil }
+                return DeviceEntry(label: l, role: r, read: d["read"] as? Bool ?? false)
+            })
         }
     }
 }

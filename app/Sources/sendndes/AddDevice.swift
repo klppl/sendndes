@@ -44,20 +44,37 @@ struct DevicesTab: View {
                     } label: { Text(verbatim: device.label) }
                 }
             }
-            Section("Server access") {
+            Section {
                 ForEach(model.deviceList) { device in
                     LabeledContent {
-                        Button("Revoke", role: .destructive) { Task { await model.revokeServerToken(device.label) } }
-                            .disabled(model.revokingDevice || model.lockState != .unlocked)
+                        HStack {
+                            if device.read && device.canBeReader {
+                                Button("Give vault key…") { Task { await model.showReaderKey(for: device.label) } }
+                                    .disabled(model.lockState != .unlocked || model.readerHandover != nil)
+                            }
+                            Button("Revoke", role: .destructive) { Task { await model.revokeServerToken(device.label) } }
+                                .disabled(model.revokingDevice || model.lockState != .unlocked)
+                        }
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(verbatim: device.label)
-                            Text(device.role == "both" ? "Send and pull" : device.role == "upload" ? "Send only" : "Pull only")
-                                .font(.caption).foregroundStyle(.secondary)
+                            Text(Self.roleText(device)).font(.caption).foregroundStyle(.secondary)
+                            if device.canBeReader, model.vaultCopy != .notOffered || device.read {
+                                Toggle("Can read the vault", isOn: Binding(
+                                    get: { device.read },
+                                    set: { allow in Task { await model.setReadAccess(device.label, allow: allow) } }))
+                                    .toggleStyle(.checkbox).font(.caption)
+                            }
                         }
                     }
                 }
+                if let message = model.readerMessage { Text(verbatim: message).font(.callout) }
                 if let message = model.devicesMessage ?? model.deviceAccessMessage { Text(verbatim: message).font(.callout) }
+            } header: {
+                Text("Server access")
+            } footer: {
+                Text("A device that can read gets the server’s encrypted copy of the vault. To open it, it also needs the vault key: press Give vault key… and scan the code with the device. Whoever holds that key can read every file in the vault, as with the recovery key. Turning reading off stops the server from serving the device, but a key it already has stays on it until it forgets it.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -65,6 +82,19 @@ struct DevicesTab: View {
         .onAppear { if server.isEmpty, model.serverURLText.hasPrefix("https://") { server = model.serverURLText } }
         .onChange(of: model.pairing) { _, new in
             if new != nil { PairingWindow.shared.show(model: model) } else { PairingWindow.shared.close() }
+        }
+        .onChange(of: model.readerHandover) { _, new in
+            if new != nil { ReaderKeyWindow.shared.show(model: model) } else { ReaderKeyWindow.shared.close() }
+        }
+    }
+
+    static func roleText(_ d: DeviceEntry) -> String {
+        switch d.role {
+        case "both": return "This Mac’s access: send, pull and keep the vault copy"
+        case "upload": return "Send only"
+        case "upload+read": return "Send, and read the vault"
+        case "read": return "Read the vault"
+        default: return "Pull only"
         }
     }
 
@@ -190,5 +220,84 @@ private struct PairingView: View {
             Button("Done") { model.clearPairing() }.buttonStyle(.chunkyPrimary)
         }
         .padding(22)
+    }
+}
+
+/// The vault key's QR code for a reader device. Like the pairing window: kept out of screen sharing where
+/// macOS honours that, gone when the app loses focus, after two minutes, or on lock.
+@MainActor
+final class ReaderKeyWindow: NSObject, NSWindowDelegate {
+    static let shared = ReaderKeyWindow()
+    private var window: NSWindow?
+    private var resignObserver: NSObjectProtocol?
+    private weak var model: AppModel?
+
+    func windowWillClose(_ notification: Notification) {
+        model?.clearReaderHandover()
+    }
+
+    func show(model: AppModel) {
+        close()
+        self.model = model
+        resignObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { model.clearReaderHandover() }
+        }
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 560), styleMask: [.titled, .closable],
+                         backing: .buffered, defer: false)
+        w.title = "Give the vault key"
+        w.sharingType = .none
+        w.isReleasedWhenClosed = false
+        w.isRestorable = false
+        w.delegate = self
+        w.level = .floating
+        w.contentView = NSHostingView(rootView: ReaderKeyView(model: model))
+        w.center()
+        window = w
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func close() {
+        window?.delegate = nil
+        if let o = resignObserver { NotificationCenter.default.removeObserver(o); resignObserver = nil }
+        window?.orderOut(nil)
+        window?.contentView = nil
+        window = nil
+    }
+}
+
+private struct ReaderKeyView: View {
+    @Bindable var model: AppModel
+
+    var body: some View {
+        Group {
+            if let h = model.readerHandover {
+                VStack(spacing: 14) {
+                    Text("Scan with send n*des on “\(h.label)”").display(18).foregroundStyle(Theme.ink)
+                    if let img = QRCode.image(for: h.payload, scale: 6) {
+                        Image(decorative: img, scale: 1)
+                            .interpolation(.none)
+                            .resizable().frame(width: 288, height: 288)
+                            .padding(8).background(.white, in: RoundedRectangle(cornerRadius: 10))
+                            .sticker(radius: 12, shadow: 3)
+                            .accessibilityLabel("QR code with the vault key for the device")
+                    }
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        let left = max(0, Int(h.expires.timeIntervalSince(ctx.date).rounded(.up)))
+                        Text("Works once, for \(left) s more").label(.callout, weight: .semibold).foregroundStyle(Theme.inkSoft)
+                    }
+                    Text("This code and what the server holds together open your whole vault, for this device only. Show it only to that device, in private.")
+                        .label(.caption, weight: .medium).foregroundStyle(Theme.inkSoft).multilineTextAlignment(.center)
+                    Button("Done") { model.clearReaderHandover() }.buttonStyle(.chunkyPrimary)
+                }
+                .padding(22)
+            } else {
+                Text("This code has been cleared.").label(.body).padding(40)
+            }
+        }
+        .frame(width: 440)
+        .background(Theme.paper)
+        .tint(Theme.pink)
+        .onChange(of: model.readerHandover) { _, new in if new == nil { ReaderKeyWindow.shared.close() } }
     }
 }

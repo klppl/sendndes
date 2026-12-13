@@ -320,6 +320,41 @@ func (a *adminServer) routeAuthed(w http.ResponseWriter, r *http.Request, p, met
 			return
 		}
 		writeJSON(w, http.StatusOK, a.m.pairingView())
+	case strings.HasPrefix(p, "/api/devices/") && strings.HasSuffix(p, "/read") && method == http.MethodPost:
+		label := strings.TrimSuffix(strings.TrimPrefix(p, "/api/devices/"), "/read")
+		var req struct{ Allow bool }
+		if validTokenLabel(label) != nil {
+			apiErr(w, http.StatusNotFound, "no such device")
+			return
+		}
+		if !readJSON(w, r, &req) {
+			return
+		}
+		var v *vaultStore
+		if h := a.m.handler.Load(); h != nil {
+			v = h.vault
+		}
+		if _, err := setDeviceRead(a.m.pair.store, v, label, req.Allow); err != nil {
+			apiErrForRead(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, a.m.pairingView())
+	case p == "/api/storage" && method == http.MethodPost:
+		var req struct{ Mode string }
+		if !readJSON(w, r, &req) {
+			return
+		}
+		if err := a.m.setStorage(req.Mode); err != nil {
+			apiErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, a.m.status())
+	case p == "/api/vault/delete" && method == http.MethodPost:
+		if _, err := a.m.deleteVaultCopy(); err != nil {
+			apiErr(w, http.StatusInternalServerError, "could not delete the vault copy: "+err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, a.m.status())
 	case strings.HasPrefix(p, "/api/devices/") && method == http.MethodDelete:
 		label := strings.TrimPrefix(p, "/api/devices/")
 		if validTokenLabel(label) != nil || a.m.pair.store.remove(label) != nil {

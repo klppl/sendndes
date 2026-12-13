@@ -350,3 +350,51 @@ func ValidateAndCopyInbox(w io.Writer, r io.Reader, expected FileID) (int64, err
 	}
 	return total, nil
 }
+
+// ValidateAndCopyObject writes an object stream from r to w after the same structural checks as
+// ValidateAndCopyInbox, for kind 0x01 (SPEC 5.1, 5.3): magic, version, kind, header file_id (matching
+// expected), meta_len and the chunk structure. It returns the total bytes written and the header (fixed part
+// and meta_blob), which a server hands to readers so they can list names without fetching whole objects. A
+// server runs it to keep a copy of the vault; it decrypts nothing.
+func ValidateAndCopyObject(w io.Writer, r io.Reader, expected FileID) (int64, []byte, error) {
+	h, err := readObjectHeader(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	if err := checkExpected(h.fileID, expected); err != nil {
+		return 0, nil, err
+	}
+	header := h.marshal()
+	if _, err := w.Write(header); err != nil {
+		return 0, nil, err
+	}
+	buf := make([]byte, StoredChunkSize)
+	n, err := io.CopyBuffer(w, r, buf)
+	total := int64(len(header)) + n
+	if err != nil {
+		return total, nil, err
+	}
+	if _, err := chunkCount(n); err != nil {
+		return total, nil, err
+	}
+	return total, header, nil
+}
+
+// ObjectHeaderSize reads an object's fixed header and returns the length of its whole header (86 + meta_len),
+// after checking magic, version, kind and meta_len. A server uses it to cut the header out of a stored object.
+func ObjectHeaderSize(fixed []byte) (int64, error) {
+	if len(fixed) < objectFixedHeader {
+		return 0, fmt.Errorf("%w: file ends early", ErrMalformed)
+	}
+	if _, err := checkPrefix(fixed, KindObject); err != nil {
+		return 0, err
+	}
+	n := binary.BigEndian.Uint32(fixed[82:86])
+	if !validMetaLen(n) {
+		return 0, fmt.Errorf("%w: meta_len %d", ErrMalformed, n)
+	}
+	return objectFixedHeader + int64(n), nil
+}
+
+// ObjectFixedHeaderSize is the part of an object header before meta_blob (SPEC 5.1).
+const ObjectFixedHeaderSize = objectFixedHeader

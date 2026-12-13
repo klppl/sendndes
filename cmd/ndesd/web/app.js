@@ -449,7 +449,11 @@ function reachForm(opts) {
 // ---------------- device pairing ----------------
 
 function fmtCode(c) { return c.length === 6 ? c.slice(0, 3) + " " + c.slice(3) : c; }
-function roleText(r) { return r === "both" ? "Mac · full access" : r === "pull" ? "Reads the inbox" : "Phone · can only send"; }
+function roleText(r) {
+  return r === "both" ? "Mac · full access" : r === "pull" ? "Reads the inbox" : r === "upload+read" ? "Phone · sends, reads the vault"
+    : r === "read" ? "Reads the vault" : "Phone · can only send";
+}
+const canBeReader = (r) => r === "upload" || r === "upload+read" || r === "read";
 function mmss(sec) { return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0"); }
 
 // Add a device: open the window for a phone (send only) or the Mac (full access), compare the code on the device
@@ -469,8 +473,15 @@ function pairingPanel(opts) {
       h("span", { class: "btns" },
         btn("Approve", "small primary", (e) => act2(e.currentTarget, () => api("POST", "/api/pairing/" + r.id + "/approve"))),
         btn("Deny", "small danger", (e) => act2(e.currentTarget, () => api("POST", "/api/pairing/" + r.id + "/deny"))))));
+    const vaultOn = S.sync && S.sync.storage === "vault";
     const devs = p.devices.map((d) => h("li", {},
       h("span", { class: "id" }, d.label), h("span", { class: "meta" }, roleText(d.role)),
+      vaultOn && canBeReader(d.role) ? h("label", { class: "readtoggle soft small", title: "Lets this device fetch the server's encrypted copy of the vault. It opens it only with the vault key, which you give it from the Mac app." },
+        h("input", { type: "checkbox", checked: !!d.read, onchange: (e) => {
+          const allow = e.currentTarget.checked;
+          if (allow && !confirm("Let " + d.label + " read the vault copy? With the vault key from your Mac it can then open every file in the vault.")) { e.currentTarget.checked = false; return; }
+          act2(e.currentTarget, () => api("POST", "/api/devices/" + encodeURIComponent(d.label) + "/read", { allow }));
+        } }), " Can read the vault") : null,
       h("button", { class: "btn quiet small danger", type: "button", "aria-label": "Remove " + d.label, onclick: (e) => act2(e.currentTarget, async () => {
         if (!confirm("Remove " + d.label + "? It can't send files until it connects again.")) return S.pairing;
         return api("DELETE", "/api/devices/" + encodeURIComponent(d.label));
@@ -633,6 +644,7 @@ function dashboard() {
       panel("Reachability", "Where your devices connect", reachForm({ saveLabel: "Save and apply" })),
       S.sync.one_port ? panel("Limits", "File size, queue length", limitsForm())
         : panel("Limits and HTTPS", "File size, queue length, certificate", limitsForm()),
+      panel("Storage", S.sync.storage === "vault" ? "Inbox and an encrypted copy of the vault" : "Inbox only", storageForm()),
       panel("Start over", "Remove devices or settings and set up again", startOver()),
       S.password_from_env ? panel("Admin password", "Set on the server",
         h("p", { class: "soft small" }, "The password comes from NDESD_ADMIN_PASSWORD on the server. To change it, change that and restart the server."))
@@ -657,6 +669,7 @@ function startOver() {
     ["settings", "Reset reachability and limits", "Address, port, file limits and HTTPS go back to the defaults.", true],
     ["files", "Delete the files waiting in the inbox", "They haven't reached your vault yet and can't be recovered.", false],
   ];
+  if (S.sync && S.sync.vault_files > 0) opts.push(["vault", "Delete the server's copy of the vault", "Readers lose access to it; your Mac keeps the vault and can send it again.", false]);
   const boxes = {};
   const list = h("div", { class: "resetopts" }, opts.map(([k, title, desc, on]) => {
     boxes[k] = h("input", { type: "checkbox", id: "reset-" + k, checked: on });
@@ -673,6 +686,44 @@ function startOver() {
     await mainScreen();
   }, out));
   return h("div", {}, h("p", { class: "soft small" }, "Tick what to remove. Nothing is removed that you leave unticked. You stay signed in."), list, out, h("div", { class: "actions" }, go));
+}
+
+// What the server keeps: inbox only, or also an encrypted copy of the vault that the owner's Mac uploads and
+// devices the owner allows can read. NDESD_STORAGE on the server overrides this setting.
+function storageForm() {
+  const st = S.sync;
+  const out = h("div", {});
+  const radio = (mode, title, desc) => h("label", { class: "resetopt", for: "storage-" + mode },
+    h("input", { type: "radio", name: "storage", id: "storage-" + mode, value: mode, checked: st.storage === mode, disabled: !!st.storage_from_env }),
+    h("span", {}, h("b", {}, title), h("span", { class: "soft small" }, desc)));
+  const choices = h("div", { class: "resetopts" },
+    radio("inbox", "Inbox only", "Files from your devices wait here only until your Mac pulls them, then they're deleted. The server holds nothing else."),
+    radio("vault", "Keep an encrypted copy of the vault", "Your Mac also uploads the vault here, encrypted as it is on the Mac, and keeps it current. Devices you allow can read it. The server never has the key, but it does see how many files there are, their sizes and when they change."));
+  const save = btn("Save and apply", "primary", () => act(save, async () => {
+    const pick = choices.querySelector("input[name=storage]:checked");
+    if (!pick || pick.value === st.storage) return;
+    if (pick.value === "inbox" && st.vault_files > 0 &&
+      !confirm("Stop keeping the vault copy? Readers can no longer fetch it. The copy stays on disk until you delete it below.")) return;
+    S.sync = await api("POST", "/api/storage", { mode: pick.value });
+    toast("Storage: " + S.sync.storage);
+    fill(out, banner("ok", S.sync.storage === "vault"
+      ? "Saved. Your Mac app uploads the vault the next time it is unlocked (Settings > Server)."
+      : "Saved. The server keeps only the inbox."));
+  }, out));
+  const del = st.vault_files > 0 ? btn("Delete the copy", "danger", () => act(del, async () => {
+    if (!confirm("Delete the server's copy of the vault (" + st.vault_files + " files, " + fmtBytes(st.vault_bytes) + ")? Your Mac keeps the vault. Readers lose access until the Mac sends it again.")) return;
+    S.sync = await api("POST", "/api/vault/delete");
+    toast("Vault copy deleted");
+    fill(out, banner("ok", "Deleted."));
+  }, out)) : null;
+  return h("div", {},
+    st.storage_from_env ? banner("info", "Set on the server with NDESD_STORAGE=" + st.storage + ". To change it, change that and restart the server.") : null,
+    choices,
+    st.storage === "vault" || st.vault_files > 0
+      ? h("p", { class: "note" }, st.vault_files > 0 ? "The copy holds " + st.vault_files + " files, " + fmtBytes(st.vault_bytes) + "." : "No copy yet. Your Mac sends it the next time the vault is unlocked.")
+      : null,
+    h("p", { class: "soft small" }, "Keep your Mac's vault and a backup somewhere else: this copy is for reading, not a backup. Whoever controls the server can delete it or show readers an older version."),
+    out, h("div", { class: "actions" }, st.storage_from_env ? null : save, del));
 }
 
 function limitsForm() {

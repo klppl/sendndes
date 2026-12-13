@@ -123,7 +123,8 @@ type inboxServer struct {
 	waitMu   sync.Mutex
 	waits    map[string]int // waiters per token label (C08)
 
-	pair       *pairing // nil: device pairing is not offered
+	pair       *pairing    // nil: device pairing is not offered
+	vault      *vaultStore // nil: storage mode inbox, the server keeps no copy of the vault
 	pairReqRL  *ipRateLimiter
 	pairStatRL *ipRateLimiter
 }
@@ -272,6 +273,10 @@ func (s *inboxServer) serve(w http.ResponseWriter, r *http.Request, releaseSlot 
 		s.servePairOwner(w, r)
 		return
 	}
+	if strings.HasPrefix(path, "/v1/vault/") {
+		s.serveVault(w, r, role, label)
+		return
+	}
 	switch {
 	case path == "/v1/ping":
 		if r.Method != http.MethodGet {
@@ -411,6 +416,9 @@ func ownerPath(path, method string) bool {
 	case strings.HasPrefix(path, "/v1/pair/") || path == "/v1/devices" || strings.HasPrefix(path, "/v1/devices/"):
 		return true
 	case path == "/v1/inbox/wait" || path == "/inbox":
+		return true
+	case strings.HasPrefix(path, "/v1/vault/"):
+		// The vault copy: the owner's writes and every read of it, by the owner or an allowed reader.
 		return true
 	case strings.HasPrefix(path, "/inbox/"):
 		return method != http.MethodPut
@@ -1182,6 +1190,28 @@ func (s *inboxServer) servePairOwner(w http.ResponseWriter, r *http.Request) {
 		}
 	case p == "/v1/devices" && r.Method == http.MethodGet:
 		writeJSON(w, http.StatusOK, map[string]any{"devices": s.pair.store.devices()})
+	case strings.HasPrefix(p, "/v1/devices/") && strings.HasSuffix(p, "/read") && r.Method == http.MethodPost:
+		label := strings.TrimSuffix(strings.TrimPrefix(p, "/v1/devices/"), "/read")
+		var req struct {
+			Allow *bool `json:"allow"`
+		}
+		if validTokenLabel(label) != nil {
+			apiErr(w, http.StatusBadRequest, "invalid label")
+			return
+		}
+		if !readJSON(w, r, &req) {
+			return
+		}
+		if req.Allow == nil {
+			apiErr(w, http.StatusBadRequest, "allow must be true or false")
+			return
+		}
+		role, err := setDeviceRead(s.pair.store, s.vault, label, *req.Allow)
+		if err != nil {
+			apiErrForRead(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"label": label, "role": roleString(role), "read": role.canReadVault()})
 	case strings.HasPrefix(p, "/v1/devices/") && r.Method == http.MethodDelete:
 		label := strings.TrimPrefix(p, "/v1/devices/")
 		if validTokenLabel(label) != nil {

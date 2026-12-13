@@ -120,6 +120,12 @@ public final class AppModel {
     public private(set) var exportMessage: String?
     public private(set) var exportFolder: String?
     public var openMessage: String?
+    /// "Open in Default App" warns every time unless skipped for this unlock; locking brings the warning back.
+    /// Never stored: the old permanent "don't ask again" keys are deleted at launch.
+    public private(set) var openWarningSkipped = false
+    public var openNeedsWarning: Bool { !openWarningSkipped }
+    public func skipOpenWarningUntilLock() { if lockState == .unlocked { openWarningSkipped = true } }
+    static let legacyOpenWarningKeys = ["skipOpenWarning", "skipOpenInDefaultAppWarning"]
     /// The file that was too large to view in the app; the UI offers Export for it.
     public private(set) var exportOffer: FileEntry?
     /// A file is being decrypted into memory for the viewer.
@@ -194,6 +200,27 @@ public final class AppModel {
 
     public let sendQueue: SendQueue
 
+    // Server copy of the vault (storage mode vault, SPEC 8.1). See VaultCopy.swift.
+    public internal(set) var vaultCopy: VaultCopyAvailability = .unknown
+    public internal(set) var pushRunning = false
+    public internal(set) var pushSummary: String?
+    public var pushMessage: String?
+    public internal(set) var lastPush: Date?
+    /// The last push stopped because it would have deleted most of the server's copy.
+    public internal(set) var massDeletePending = false
+    var pushTask: Task<Void, Never>?
+    var pushAgain = false
+    /// Keep the server's copy up to date from this Mac (default on; only matters when the server offers one).
+    public var syncVaultCopy: Bool {
+        didSet {
+            defaults.set(syncVaultCopy, forKey: Self.syncVaultCopyKey)
+            if syncVaultCopy { schedulePush() } else { pushTask?.cancel() }
+        }
+    }
+    /// The vault key QR code for a reader device, while it is shown.
+    public internal(set) var readerHandover: ReaderKeyHandover?
+    public var readerMessage: String?
+
     // Auto-lock (M1): minutes without input in the app; default 10.
     public static let autoLockKey = "autoLockMinutes"
     public static let autoLockRange = 1...120
@@ -206,15 +233,15 @@ public final class AppModel {
     }
     private var lastActivity = Date()
 
-    private let defaults: UserDefaults
+    let defaults: UserDefaults
     private let secrets: SecretStoring
-    private let runner: HelperRunner
+    let runner: HelperRunner
     private let biometric: BiometricUnlocking?
     private let deviceKeys: DeviceKeyStoring?
     private let tempBase: String?
     private let box = PassphraseBox()
     let keyBox = VaultKeyBox()  // internal for tests
-    private var generation = 0
+    var generation = 0
 
     let routeGuard: RouteGuard
     /// Legacy server preference, removed when path storage is disabled.
@@ -258,6 +285,7 @@ public final class AppModel {
         let remember = Self.remembersVaults(defaults)
         rememberVaults = remember
         if !remember { Self.clearVaultPreferences(defaults) }
+        for key in Self.legacyOpenWarningKeys { defaults.removeObject(forKey: key) }
         let vault = defaults.string(forKey: Self.vaultKey) ?? ""
         let urls = defaults.dictionary(forKey: Self.urlsKey) as? [String: String] ?? [:]
         sessionURLs = urls
@@ -266,6 +294,7 @@ public final class AppModel {
         let stored = defaults.integer(forKey: Self.autoLockKey)
         autoLockMinutes = stored == 0 ? 10 : min(max(stored, Self.autoLockRange.lowerBound), Self.autoLockRange.upperBound)
         autoPull = defaults.object(forKey: Self.autoPullKey) as? Bool ?? true
+        syncVaultCopy = defaults.object(forKey: Self.syncVaultCopyKey) as? Bool ?? true
         serverURLText = url
         vaultPath = vault
         tokenIsSet = false
@@ -399,6 +428,18 @@ public final class AppModel {
         }
         restartInboxWatcher() // the address or token may have changed
         requestPairingCleanup()
+        resetVaultCopyState()
+        schedulePush()
+    }
+
+    /// Another vault or server: what was known about the server's copy no longer holds.
+    func resetVaultCopyState() {
+        pushTask?.cancel()
+        vaultCopy = .unknown
+        pushSummary = nil
+        pushMessage = nil
+        lastPush = nil
+        massDeletePending = false
     }
 
     private func storeURL(_ url: String, for vault: String) {
@@ -410,6 +451,7 @@ public final class AppModel {
     /// Each vault has its own server address and token.
     private func switchVault(to path: String) {
         lock()
+        resetVaultCopyState()
         vaultPath = path
         cancelConnect()
         if rememberVaults { defaults.set(path, forKey: Self.vaultKey) }
@@ -1184,7 +1226,7 @@ public final class AppModel {
                   case .success(let serverDevices) = await PairClient.devices(server: owner, token: token, route: routeGuard),
                   gen == generation, credentials()?.0 == owner, credentials()?.1 == token else { return }
             for draft in drafts {
-                if serverDevices.contains(where: { $0.label == draft.label && $0.role == "upload" }) {
+                if serverDevices.contains(where: { $0.label == draft.label && ($0.role == "upload" || $0.role == "upload+read") }) {
                     updatePairingDrafts(for: storageKey) { $0.removeAll { $0.id == draft.id } }
                     if pairing?.deviceID == draft.id { clearPairing() }
                 } else if liveID != draft.id {
@@ -1367,6 +1409,7 @@ public final class AppModel {
             do { try b.save(passphrase: new, vault: vaultPath) } catch { b.remove(vault: vaultPath); refreshTouchID() }
         }
         passphraseMessage = "Passphrase changed. The recovery key is the same."
+        schedulePush()  // vault.json changed
         return true
     }
 
@@ -1606,8 +1649,7 @@ public final class AppModel {
         let gen = generation
         let dir: PrivateDir
         do { dir = try PrivateDir.create(base: tempBase) } catch { openMessage = "Could not create the temporary folder."; return nil }
-        let ext = (name as NSString).pathExtension
-        let path = dir.path + "/" + dir.randomHex + "." + ext
+        let path = dir.copyPath(forFileName: name)
         let err = await get(e, to: path)
         guard gen == generation else { dir.remove(); return nil }
         if let err { openMessage = err; dir.remove(); return nil }
@@ -1799,6 +1841,9 @@ public final class AppModel {
         exportFolder = nil
         exporting = false
         openMessage = nil
+        openWarningSkipped = false
+        readerHandover = nil
+        readerMessage = nil
         clearPairing()
         pairingMessage = nil
         phonePairing = nil
@@ -1857,6 +1902,7 @@ public final class AppModel {
         entries = res.entries.sorted { ($0.dir, $0.name, $0.id) < ($1.dir, $1.name, $1.id) }
         listingProblems = res.problems
         listingStale = false
+        schedulePush()  // whatever changed the vault, the server's copy follows
         vaultMessage = res.invalidRecords > 0 ? "\(res.invalidRecords) lines of the helper's output were not understood." : nil
     }
 

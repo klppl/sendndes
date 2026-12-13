@@ -91,10 +91,11 @@ struct VaultBrowser: View {
         .onAppear { clearWhenSealed() }
         .alert("Open in the default app?", isPresented: Binding(get: { confirmOpen != nil }, set: { if !$0 { confirmOpen = nil } }),
                presenting: confirmOpen) { e in
-            Button("Open") { openExternally(e) }
+            Button("Open in Default App") { openExternally(e) }
+            Button("Open, and Don’t Ask Until I Lock") { model.skipOpenWarningUntilLock(); openExternally(e) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("This writes a temporary decrypted copy to disk (deleted when you lock or quit); the other app may keep its own copy. Open shows the file in this app without one.")
+            Text("This writes a temporary decrypted copy to disk, under a random name, deleted when you lock or quit. The other app and macOS can keep traces after you lock: the file’s type in the app’s recent list, a thumbnail of its contents in the macOS preview cache, and anything the app saves itself. Open shows the file in this app and leaves none of these.")
         }
         .alert("Delete file from the vault?", isPresented: Binding(
             get: { confirmDelete != nil }, set: { if !$0 { confirmDelete = nil } }),
@@ -384,7 +385,7 @@ struct VaultBrowser: View {
                 Button { exportSelected() } label: { Label("Export…", systemImage: "square.and.arrow.up") }
                     .buttonStyle(.chunkySmall).disabled(model.exporting)
                 HelpTip(title: "Open and Export",
-                        text: "Open decrypts into memory and shows the file in this app; the window closes when you lock. Open in Default App (right-click) writes a temporary decrypted copy that is deleted when you lock or quit, and the other app may keep its own. Exported copies stay where you put them, so avoid synced or indexed folders.")
+                        text: "Open decrypts into memory and shows the file in this app; the window closes when you lock. Open in Default App (right-click) writes a temporary decrypted copy under a random name, deleted when you lock or quit; the other app and macOS can still keep a thumbnail, a recent-list entry and anything the app saves. Exported copies stay where you put them, so avoid synced or indexed folders.")
             }
             .padding(.horizontal, 12).padding(.vertical, 7)
             .sticker(radius: 12)
@@ -403,11 +404,11 @@ struct VaultBrowser: View {
     /// Secondary: a temporary decrypted copy handed to the default app, after a warning.
     private func openExternallySelected() {
         guard chosen.count == 1, let e = chosen.first else { return }
-        confirmOpen = e
+        if model.openNeedsWarning { confirmOpen = e } else { openExternally(e) }
     }
 
     private func openExternally(_ e: FileEntry) {
-        Task { if let url = await model.prepareOpen(e) { NSWorkspace.shared.open(url) } }
+        Task { if let url = await model.prepareOpen(e) { ExternalOpen.open(url) } }
     }
 
     private func exportSelected() { export(chosen) }

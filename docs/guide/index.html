@@ -61,6 +61,7 @@
           <li><a href="#iphone">The iPhone app</a></li>
           <li class="grp">Use it</li>
           <li><a href="#receive">Getting files into the vault</a></li>
+          <li><a href="#read">Read the vault on your phone</a></li>
           <li><a href="#maintain">Devices, upgrades, backups</a></li>
           <li class="grp">Help</li>
           <li><a href="#troubleshooting">Troubleshooting</a></li>
@@ -132,6 +133,10 @@
             <p>Drop files in, press <kbd>Space</kbd> to view a file in the app, and export when you need a decrypted copy.</p>
           </li>
         </ol>
+        <div class="callout">
+          <span class="lab">View in the app, not in Preview</span>
+          <p><b>Open</b> (<kbd>Space</kbd>) shows a file in the app's own viewer and writes nothing decrypted to disk. <b>Open in Default App</b> (right-click) hands a temporary decrypted copy to another app. The copy has a random name and is deleted when you lock, but macOS can keep a thumbnail of the contents in its preview cache, the other app's recent list keeps the random name and the file type, and the app may save copies of its own. Neither the cache nor the recent list is cleared when you lock.</p>
+        </div>
         <div class="callout">
           <span class="lab">Cloud folders</span>
           <p>With Google Drive "stream" or Dropbox online-only folders, listing the vault opens every file, which can make the sync client download them. Mark the vault folder as available offline.</p>
@@ -257,6 +262,23 @@
         </ul>
       </section>
 
+      <section id="read">
+        <h2>Read the vault on your phone (optional)<a class="anchor" href="#read" aria-label="Link to this section">#</a></h2>
+        <p class="lead">The server can keep an encrypted copy of your vault, so a phone you allow can browse it and stream from it. It's off unless you turn it on.</p>
+        <ol>
+          <li>On the server page, <b>Settings → Storage → Keep an encrypted copy of the vault</b>, or set <code>NDESD_STORAGE: "vault"</code> in <code>docker-compose.yml</code> (that also locks the setting).</li>
+          <li>Unlock the vault on your Mac. It uploads the vault to the server and keeps it current after every change (<b>Settings → Server</b> shows how it's going). Nothing is decrypted for that: the server gets the same encrypted files your vault folder has.</li>
+          <li>In the Mac app, <b>Settings → Devices</b>: tick <b>Can read the vault</b> for the phone, then press <b>Give vault key…</b>.</li>
+          <li>On the phone, tap <b>Scan vault key</b> on the home screen and scan that code within 2 minutes. The phone keeps the key behind Face ID. <b>Your vault</b> then opens it.</li>
+        </ol>
+        <ul class="plain">
+          <li>Photos, PDFs and text open in the app, decrypted only in memory. Video and audio stream piece by piece. Nothing is saved on the phone or handed to another app.</li>
+          <li>Reading works over Tailscale or your home network, like the Mac's own connection to the server.</li>
+          <li><b>A phone with the vault key can read every file.</b> If you lose it, untick it and remove it on the Mac, and treat the key as exposed. Unticking stops the server from serving the phone; it can't take back a key the phone already has.</li>
+          <li>The server still can't read anything, but it does see how many files there are, their sizes, and which ones the phone opens. Whoever controls the server can also delete the copy or show the phone an older version. Your Mac's vault stays the master copy: keep backing it up somewhere else.</li>
+        </ul>
+      </section>
+
       <section id="receive">
         <h2>Getting files into the vault<a class="anchor" href="#receive" aria-label="Link to this section">#</a></h2>
         <p class="lead">Files wait on the server until your Mac collects them. Your Mac needs the passphrase for that; the server doesn't.</p>
@@ -270,7 +292,7 @@
         <p>On the server page choose <b>Devices → Remove</b>, or in the Mac app go to <b>Settings → Devices</b>. The device stops working at once. This is what actually cuts off a lost phone: the phone still holds its encryption key, and it's the token that stops uploads.</p>
 
         <h3>Start over<a class="anchor" href="#maintain-reset" id="maintain-reset" aria-label="Link to this section">#</a></h3>
-        <p>After signing in, the server's <b>Settings → Start over</b> removes what you tick (devices, reachability settings, pasted keys, waiting files) and runs the guided setup again. Your admin password stays.</p>
+        <p>After signing in, the server's <b>Settings → Start over</b> removes what you tick (devices, reachability settings, waiting files, the vault copy) and runs the guided setup again. Your admin password stays.</p>
 
         <h3>Upgrade the server<a class="anchor" href="#maintain-upgrade" id="maintain-upgrade" aria-label="Link to this section">#</a></h3>
         <div class="terminal">
@@ -283,7 +305,7 @@
         <ul class="plain">
           <li><b>The vault folder.</b> It's ciphertext, so any backup or sync service is fine.</li>
           <li><b>The recovery key and passphrase</b>, somewhere separate from the vault.</li>
-          <li>The server is a relay, not a store: once the Mac has pulled a file it's deleted from the inbox. Losing the server loses only files that hadn't been collected yet.</li>
+          <li>The inbox is a relay, not a store: once the Mac has pulled a file it's deleted from the inbox. Losing the server loses only files that hadn't been collected yet. A vault copy on the server is for reading, not a backup.</li>
         </ul>
       </section>
 

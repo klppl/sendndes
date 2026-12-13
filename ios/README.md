@@ -58,6 +58,15 @@ Metadata removal (on by default; Settings can keep the original):
 
 Network: TLS 1.3 minimum, no redirects, no cookies or cache, and any authentication challenge other than the normal server-certificate check is refused.
 
+## Read the vault (optional)
+
+Only when the server keeps a vault copy (storage mode vault) and the owner allows this phone ([SPEC.md §8.1](../SPEC.md)):
+- On the Mac, Settings > Devices: tick **Can read the vault** for the phone, press **Give vault key…**, and scan that code with the phone (Pair again / Scan vault key). The phone fetches the key once from the server, encrypted under a key that only the QR code holds, and checks that the code names this phone.
+- The key is kept in a Keychain item that never leaves the phone, exists only while a passcode is set, and needs Face ID or the passcode each time the vault opens (`.userPresence`, `WhenPasscodeSetThisDeviceOnly`). Open, it is in memory only, and it is dropped when the app goes to the background.
+- **Your vault** on the home screen opens a folder browser. Images, PDFs and text decrypt into memory; audio and video stream chunk by chunk through `AVAssetResourceLoader`. Nothing decrypted is written to disk or handed to another app (no share or export).
+- Reading uses the server's owner routes, so it works over Tailscale or your own network, not over a public tunnel (unless the server allows owner calls there).
+- Settings > **Forget the vault key** deletes it from the phone. Pairing again and Remove configuration delete it too. A phone with the key can read the whole vault: if it is lost, untick it on the Mac, remove its server token, and treat the vault key as exposed.
+
 ## Remove or revoke
 
 - On the phone: Settings > Remove configuration deletes the token, the `device_id`, the keys, the saved address, waiting files and the history.
@@ -87,4 +96,5 @@ Also yours to decide: export-compliance (`ITSAppUsesNonExemptEncryption` is now 
 - On a real iPhone, not recorded as checked: each kind of item (photos, movies, PDFs, text, links), large and slow background uploads, `handleEventsForBackgroundURLSession` with two session identifiers, file protection and Keychain access groups on device, extension memory in Xcode's gauge.
 - A real Cloudflare tunnel, WAF rules, 524 responses, a 90 MiB upload through Cloudflare.
 - Real Keychain attributes (tests use a fake store; the attribute choice is unit-tested only).
+- The vault reader on a real iPhone: Face ID on the key item, the browser, PDF and image views, and streaming audio and video through `AVAssetResourceLoader` (built for iOS, never run; its core is tested on macOS against a real `ndesd`).
 - Dark mode, Dynamic Type and VoiceOver on the phone screens.

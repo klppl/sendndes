@@ -73,8 +73,9 @@ final class IntegrationTests: XCTestCase {
         XCTAssertFalse(ok); XCTAssertEqual(m.passphraseMessage, "The current passphrase is wrong.")
         ok = await m.changePassphrase(current: passphrase, new: newPass, repeated: "different")
         XCTAssertFalse(ok); XCTAssertEqual(m.passphraseMessage, "The two new passphrases are different.")
-        ok = await m.changePassphrase(current: passphrase, new: "short", repeated: "short")
-        XCTAssertFalse(ok); XCTAssertEqual(m.passphraseMessage, "Use at least 12 characters.")
+        // Weak passphrases only warn in the form; an empty one is refused.
+        ok = await m.changePassphrase(current: passphrase, new: "", repeated: "")
+        XCTAssertFalse(ok); XCTAssertEqual(m.passphraseMessage, "Type a new passphrase.")
         ok = await m.changePassphrase(current: passphrase, new: newPass, repeated: newPass)
         XCTAssertTrue(ok, m.passphraseMessage ?? "nil")
         XCTAssertEqual(env.biometric.saved[m.vaultPath], newPass, "Touch ID holds the new passphrase")
@@ -113,8 +114,8 @@ final class IntegrationTests: XCTestCase {
         let pw = "snowplow-canary-ivory-pancreas"
         await m.createVault(at: folder, passphrase: pw, repeated: "different")
         XCTAssertEqual(m.createMessage, "The two passphrases are different.")
-        await m.createVault(at: folder, passphrase: "short", repeated: "short")
-        XCTAssertEqual(m.createMessage, "Use at least 12 characters.")
+        await m.createVault(at: folder, passphrase: "", repeated: "")
+        XCTAssertEqual(m.createMessage, "Type a passphrase.")
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder))
         XCTAssertNil(m.recoveryKey)
 
@@ -219,6 +220,38 @@ final class IntegrationTests: XCTestCase {
         m.lock()
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
         XCTAssertEqual(env.tokenDirs, [])
+    }
+
+    func testOpenInDefaultAppHidesTheNameAndWarnsAgainAfterLock() async throws {
+        env.stopServer()
+        let suite = UserDefaults(suiteName: env.defaultsName)!
+        suite.set(true, forKey: "skipOpenWarning")
+        suite.set(true, forKey: "skipOpenInDefaultAppWarning")
+        let m = AppModel(defaults: suite, secrets: env.secrets, runner: env.runner, tempBase: env.tokenBase)
+        XCTAssertNil(suite.object(forKey: "skipOpenWarning"), "the old permanent opt-out is deleted at launch")
+        XCTAssertNil(suite.object(forKey: "skipOpenInDefaultAppWarning"))
+        XCTAssertTrue(m.openNeedsWarning)
+
+        await m.unlock(passphrase: passphrase)
+        XCTAssertEqual(m.lockState, .unlocked)
+        m.addToVault(urls: [env.writeSource("Secret Holiday Photo.txt", Data("beach".utf8))])
+        await m.waitForAdds()
+        let e = try XCTUnwrap(m.entries.first { $0.name == "Secret Holiday Photo.txt" })
+        let opened = await m.prepareOpen(e)
+        let url = try XCTUnwrap(opened)
+        XCTAssertEqual(try String(contentsOf: url), "beach")
+        XCTAssertFalse(url.path.contains("Secret"), url.path)
+        XCTAssertFalse(url.path.contains("Holiday"), url.path)
+        XCTAssertNotNil(url.lastPathComponent.range(of: "^[0-9a-f]{32}\\.txt$", options: .regularExpression))
+
+        XCTAssertTrue(m.openNeedsWarning)
+        m.skipOpenWarningUntilLock()
+        XCTAssertFalse(m.openNeedsWarning)
+        m.lock()
+        XCTAssertTrue(m.openNeedsWarning, "locking brings the warning back")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        m.skipOpenWarningUntilLock()
+        XCTAssertTrue(m.openNeedsWarning, "it can't be skipped while locked")
     }
 
     func testNotAVault() async throws {

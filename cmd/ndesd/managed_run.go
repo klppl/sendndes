@@ -27,6 +27,7 @@ type managedOpts struct {
 	trusted                          proxySet
 	ownerViaProxy                    bool
 	ownerPublic                      bool
+	storage                          string // --storage / NDESD_STORAGE: inbox or vault ("": the GUI's setting)
 }
 
 func runManaged(o managedOpts, stderr io.Writer) int {
@@ -71,6 +72,15 @@ func runManaged(o managedOpts, stderr io.Writer) int {
 	defer m.dir.Close()
 	defer m.shutdown()
 	m.envTrusted, m.envTrustedSet, m.envMaxAge, m.ownerViaProxy, m.ownerPublic = o.trusted, o.trustedEnv, o.maxInboxAge, o.ownerViaProxy, o.ownerPublic
+	m.envStorage = o.storage
+	defer func() {
+		if m.vault != nil {
+			m.vault.Close()
+		}
+	}()
+	if o.storage == storageVault {
+		fmt.Fprintln(stderr, "ndesd: storage: vault (NDESD_STORAGE): the server keeps an encrypted copy of the vault for devices allowed to read it")
+	}
 	if o.ownerViaProxy {
 		fmt.Fprintln(stderr, "ndesd: warning: the owner's calls are accepted through public proxies (NDESD_OWNER_VIA_PROXY=1); keep an access policy in front")
 	}
