@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex">
+<title>send n*des social preview (source of social-preview.png)</title>
+<!-- Render: Chrome headless, 1200x630, light scheme:
+     "Google Chrome" --headless=new --hide-scrollbars --window-size=1200,630 \
+       --screenshot=docs/social-preview.png http://127.0.0.1:8000/social-preview.html
+     (serve docs/ with: python3 -m http.server -d docs 8000) -->
+<link rel="stylesheet" href="site.css">
+<style>
+  :root { color-scheme: light; --paper: #FBF3E4; --paper-deep: #F3E6CD; --card: #FFFCF5; --ink: #241B2F; --ink-soft: #5C5266;
+          --pink: #FF5C8A; --pink-text: #C2185B; --mint: #2FC594; --grape: #8466FF; --sun: #FFC93C; }
+  html, body { width: 1200px; height: 630px; margin: 0; overflow: hidden; background: var(--paper); color: var(--ink); }
+  .card { position: absolute; inset: 0; padding: 52px 64px; display: grid; grid-template-columns: 1fr 290px; gap: 16px; align-items: center; }
+  .wm { font: 900 34px/1 var(--round); letter-spacing: -.02em; display: flex; align-items: center; gap: 12px; }
+  .wm .ast { color: var(--pink); }
+  h1 { font: 900 76px/0.98 var(--round); letter-spacing: -.025em; margin: 26px 0 22px; white-space: nowrap; }
+  h1 .pk { color: var(--pink-text); }
+  p { font: 700 25px/1.35 var(--round); color: var(--ink-soft); margin: 0; max-width: 20em; }
+  .chips { display: flex; gap: 10px; margin-top: 26px; padding: 0; list-style: none; }
+  .chips li { font: 900 19px/1 var(--round); border: 3px solid var(--ink); border-radius: 99px; padding: 10px 16px; background: var(--card); box-shadow: 4px 4px 0 var(--ink); }
+  .chips li:nth-child(1) { background: #FFE0E9; } .chips li:nth-child(2) { background: #ECE7FF; } .chips li:nth-child(3) { background: #E3F8EF; }
+  .hero-aster { display: grid; place-items: center; }
+  .hero-aster .aster .body { animation: none; } .hero-aster .aster .eyes { animation: none; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div>
+    <div class="wm"><span data-aster="happy" data-size="46"></span><span>send n<span class="ast">*</span>des</span></div>
+    <h1>Send <span class="pk">n*des</span>.<br>Nobody in between<br>can look.</h1>
+    <p>An encrypted vault that's just a folder, and a self-hosted inbox your phone can drop files into.</p>
+    <ul class="chips"><li>Mac app</li><li>iPhone</li><li>Your own server</li></ul>
+  </div>
+  <div class="hero-aster"><span data-aster="smitten" data-size="280"></span></div>
+</div>
+<script src="site.js"></script>
+</body>
+</html>
