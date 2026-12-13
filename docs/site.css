@@ -33,6 +33,8 @@
 html { scroll-behavior: smooth; scroll-padding-top: 24px; }
 body { margin: 0; background: var(--paper); color: var(--ink); font: 600 18px/1.55 var(--round); -webkit-font-smoothing: antialiased; }
 ::selection { background: var(--pink); color: var(--on-accent); }
+.skip { position: absolute; left: 12px; top: -60px; z-index: 10; padding: 10px 16px; border: 3px solid var(--ink); border-radius: 12px; background: var(--card); color: var(--ink); font-weight: 900; text-decoration: none; }
+.skip:focus { top: 12px; }
 :focus-visible { outline: 3px solid var(--grape); outline-offset: 3px; border-radius: 9px; }
 a { color: inherit; text-decoration-thickness: 2px; text-underline-offset: 3px; }
 img { max-width: 100%; height: auto; display: block; }
@@ -185,6 +187,7 @@ section { scroll-margin-top: 16px; }
 .open h3 { color: var(--tomato-text); } .open li svg { background: var(--tomato); }
 .receipt-foot { grid-column: 1 / -1; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; border-top: 3px solid var(--ink); padding-top: 16px;
   font: 700 .95rem/1.3 var(--mono); color: var(--ink-soft); }
+.receipt-links { display: flex; gap: 20px; flex-wrap: wrap; }
 .receipt-foot a { font-family: var(--round); font-weight: 900; color: var(--ink); display: inline-flex; gap: 6px; align-items: center; }
 .warning { margin-top: 26px; max-width: 46em; color: var(--ink-soft); }
 .warning b { color: var(--ink); }
