@@ -49,8 +49,12 @@ public enum PhoneAddressProblem: Error, Equatable {
 public enum URLPolicy {
     static let example = "Use the https address of your server, for example https://inbox.your-tailnet.ts.net"
 
+    /// ndesd's default port, assumed for a bare Tailscale or loopback address typed without one.
+    public static let defaultServerPort = 8485
+
     /// Tidies what a person typed or pasted before `parse`, which stays strict (its cases are shared with the Go
-    /// helper): surrounding whitespace and trailing slashes go, a missing scheme means https://, and
+    /// helper): surrounding whitespace and trailing slashes go, a missing scheme means https:// (but http:// for a
+    /// Tailscale or loopback IP address, which ndesd serves as plain http, with port 8485 when none is given), and
     /// http://localhost means http://127.0.0.1. The server's admin page lives on the same address under
     /// /admin, so a pasted admin page address (…/admin, …/admin/?code=…) means the server itself.
     public static func normalize(_ raw: String) -> String {
@@ -58,7 +62,13 @@ public enum URLPolicy {
         guard !s.isEmpty else { return s }
         if s.range(of: "://") == nil {
             let l = s.lowercased()
-            s = (l == "localhost" || l.hasPrefix("localhost:") ? "http://" : "https://") + s
+            if l == "localhost" || l.hasPrefix("localhost:") {
+                s = "http://" + s
+            } else if let (host, hasPort) = bareAddress(s), isTrustedLiteral(host) {
+                s = "http://" + s + (hasPort ? "" : ":\(defaultServerPort)")
+            } else {
+                s = "https://" + s
+            }
         }
         if let scheme = s.range(of: "://"), let slash = s[scheme.upperBound...].firstIndex(of: "/") {
             let path = s[slash...].lowercased()
@@ -70,6 +80,20 @@ public enum URLPolicy {
         let l = s.lowercased()
         if l == "http://localhost" || l.hasPrefix("http://localhost:") { s = "http://127.0.0.1" + s.dropFirst("http://localhost".count) }
         return s
+    }
+
+    /// The host of "host", "host:port", "[v6]" or "[v6]:port" with no scheme, and whether a port was given.
+    /// Anything after the authority (a path) is kept out of the host.
+    static func bareAddress(_ s: String) -> (String, Bool)? {
+        let authority = s.prefix { $0 != "/" }
+        if authority.hasPrefix("[") {
+            guard let close = authority.firstIndex(of: "]") else { return nil }
+            let host = String(authority[authority.index(after: authority.startIndex)..<close])
+            return (host, authority[authority.index(after: close)...].hasPrefix(":"))
+        }
+        let parts = authority.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count <= 2, let host = parts.first else { return nil }
+        return (String(host), parts.count == 2)
     }
 
     /// `normalize`, then `parse`: for addresses typed in the app.
@@ -135,6 +159,12 @@ public enum URLPolicy {
         }
         let port = c.port.map { ":\($0)" } ?? ""
         return ServerURL(canonical: "\(scheme)://\(hostText)\(port)", host: host)
+    }
+
+    /// An IPv4 or IPv6 address rather than a name.
+    static func isNumericHost(_ host: String) -> Bool {
+        var v4 = in_addr(), v6 = in6_addr()
+        return inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1
     }
 
     static func isTrustedLiteral(_ host: String) -> Bool {

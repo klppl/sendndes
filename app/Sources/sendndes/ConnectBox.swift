@@ -19,6 +19,7 @@ struct ConnectBox: View {
                     .textFieldStyle(StickerFieldStyle(icon: "network")).labelsHidden().autocorrectionDisabled()
                     .onSubmit(start)
             }
+            if let hint = addressHint { Text(verbatim: hint).label(.caption, weight: .medium).foregroundStyle(Theme.inkSoft) }
             switch model.connectState {
             case .idle, .connected:
                 Button { start() } label: { Label(connected ? "Connect again" : "Connect", systemImage: "link") }
@@ -49,6 +50,14 @@ struct ConnectBox: View {
         }
         .onAppear { if address.isEmpty { address = model.serverURLText } }
         .onChange(of: model.connectState) { _, s in if s == .connected { address = model.serverURLText } }
+    }
+
+    /// What the typed address will be used as, when that differs from what was typed (a bare Tailscale address
+    /// becomes http://…:8485, a bare name becomes https://…). Shown before Connect, so the scheme is no surprise.
+    private var addressHint: String? {
+        let typed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !typed.isEmpty, let u = try? URLPolicy.parseTyped(typed), u.canonical != typed else { return nil }
+        return "Connects to " + u.canonical
     }
 
     private func start() { model.connect(to: address) }

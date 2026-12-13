@@ -15,6 +15,7 @@ public enum PairFailure: Error, Equatable {
     case notOffered    // a server without pairing (turned off, or an older version)
     case adminPage     // the address of the server's admin page, not the one for devices
     case ownerViaProxy, tokenRejected, notTailscaleRoute, randomUnavailable
+    case httpsToAddress // https:// to a numeric address that did not answer: ndesd there speaks plain http
 
     public var message: String {
         switch self {
@@ -22,6 +23,7 @@ public enum PairFailure: Error, Equatable {
         case .busy: return "Too many connection requests are waiting on the server. Try again in a few minutes."
         case .rejected: return "The server did not accept the request."
         case .unreachable: return "Can't reach the server. Check the address and that it is running."
+        case .httpsToAddress: return "Nothing answered over https at that address. On its own port the server speaks plain http: for a Tailscale address type http://100.x.y.z:8485 (or just 100.x.y.z). Otherwise use the server's https name, for example https://inbox.your-tailnet.ts.net."
         case .unexpected: return "The server's answer was not understood."
         case .redirected: return "The server redirected the request. Use its https:// address."
         case .denied: return "The request was denied on the server."
@@ -100,7 +102,10 @@ enum PairClient {
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         switch await Transfer.run(request: r, body: nil) {
-        case .failure(let f): return .failure(f == .redirected ? .redirected : f == .unexpectedResponse ? .unexpected : .unreachable)
+        case .failure(let f):
+            if f == .redirected { return .failure(.redirected) }
+            if f == .unexpectedResponse { return .failure(.unexpected) }
+            return .failure(server.canonical.hasPrefix("https://") && URLPolicy.isNumericHost(server.host) ? .httpsToAddress : .unreachable)
         case .success(let (s, d)): return .success((s, d))
         }
     }

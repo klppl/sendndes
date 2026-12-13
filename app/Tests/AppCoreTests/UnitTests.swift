@@ -52,6 +52,14 @@ final class URLPolicyTests: XCTestCase {
             ("https://inbox.example.com/Admin/?code=AB12C-DE34F", "https://inbox.example.com"),
             ("inbox.example.com/admin/#devices", "https://inbox.example.com"),
             ("http://127.0.0.1:8485/admin/", "http://127.0.0.1:8485"),
+            // A bare Tailscale or loopback address means ndesd's plain http port.
+            ("100.96.0.91", "http://100.96.0.91:8485"),
+            (" 100.96.0.91:8485/ ", "http://100.96.0.91:8485"),
+            ("100.96.0.91:9000/admin", "http://100.96.0.91:9000"),
+            ("127.0.0.1", "http://127.0.0.1:8485"),
+            ("[::1]:8485", "http://[::1]:8485"),
+            // Other numeric addresses keep https (plain http is only for Tailscale and loopback).
+            ("192.168.1.5:8485", "https://192.168.1.5:8485"),
         ]
         for (raw, want) in cases { XCTAssertEqual(try URLPolicy.parseTyped(raw).canonical, want, raw.debugDescription) }
         for bad in ["", "   ", "http://localhost.evil.com", "http://example.com", "https://example.com/path", "https://example.com/administrator", "ftp://x.example"] {
