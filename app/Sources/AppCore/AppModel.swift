@@ -1187,10 +1187,25 @@ public final class AppModel {
     private var pairingCleanupRunning = false
     private var pairingCleanupRequested = false
 
-    private struct PairingDraft: Codable {
+    struct PairingDraft: Codable {
         let id: String
         let label: String
         let ownerServer: String
+        /// When the QR code was made. A draft from an older version has none and counts as old.
+        var created: Date? = nil
+    }
+
+    /// How long an unfinished phone pairing is kept after its QR code closes: the phone may already have scanned it
+    /// and be waiting for approval (a request lives 5 minutes on the server, and the owner may approve it in the
+    /// browser, which takes the focus away from this app and closes the QR code).
+    static let pairingDraftGrace: TimeInterval = 15 * 60
+
+    /// Whether an unfinished pairing may be revoked now: its QR code is gone, the grace period is over, and the
+    /// server has no pairing request for its label still waiting.
+    static func draftIsAbandoned(_ d: PairingDraft, live: String?, pendingLabels: Set<String>, now: Date = Date()) -> Bool {
+        guard d.id != live, !pendingLabels.contains(d.label) else { return false }
+        guard let created = d.created else { return true }
+        return now.timeIntervalSince(created) > pairingDraftGrace
     }
 
     private func pairingDrafts(for storageKey: String) -> [PairingDraft] {
@@ -1224,12 +1239,16 @@ public final class AppModel {
             let vaultDevices = try await readVaultDevices()
             guard gen == generation,
                   case .success(let serverDevices) = await PairClient.devices(server: owner, token: token, route: routeGuard),
-                  gen == generation, credentials()?.0 == owner, credentials()?.1 == token else { return }
+                  gen == generation, credentials()?.0 == owner, credentials()?.1 == token,
+                  // Requests still waiting on the server: their phones have scanned and must not be revoked yet.
+                  case .success(let pending) = await PairClient.pairingState(server: owner, token: token, route: routeGuard),
+                  gen == generation else { return }
+            let pendingLabels = Set(pending.requests.map(\.label))
             for draft in drafts {
                 if serverDevices.contains(where: { $0.label == draft.label && ($0.role == "upload" || $0.role == "upload+read") }) {
                     updatePairingDrafts(for: storageKey) { $0.removeAll { $0.id == draft.id } }
                     if pairing?.deviceID == draft.id { clearPairing() }
-                } else if liveID != draft.id {
+                } else if Self.draftIsAbandoned(draft, live: liveID, pendingLabels: pendingLabels) {
                     if vaultDevices.contains(where: { $0.id == draft.id && !$0.revoked }) {
                         try await revokeVaultSender(draft.id)
                         guard gen == generation else { return }
@@ -1295,7 +1314,7 @@ public final class AppModel {
             }
             clearPairing()
             let id = DeviceID.random().hex
-            updatePairingDrafts(for: storageKey) { $0.append(PairingDraft(id: id, label: label, ownerServer: owner.canonical)) }
+            updatePairingDrafts(for: storageKey) { $0.append(PairingDraft(id: id, label: label, ownerServer: owner.canonical, created: Date())) }
             let payload = try await addVaultDevice(label: label, server: server, deviceID: id)
             guard gen == generation, !Task.isCancelled else { return false }
             pairing = payload

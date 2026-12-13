@@ -77,6 +77,12 @@ final class ConnectTests: XCTestCase {
         XCTAssertEqual(m.phonePairing?.requests.count, 1)
         XCTAssertEqual(m.phonePairing?.requests.first?.spacedCode, phone.spacedCode)
         XCTAssertEqual(m.phonePairing?.requests.first?.isPhone, true)
+        // The QR code closes before approval (the owner switched to the browser to approve): the phone has
+        // scanned and is waiting, so its vault sender must survive the cleanup.
+        m.clearPairing()
+        await m.cleanUpPairings()
+        await m.refreshDevices()
+        XCTAssertEqual(m.vaultDevices.first { $0.label == "iphone-test" }?.revoked, false, "a phone waiting for approval was revoked")
         await m.decidePair(m.phonePairing!.requests[0].id, approve: true)
         guard case .success(.approved(let token, let role, let label)) = await PairClient.status(server: server, request: phone) else { return XCTFail("phone not approved") }
         XCTAssertEqual(role, "upload"); XCTAssertEqual(label, "iphone-test"); XCTAssertEqual(token.count, 43)
@@ -100,6 +106,19 @@ final class ConnectTests: XCTestCase {
         _ = await PairClient.ownerAction(server: server, token: ownerToken, method: "POST", path: "/v1/pair/close")
         if case .failure(let f) = await PairClient.request(server: server, label: "late", role: "upload") { XCTAssertEqual(f, .closed); XCTAssertTrue(f.message.contains("Add a device")) }
         else { XCTFail("a closed window accepted a request") }
+    }
+
+    func testUnfinishedPairingIsRevokedOnlyWhenAbandoned() {
+        typealias D = AppModel.PairingDraft
+        let now = Date()
+        let fresh = D(id: "a", label: "iphone", ownerServer: "s", created: now.addingTimeInterval(-60))
+        let old = D(id: "b", label: "iphone", ownerServer: "s", created: now.addingTimeInterval(-AppModel.pairingDraftGrace - 1))
+        let legacy = D(id: "c", label: "iphone", ownerServer: "s")
+        XCTAssertFalse(AppModel.draftIsAbandoned(fresh, live: nil, pendingLabels: [], now: now), "within the grace period")
+        XCTAssertTrue(AppModel.draftIsAbandoned(old, live: nil, pendingLabels: [], now: now))
+        XCTAssertFalse(AppModel.draftIsAbandoned(old, live: nil, pendingLabels: ["iphone"], now: now), "a request is still waiting")
+        XCTAssertFalse(AppModel.draftIsAbandoned(old, live: "b", pendingLabels: [], now: now), "its QR code is on screen")
+        XCTAssertTrue(AppModel.draftIsAbandoned(legacy, live: nil, pendingLabels: [], now: now))
     }
 
     func testElevatedPairingRequiresExplicitRoleConfirmation() async throws {

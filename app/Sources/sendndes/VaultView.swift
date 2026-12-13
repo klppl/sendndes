@@ -151,7 +151,7 @@ struct VaultBrowser: View {
             // Only good news goes away by itself; a pull with trouble stays until the next one.
             if !trouble.isEmpty || (added > 0 && !model.pullNoticeShown) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Banner(kind: trouble.isEmpty ? .success : .warn, text: inboxText(added: added, trouble: trouble.count))
+                    Banner(kind: trouble.isEmpty ? .success : .warn, text: inboxText(added: added, trouble: trouble))
                     if !trouble.isEmpty { PullDetails(items: items) }
                 }
                 .transition(.opacity)
@@ -165,9 +165,21 @@ struct VaultBrowser: View {
         }
     }
 
-    private func inboxText(added: Int, trouble: Int) -> String {
+    private func inboxText(added: Int, trouble: [PullItem]) -> String {
         var s = added > 0 ? "\(added) new \(plural(added, "file", "files")) arrived from your inbox, marked new in the list." : "Nothing new in your inbox."
-        if trouble > 0 { s += " \(trouble) couldn't be brought in and \(plural(trouble, "was", "were")) left on the server." }
+        guard !trouble.isEmpty else { return s }
+        s += " \(trouble.count) couldn't be brought in and \(plural(trouble.count, "was", "were")) left on the server"
+        // Say why, and what to do, for the reasons a person can act on.
+        let kinds = Set(trouble.map(\.kind))
+        if kinds == [.revokedDevice] {
+            s += ": the device that sent \(plural(trouble.count, "it", "them")) has been revoked in this vault. Pair it again (Settings → Devices) and send again; these files will never be accepted."
+        } else if kinds == [.unknownDevice] {
+            s += ": the device that sent \(plural(trouble.count, "it", "them")) is not paired with this vault (it may be paired with another vault). Pair it again from Settings → Devices and send again."
+        } else if kinds == [.notAuthentic] {
+            s += ": \(plural(trouble.count, "it is", "they are")) not authentic (damaged, or not sealed by a device of this vault)."
+        } else {
+            s += ". Details shows why."
+        }
         return s
     }
 
