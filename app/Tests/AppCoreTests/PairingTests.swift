@@ -71,6 +71,17 @@ final class PairingTests: XCTestCase {
     func testPairingClearsAfterTheLifetimeOnLockAndOnDeactivate() async throws {
         await env.unlock()
         let m = env.model
+        // Within the grace period an unfinished pairing survives its QR code closing: the phone may have scanned
+        // it and be waiting for approval.
+        _ = await m.createPairing(label: "early", serverURL: "https://inbox.example.com")
+        let early = try XCTUnwrap(m.pairing?.deviceID)
+        m.clearPairing()
+        await m.cleanUpPairings()
+        await m.refreshDevices()
+        XCTAssertEqual(m.vaultDevices.first { $0.id == early }?.revoked, false, "revoked within the grace period")
+
+        // After it (shortened here), everything not finished is revoked.
+        m.pairingGrace = 0
         m.pairingLifetime = 0.3
         _ = await m.createPairing(label: "a", serverURL: "https://inbox.example.com")
         let expired = try XCTUnwrap(m.pairing?.deviceID)
@@ -78,6 +89,7 @@ final class PairingTests: XCTestCase {
         XCTAssertNil(m.pairing, "gone after its lifetime")
         await assertRevoked(expired)
 
+        await assertRevoked(early)
         m.pairingLifetime = 60
         _ = await m.createPairing(label: "b", serverURL: "https://inbox.example.com")
         let locked = try XCTUnwrap(m.pairing?.deviceID)

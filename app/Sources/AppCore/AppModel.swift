@@ -1202,11 +1202,15 @@ public final class AppModel {
 
     /// Whether an unfinished pairing may be revoked now: its QR code is gone, the grace period is over, and the
     /// server has no pairing request for its label still waiting.
-    static func draftIsAbandoned(_ d: PairingDraft, live: String?, pendingLabels: Set<String>, now: Date = Date()) -> Bool {
+    static func draftIsAbandoned(_ d: PairingDraft, live: String?, pendingLabels: Set<String>, now: Date = Date(),
+                                 grace: TimeInterval = pairingDraftGrace) -> Bool {
         guard d.id != live, !pendingLabels.contains(d.label) else { return false }
         guard let created = d.created else { return true }
-        return now.timeIntervalSince(created) > pairingDraftGrace
+        return now.timeIntervalSince(created) > grace
     }
+
+    /// `pairingDraftGrace`, shortened by tests.
+    var pairingGrace: TimeInterval = AppModel.pairingDraftGrace
 
     private func pairingDrafts(for storageKey: String) -> [PairingDraft] {
         defaults.data(forKey: storageKey).flatMap { try? JSONDecoder().decode([PairingDraft].self, from: $0) } ?? []
@@ -1248,7 +1252,7 @@ public final class AppModel {
                 if serverDevices.contains(where: { $0.label == draft.label && ($0.role == "upload" || $0.role == "upload+read") }) {
                     updatePairingDrafts(for: storageKey) { $0.removeAll { $0.id == draft.id } }
                     if pairing?.deviceID == draft.id { clearPairing() }
-                } else if Self.draftIsAbandoned(draft, live: liveID, pendingLabels: pendingLabels) {
+                } else if Self.draftIsAbandoned(draft, live: liveID, pendingLabels: pendingLabels, grace: pairingGrace) {
                     if vaultDevices.contains(where: { $0.id == draft.id && !$0.revoked }) {
                         try await revokeVaultSender(draft.id)
                         guard gen == generation else { return }
