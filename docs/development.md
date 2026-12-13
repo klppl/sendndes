@@ -126,7 +126,13 @@ Contributing: [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## The website
 
-The site is plain HTML and CSS in `docs/` (`index.html`, `guide/`, `privacy/`), with no build step. [`.github/workflows/pages.yml`](../.github/workflows/pages.yml) publishes it to GitHub Pages when `docs/` changes on `main`. The Markdown files in `docs/` are left out of the published site; GitHub renders them in the repo instead. To preview the site locally:
+The site is plain HTML and CSS in `docs/` (`index.html`, `guide/`, `privacy/`), with no build step. [`.github/workflows/pages.yml`](../.github/workflows/pages.yml) publishes it to GitHub Pages when `docs/` changes on `main`. The Markdown files in `docs/` are left out of the published site; GitHub renders them in the repo instead. To check every link and anchor in the README, these docs and the site (relative links, `blob/main` links checked against your working tree, and external URLs):
+
+```bash
+python3 scripts/check-links.py .
+```
+
+To preview the site locally:
 
 ```bash
 python3 -m http.server -d docs 8000
