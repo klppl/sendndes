@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" height="250" role="img" aria-labelledby="t d">
+  <title id="t">How send n*des works</title>
+  <desc id="d">Three steps. One: your iPhone or Mac locks the file before it leaves. Two: your inbox server holds the locked file and cannot read it. Three: your Mac unlocks it into your vault, a folder that can live on a NAS, Google Drive or Dropbox.</desc>
+  <defs>
+    <style>
+      .card { fill: #FFFCF5; stroke: #241B2F; stroke-width: 3; }
+      .shadow { fill: #241B2F; }
+      .ic { fill: none; stroke: #241B2F; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+      .num { font: 900 15px ui-rounded, "SF Pro Rounded", Nunito, system-ui, -apple-system, "Segoe UI", sans-serif; fill: #241B2F; }
+      .h { font: 900 21px ui-rounded, "SF Pro Rounded", Nunito, system-ui, -apple-system, "Segoe UI", sans-serif; fill: #241B2F; }
+      .p { font: 600 15px ui-rounded, "SF Pro Rounded", Nunito, system-ui, -apple-system, "Segoe UI", sans-serif; fill: #5C5266; }
+      .mono { font: 700 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #241B2F; }
+      .arrow { fill: none; stroke: #241B2F; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="250" rx="22" fill="#FBF3E4"/>
+
+  <!-- 1. lock on the device -->
+  <g transform="translate(24 28)">
+    <rect class="shadow" x="6" y="6" width="256" height="190" rx="18"/>
+    <rect class="card" x="0" y="0" width="256" height="190" rx="18"/>
+    <circle cx="44" cy="44" r="26" fill="#FF5C8A" stroke="#241B2F" stroke-width="3"/>
+    <g transform="translate(32 32)" class="ic">
+      <rect x="2" y="10" width="20" height="13" rx="3"/><path d="M6.5 10V7a5.5 5.5 0 0 1 11 0v3"/>
+    </g>
+    <text class="num" x="84" y="40">STEP 1</text>
+    <text class="h" x="84" y="62">Lock it</text>
+    <text class="p" x="20" y="104">Your iPhone or Mac locks</text>
+    <text class="p" x="20" y="126">the file before it leaves.</text>
+    <rect x="20" y="146" width="154" height="26" rx="13" fill="#FFF1C9" stroke="#241B2F" stroke-width="2"/>
+    <text class="mono" x="34" y="164">Passport.pdf</text>
+  </g>
+
+  <path class="arrow" d="M296 123 H336 M326 112 L338 123 L326 134"/>
+
+  <!-- 2. inbox server -->
+  <g transform="translate(352 28)">
+    <rect class="shadow" x="6" y="6" width="256" height="190" rx="18"/>
+    <rect class="card" x="0" y="0" width="256" height="190" rx="18"/>
+    <circle cx="44" cy="44" r="26" fill="#8466FF" stroke="#241B2F" stroke-width="3"/>
+    <g transform="translate(32 32)" class="ic">
+      <rect x="3" y="2.5" width="18" height="8" rx="2"/><rect x="3" y="13.5" width="18" height="8" rx="2"/><path d="M7.5 6.5h.01M7.5 17.5h.01"/>
+    </g>
+    <text class="num" x="84" y="40">STEP 2</text>
+    <text class="h" x="84" y="62">Drop it</text>
+    <text class="p" x="20" y="104">Your own inbox server</text>
+    <text class="p" x="20" y="126">holds it. It can't read it.</text>
+    <rect x="20" y="146" width="168" height="26" rx="13" fill="#ECE7FF" stroke="#241B2F" stroke-width="2"/>
+    <text class="mono" x="34" y="164">7755bb95…7e0f</text>
+  </g>
+
+  <path class="arrow" d="M624 123 H664 M654 112 L666 123 L654 134"/>
+
+  <!-- 3. vault -->
+  <g transform="translate(680 28)">
+    <rect class="shadow" x="6" y="6" width="256" height="190" rx="18"/>
+    <rect class="card" x="0" y="0" width="256" height="190" rx="18"/>
+    <circle cx="44" cy="44" r="26" fill="#2FC594" stroke="#241B2F" stroke-width="3"/>
+    <g transform="translate(32 32)" class="ic">
+      <rect x="2.5" y="3" width="19" height="18" rx="3.5"/><circle cx="12" cy="12" r="3.4"/><path d="M12 8.6V6.6M15.4 12h2"/>
+    </g>
+    <text class="num" x="84" y="40">STEP 3</text>
+    <text class="h" x="84" y="62">Keep it</text>
+    <text class="p" x="20" y="104">Your Mac files it in your</text>
+    <text class="p" x="20" y="126">vault, a folder kept anywhere.</text>
+    <rect x="20" y="146" width="154" height="26" rx="13" fill="#E3F8EF" stroke="#241B2F" stroke-width="2"/>
+    <text class="mono" x="34" y="164">Passport.pdf</text>
+  </g>
+</svg>
