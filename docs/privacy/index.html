@@ -8,13 +8,27 @@
 <meta name="color-scheme" content="light dark">
 <meta property="og:title" content="send n*des privacy policy">
 <meta property="og:description" content="We collect nothing. Your files go only to your own server.">
-<meta property="og:image" content="https://klppl.github.io/sendndes/screenshots/mac-vault.png">
+<link rel="canonical" href="https://klppl.github.io/sendndes/privacy/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="send n*des">
+<meta property="og:url" content="https://klppl.github.io/sendndes/privacy/">
+<meta property="og:image" content="https://klppl.github.io/sendndes/social-preview.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="send n*des: Send n*des. Nobody in between can look. An encrypted vault that's just a folder, and a self-hosted inbox.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="send n*des privacy policy">
+<meta name="twitter:description" content="We collect nothing. Your files go only to your own server.">
+<meta name="twitter:image" content="https://klppl.github.io/sendndes/social-preview.png">
+<meta name="theme-color" content="#FBF3E4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1C1923" media="(prefers-color-scheme: dark)">
 <link rel="preload" href="../fonts/nunito-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="../site.css">
-<link rel="stylesheet" href="guide.css">
+<link rel="stylesheet" href="../guide/guide.css">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-6 -6 112 112'%3E%3Cg fill='%23241B2F'%3E%3Crect x='-0.5' y='34.75' width='101' height='30.5' rx='15.25' transform='rotate(30 50 50)'/%3E%3Crect x='-0.5' y='34.75' width='101' height='30.5' rx='15.25' transform='rotate(90 50 50)'/%3E%3Crect x='-0.5' y='34.75' width='101' height='30.5' rx='15.25' transform='rotate(150 50 50)'/%3E%3C/g%3E%3Cg fill='%23FF5C8A'%3E%3Crect x='3' y='38.25' width='94' height='23.5' rx='11.75' transform='rotate(30 50 50)'/%3E%3Crect x='3' y='38.25' width='94' height='23.5' rx='11.75' transform='rotate(90 50 50)'/%3E%3Crect x='3' y='38.25' width='94' height='23.5' rx='11.75' transform='rotate(150 50 50)'/%3E%3C/g%3E%3C/svg%3E">
 </head>
 <body>
+<a class="skip" href="#top">Skip to content</a>
 <svg width="0" height="0" class="sprite" aria-hidden="true">
   <symbol id="i-server" viewBox="0 0 24 24"><rect x="4" y="3.5" width="16" height="7" rx="2"/><rect x="4" y="13.5" width="16" height="7" rx="2"/><path d="M8 7h.01M8 17h.01"/></symbol>
   <symbol id="i-vault" viewBox="0 0 24 24"><rect x="3.5" y="4" width="17" height="16" rx="3"/><circle cx="12" cy="12" r="3.2"/><path d="M12 8.8V7M15.2 12H17"/></symbol>
@@ -28,6 +42,7 @@
   <nav aria-label="Site">
     <a href="../">Home</a>
     <a href="../guide/">Guide</a>
+    <a href="https://github.com/klppl/sendndes/blob/main/docs/index.md">Docs</a>
   </nav>
   <a class="btn small" href="https://github.com/klppl/sendndes">GitHub <svg class="ic"><use href="#i-arrow"/></svg></a>
 </header>
@@ -35,7 +50,7 @@
 <main id="top">
   <section class="doc-hero">
     <h1>Privacy <span class="pk">policy</span>.</h1>
-    <p class="lede">send n*des collects nothing. There is no account, no analytics and no tracking, and we run no server that your data passes through. Last updated 23 October 2026.</p>
+    <p class="lede">send n*des collects nothing. There is no account, no analytics and no tracking, and we run no server that your data passes through. Last updated 13 December 2026.</p>
   </section>
 
   <div class="doc">
@@ -51,10 +66,12 @@
         <ul>
           <li><b>Files, photos and links you share to it.</b> They are encrypted on your phone with your vault's public inbox key, queued, and uploaded to the server address you paired with. They are not sent anywhere else.</li>
           <li><b>Pairing details.</b> The server address, a device name you choose, and an upload-only token. These are stored on the phone, in the iOS Keychain and a storage area shared only between the app and its share extension. They are not sent to the developer.</li>
-          <li><b>Camera.</b> Used only to scan the pairing QR code from your Mac. Nothing is recorded or stored.</li>
+          <li><b>Photo and video details.</b> Location and camera details are removed on the phone before a photo or video is sent, unless you turn on "Keep original metadata" in the app's settings.</li>
+          <li><b>The vault key, only if you give it.</b> If you allow the phone to read your vault, your Mac hands it the vault key through a one-time QR code. The phone keeps it in the iOS Keychain, on that device only, behind Face ID or the passcode. It is never sent to the developer.</li>
+          <li><b>Camera.</b> Used only to scan QR codes from your Mac (pairing, and the vault key if you use it). Nothing is recorded or stored.</li>
           <li><b>Network.</b> The app connects only to the server you paired with, over HTTPS.</li>
         </ul>
-        <p>The phone holds an upload-only key. It cannot read, list or delete anything on your server or in your vault.</p>
+        <p>By default the phone holds an upload-only key: it cannot read, list or delete anything on your server or in your vault. If you let it read the vault, it fetches encrypted files from your own server and decrypts them in memory on the phone. Nothing decrypted is saved or handed to another app.</p>
       </section>
 
       <section id="none">
@@ -74,7 +91,7 @@
 
       <section id="keep">
         <h2>Retention and deletion</h2>
-        <p>Everything the app stores is on your device. Deleting the app removes it. Removing the device on your server's admin page revokes its token. Because we hold no data, there is nothing for us to delete.</p>
+        <p>Everything the app stores is on your device. Deleting the app removes it. "Remove configuration" in its settings deletes the keys, the server address, waiting files and the history, and "Forget the vault key" deletes just the vault key. Removing the device on your server's admin page revokes its token. Because we hold no data, there is nothing for us to delete.</p>
       </section>
 
       <section id="children">
@@ -94,6 +111,7 @@
 <footer class="foot">
   <span class="wordmark small">send n<span class="ast">*</span>des</span>
   <span>Open format · Go and Swift · macOS, Linux and iPhone</span>
+  <a href="https://github.com/klppl/sendndes/blob/main/docs/index.md">Docs</a>
   <a href="https://github.com/klppl/sendndes">github.com/klppl/sendndes</a>
 </footer>
 
