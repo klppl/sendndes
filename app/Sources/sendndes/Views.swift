@@ -43,19 +43,19 @@ enum RecentVaults {
     static let limit = 6
 
     static func list() -> [String] {
-        guard UserDefaults.standard.bool(forKey: AppModel.rememberVaultsKey) else { return [] }
+        guard AppModel.remembersVaults(.standard) else { return [] }
         return (UserDefaults.standard.stringArray(forKey: AppModel.recentVaultsKey) ?? [])
             .filter { FileManager.default.fileExists(atPath: $0) }
     }
 
     static func note(_ path: String) {
-        guard UserDefaults.standard.bool(forKey: AppModel.rememberVaultsKey), !path.isEmpty else { return }
+        guard AppModel.remembersVaults(.standard), !path.isEmpty else { return }
         let rest = (UserDefaults.standard.stringArray(forKey: AppModel.recentVaultsKey) ?? []).filter { $0 != path }
         UserDefaults.standard.set(Array(([path] + rest).prefix(limit)), forKey: AppModel.recentVaultsKey)
     }
 
     static func remove(_ path: String) {
-        guard UserDefaults.standard.bool(forKey: AppModel.rememberVaultsKey) else { return }
+        guard AppModel.remembersVaults(.standard) else { return }
         let rest = (UserDefaults.standard.stringArray(forKey: AppModel.recentVaultsKey) ?? []).filter { $0 != path }
         UserDefaults.standard.set(rest, forKey: AppModel.recentVaultsKey)
     }

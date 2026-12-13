@@ -40,9 +40,18 @@ final class SecretBindingTests: XCTestCase {
         XCTAssertNotNil(relaunched.credentials())
     }
 
-    func testVaultPathsAreOptInAndPurgedWhenDisabled() throws {
+    func testVaultPathsAreRememberedByDefault() throws {
         let suite = UserDefaults(suiteName: env.defaultsName)!
         suite.removeObject(forKey: AppModel.rememberVaultsKey)
+        suite.set(env.vault, forKey: AppModel.vaultKey)
+        let model = AppModel(defaults: suite, secrets: env.secrets, runner: env.runner)
+        XCTAssertTrue(model.rememberVaults)
+        XCTAssertEqual(model.vaultPath, env.vault)
+    }
+
+    func testVaultPathsArePurgedWhenDisabled() throws {
+        let suite = UserDefaults(suiteName: env.defaultsName)!
+        suite.set(false, forKey: AppModel.rememberVaultsKey)
         suite.set([env.vault], forKey: AppModel.recentVaultsKey)
         let model = AppModel(defaults: suite, secrets: env.secrets, runner: env.runner)
         XCTAssertEqual(model.vaultPath, "")

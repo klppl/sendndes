@@ -224,6 +224,10 @@ public final class AppModel {
     public static let vaultKey = "vaultPath"
     nonisolated public static let recentVaultsKey = "recentVaults"
     nonisolated public static let rememberVaultsKey = "rememberVaults"
+    /// On unless turned off in Settings: without it the app forgets the vault and server on every launch.
+    nonisolated public static func remembersVaults(_ defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: rememberVaultsKey) as? Bool ?? true
+    }
     private var sessionURLs: [String: String] = [:]
     public var rememberVaults: Bool {
         didSet {
@@ -251,7 +255,7 @@ public final class AppModel {
         self.secrets = secrets
         self.runner = runner
         self.tempBase = tempBase
-        let remember = defaults.bool(forKey: Self.rememberVaultsKey)
+        let remember = Self.remembersVaults(defaults)
         rememberVaults = remember
         if !remember { Self.clearVaultPreferences(defaults) }
         let vault = defaults.string(forKey: Self.vaultKey) ?? ""
