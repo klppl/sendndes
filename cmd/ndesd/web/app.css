@@ -257,5 +257,5 @@ details.sticker > summary::after { grid-column: 2; grid-row: 1 / span 2; }
 .resetopt input { width: 20px; height: 20px; margin: 2px 0 0; flex: none; accent-color: var(--pink); }
 .resetopt > span { display: grid; gap: 2px; flex: 1 1 auto; min-width: 0; text-align: left; }
 .resetopt b { font-weight: 700; }
-.files li .readtoggle { grid-column: 1 / -1; order: 9; display: flex; gap: 6px; align-items: center; cursor: pointer; }
-.files li .readtoggle input { accent-color: var(--pink); }
+.files li .readtoggle { grid-column: 1 / -1; order: 9; display: flex; gap: 8px; align-items: center; justify-self: start; cursor: pointer; margin-top: -2px; }
+.files li .readtoggle input { width: 18px; height: 18px; margin: 0; padding: 0; flex: none; accent-color: var(--pink); }
