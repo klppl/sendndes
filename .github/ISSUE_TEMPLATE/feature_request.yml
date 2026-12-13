@@ -1,0 +1,19 @@
+name: Idea
+description: Suggest a change or a feature.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Some things are out of scope on purpose: multi-user, sharing, Windows, compatibility with other tools. See [SPEC.md §1](https://github.com/klppl/sendndes/blob/main/SPEC.md#1-goals-and-non-goals).
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The problem first, the solution second.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?
